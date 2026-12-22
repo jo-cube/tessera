@@ -158,10 +158,10 @@ fn boundary_lengths(
     manifest: &Manifest,
 ) {
     let run = &manifest.runs[0];
-    let run_path = scratch.0.join(RUNS).join(run_name(run.id));
+    let run_path = Folder::Runs.path(&scratch.0, run.id);
     let run_original = fs::read(&run_path).unwrap();
     let table = &manifest.tables[0];
-    let table_path = scratch.0.join(TABLES).join(run_name(table.id));
+    let table_path = Folder::Tables.path(&scratch.0, table.id);
     let table_original = fs::read(&table_path).unwrap();
 
     let check = |path: &Path, original: &[u8], bytes: &[u8], manifest_bytes: &[u8]| {
@@ -285,8 +285,8 @@ fn mutations(iterations: usize, seed: u64) {
             for (index, entry) in manifest.runs.iter_mut().enumerate() {
                 let id = index as u128 + 1;
                 fs::rename(
-                    scratch.0.join(RUNS).join(run_name(entry.id)),
-                    scratch.0.join(RUNS).join(run_name(id)),
+                    Folder::Runs.path(&scratch.0, entry.id),
+                    Folder::Runs.path(&scratch.0, id),
                 )
                 .unwrap();
                 entry.id = id;
@@ -294,12 +294,12 @@ fn mutations(iterations: usize, seed: u64) {
             // Table files carry their ID, so a renamed one is resealed.
             for (index, entry) in manifest.tables.iter_mut().enumerate() {
                 let id = (manifest.runs.len() + index) as u128 + 1;
-                let old = scratch.0.join(TABLES).join(run_name(entry.id));
+                let old = Folder::Tables.path(&scratch.0, entry.id);
                 let mut bytes = fs::read(&old).unwrap();
                 bytes[8..24].copy_from_slice(&id.to_le_bytes());
                 reseal(&mut bytes);
                 fs::remove_file(old).unwrap();
-                fs::write(scratch.0.join(TABLES).join(run_name(id)), &bytes).unwrap();
+                fs::write(Folder::Tables.path(&scratch.0, id), &bytes).unwrap();
                 entry.id = id;
                 // A table's entry holds the CRC-32 its file ends with.
                 entry.sum = crc(&[&bytes[..bytes.len() - 4]]);
@@ -374,7 +374,7 @@ fn mutations(iterations: usize, seed: u64) {
             }
             for iteration in 0..iterations {
                 let entry = &manifest.runs[rng.below(manifest.runs.len())];
-                let run_path = scratch.0.join(RUNS).join(run_name(entry.id));
+                let run_path = Folder::Runs.path(&scratch.0, entry.id);
                 let run_file = fs::read(&run_path).unwrap();
                 let run_len = entry.run_len as usize;
                 // Raw validators are exercised even when outer file checksums
@@ -395,7 +395,7 @@ fn mutations(iterations: usize, seed: u64) {
                     }
                 }
                 let table = &manifest.tables[rng.below(manifest.tables.len())];
-                let table_path = scratch.0.join(TABLES).join(run_name(table.id));
+                let table_path = Folder::Tables.path(&scratch.0, table.id);
                 let table_file = fs::read(&table_path).unwrap();
                 let (path, original, fields) = match iteration % 4 {
                     0 => (&current_path, &current, vec![(8, 8)]),
@@ -793,7 +793,7 @@ fn recovery_names_each_resealed_inconsistency() {
     // naming another cohort, a first record at the range's exclusive lower
     // bound, and a second record repeating the first's sequence number.
     let entry = &manifest.tables[0];
-    let path = scratch.0.join(TABLES).join(run_name(entry.id));
+    let path = Folder::Tables.path(&scratch.0, entry.id);
     let table_file = fs::read(&path).unwrap();
     assert_ne!(table_file[59] & 0x40, 0);
     let key_len = u16::from_le_bytes(table_file[56..58].try_into().unwrap()) as usize;
@@ -822,7 +822,7 @@ fn recovery_names_each_resealed_inconsistency() {
     // A run file shorter than its filter trailer is corruption, even when run_len is zero.
     let (_, manifest_path, _) = committed_manifest(&scratch.0).unwrap();
     let run = &manifest.runs[0];
-    let run_path = scratch.0.join(RUNS).join(run_name(run.id));
+    let run_path = Folder::Runs.path(&scratch.0, run.id);
     for len in 4..16 {
         let mut bytes = vec![0; len];
         reseal(&mut bytes);
@@ -939,7 +939,7 @@ fn recovery_names_each_resealed_inconsistency() {
             "filter",
         );
     }
-    // Truncating the filter trailer below FILTER_TRAILER_LEN is corruption,
+    // Truncating the filter trailer below RUN_TRAILER_LEN is corruption,
     // both with the original manifest length and resealed to the shorter file.
     {
         let mut bytes = fs::read(&run_path).unwrap();
@@ -980,7 +980,7 @@ fn recovery_names_each_resealed_inconsistency() {
 
         let (_, pf_manifest_path, pf_manifest) = committed_manifest(&pf_scratch.0).unwrap();
         let pf_run = &pf_manifest.runs[0];
-        let pf_run_path = pf_scratch.0.join(RUNS).join(run_name(pf_run.id));
+        let pf_run_path = Folder::Runs.path(&pf_scratch.0, pf_run.id);
         let original = fs::read(&pf_run_path).unwrap();
         let reseal_run = |bytes: &[u8]| {
             let mut copy = Manifest {
@@ -1084,7 +1084,7 @@ fn recovery_names_each_resealed_inconsistency() {
 
         let (_, pf_manifest_path, pf_manifest) = committed_manifest(&pf_scratch.0).unwrap();
         let pf_run = &pf_manifest.runs[0];
-        let pf_run_path = pf_scratch.0.join(RUNS).join(run_name(pf_run.id));
+        let pf_run_path = Folder::Runs.path(&pf_scratch.0, pf_run.id);
         let original = fs::read(&pf_run_path).unwrap();
         let key_len = u32::from_le_bytes(
             original[original.len() - 8..original.len() - 4]

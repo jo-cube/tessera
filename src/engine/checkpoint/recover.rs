@@ -122,7 +122,7 @@ pub(in crate::engine) fn recover(
     Ok(Some((loaded.into_core(options)?, metadata)))
 }
 
-fn read_error(path: &Path) -> impl FnOnce(io::Error) -> OpenError + '_ {
+pub(super) fn read_error(path: &Path) -> impl FnOnce(io::Error) -> OpenError + '_ {
     move |error: io::Error| match error.kind() {
         io::ErrorKind::NotFound => OpenError::Corrupt {
             path: path.to_owned(),
@@ -137,7 +137,7 @@ fn read_error(path: &Path) -> impl FnOnce(io::Error) -> OpenError + '_ {
 
 /// One recovered keyspace.
 struct LoadedKeyspace {
-    active_dictionary: Option<Arc<crate::run::SharedDictionary>>,
+    active_dictionary: Option<Arc<SharedDictionary>>,
     prefix_filter: crate::PrefixFilter,
     id: u32,
     name: String,
@@ -232,33 +232,6 @@ pub(super) fn corrupt(path: &Path, damage: Damage) -> OpenError {
     }
 }
 
-/// Reads `path` if it holds at most `max` bytes. A longer file is damage,
-/// found before anything is allocated for it.
-pub(super) fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, OpenError> {
-    let file = File::open(path).map_err(read_error(path))?;
-    let len = file.metadata().map_err(read_error(path))?.len();
-    let too_long = |found| {
-        corrupt(
-            path,
-            Damage::Length {
-                expected: max,
-                found,
-            },
-        )
-    };
-    if len > max {
-        return Err(too_long(len));
-    }
-    let mut bytes = Vec::with_capacity(len as usize);
-    file.take(max.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(read_error(path))?;
-    if bytes.len() as u64 > max {
-        return Err(too_long(bytes.len() as u64));
-    }
-    Ok(bytes)
-}
-
 /// CURRENT's generation and checked manifest, bounded before allocation.
 pub(super) fn committed_manifest(dir: &Path) -> Result<(PathBuf, PathBuf, Manifest), OpenError> {
     read_manifest(dir, None)
@@ -269,7 +242,7 @@ fn read_manifest(
     limit: Option<usize>,
 ) -> Result<(PathBuf, PathBuf, Manifest), OpenError> {
     let current = dir.join(CURRENT);
-    let bytes = read_bounded(&current, CURRENT_LEN as u64)?;
+    let bytes = read_exactly(&current, CURRENT_LEN as u64)?;
     let generation = decode_current(&bytes).map_err(|damage| corrupt(&current, damage))?;
     let path = checkpoint_dir(dir, generation);
     let manifest_path = path.join(MANIFEST);
@@ -335,32 +308,15 @@ fn read_run(
     entry: &RunEntry,
     options: Option<&Options>,
     pool: &ChunkPool,
-    dictionaries: &HashMap<u64, Arc<crate::run::SharedDictionary>>,
+    dictionaries: &HashMap<u64, Arc<SharedDictionary>>,
 ) -> Result<(Run<Vec<u8>>, u64), OpenError> {
-    let file = dir.join(RUNS).join(run_name(entry.id));
-    let mut data = read_bounded(&file, entry.len)?;
-    if data.len() as u64 != entry.len {
-        return Err(corrupt(
-            &file,
-            Damage::Length {
-                expected: entry.len,
-                found: data.len() as u64,
-            },
-        ));
-    }
+    let file = Folder::Runs.path(dir, entry.id);
+    let mut data = read_file(&file, (entry.len, entry.sum))?;
     // The manifest checked that the run leaves room for the trailer.
     let filter_at = entry.run_len as usize;
-    let filter_end = data.len() - 4;
-    let filters = &data[filter_at..filter_end];
-    if crc(&[filters]).to_le_bytes() != data[filter_end..] {
-        return Err(corrupt(&file, Damage::FilterChecksum));
-    }
-    if crc(&[&data]) != entry.sum {
-        return Err(corrupt(&file, Damage::Checksum));
-    }
-    let (words, fixed) = filters.split_at(filters.len() - (super::write::FILTER_TRAILER_LEN - 4));
+    let (words, fixed) = data[filter_at..].split_at(data.len() - filter_at - RUN_TRAILER_LEN);
     let tag = u64::from_le_bytes(fixed[..8].try_into().unwrap());
-    let key_filter_len = u32::from_le_bytes(fixed[8..].try_into().unwrap()) as usize;
+    let key_filter_len = u32::from_le_bytes(fixed[8..12].try_into().unwrap()) as usize;
     if key_filter_len > words.len() {
         return Err(corrupt(
             &file,
@@ -418,12 +374,9 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
     });
     let mut dictionaries = HashMap::new();
     for entry in manifest.keyspaces.iter().flat_map(|s| &s.dictionaries) {
-        let path = dir.join(DICTS).join(format!("{:016x}", entry.id));
+        let path = Folder::Dictionaries.path(dir, entry.id.into());
         room(&pool, options, entry.len as usize * 2)?;
-        let bytes = read_bounded(&path, entry.len as u64)?;
-        if bytes.len() != entry.len as usize || crc(&[&bytes]) != entry.sum {
-            return Err(corrupt(&path, Damage::Checksum));
-        }
+        let bytes = read_file(&path, (entry.len.into(), entry.sum))?;
         let dictionary = recover_dictionary(&bytes, entry.id, Arc::clone(pool.ledger()))
             .ok_or_else(|| corrupt(&path, Damage::Dictionary))?;
         dictionaries.insert(entry.id, dictionary);
@@ -447,7 +400,7 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
     })?
     .into_iter();
     for entry in &manifest.runs {
-        let file = dir.join(RUNS).join(run_name(entry.id));
+        let file = Folder::Runs.path(dir, entry.id);
         // Decoding checked that the keyspace is listed.
         let at = manifest
             .keyspaces
@@ -497,12 +450,9 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
     }
     let mut waiting = crate::run::waiting::persist::Files::default();
     for w in &manifest.waiting {
-        let path = dir.join(RUNS).join(run_name(w.id));
+        let path = Folder::Runs.path(dir, w.id);
         room(&pool, options, (w.len as usize).saturating_mul(2))?;
-        let bytes = read_bounded(&path, w.len)?;
-        if bytes.len() as u64 != w.len || crc(&[&bytes]) != w.sum {
-            return Err(corrupt(&path, Damage::Checksum));
-        }
+        let bytes = read_file(&path, (w.len, w.sum))?;
         waiting
             .restore(&pool, &dictionaries, w.id, w.records as usize, w.sum, bytes)
             .ok_or_else(|| corrupt(&path, Damage::Order))?;
@@ -523,7 +473,7 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
     for result in read_in_order(&streams, threads, &manifest_path, |w| {
         validate(&waiting.keys[&w.id], available).map_err(|e| match e {
             ValidationError::Memory => OpenError::MemoryLimit(options.memory_limit.unwrap()),
-            ValidationError::Data => corrupt(&dir.join(RUNS).join(run_name(w.id)), Damage::Order),
+            ValidationError::Data => corrupt(&Folder::Runs.path(dir, w.id), Damage::Order),
         })
     })? {
         extents.extend(result.expect("only streams after a failure are skipped")?);

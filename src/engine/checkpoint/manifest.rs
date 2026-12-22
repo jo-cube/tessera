@@ -178,6 +178,17 @@ pub(super) fn check_version(bytes: &[u8]) -> Result<(), Damage> {
 }
 
 impl Manifest {
+    /// Every data file the generation needs.
+    pub(super) fn files(&self) -> impl Iterator<Item = (Folder, u128)> + '_ {
+        let dictionaries = self.keyspaces.iter().flat_map(|space| &space.dictionaries);
+        let runs = self.runs.iter().map(|run| run.id);
+        let waiting = self.waiting.iter().map(|file| file.id);
+        let tables = self.tables.iter().map(|table| table.id);
+        (dictionaries.map(|file| (Folder::Dictionaries, file.id.into())))
+            .chain(runs.chain(waiting).map(|id| (Folder::Runs, id)))
+            .chain(tables.map(|id| (Folder::Tables, id)))
+    }
+
     pub(super) fn encode(&self) -> io::Result<Vec<u8>> {
         let run_count = u32::try_from(self.runs.len())
             .map_err(|_| io::Error::other("manifest run count exceeds u32::MAX"))?;
@@ -404,7 +415,7 @@ impl Manifest {
             let max_len = run_len
                 + crate::run::MAX_FILTER_BYTES as u64
                 + crate::run::MAX_PREFIX_FILTER_BYTES as u64
-                + super::write::FILTER_TRAILER_LEN as u64;
+                + RUN_TRAILER_LEN as u64;
             if len > max_len {
                 return Err(Damage::Length {
                     expected: max_len,
@@ -416,8 +427,8 @@ impl Manifest {
                 || row == 0
                 || row == u64::MAX
                 || (position, row) < previous
-                || len < super::write::FILTER_TRAILER_LEN as u64
-                || run_len > len - super::write::FILTER_TRAILER_LEN as u64
+                || len < RUN_TRAILER_LEN as u64
+                || run_len > len - RUN_TRAILER_LEN as u64
             {
                 return Err(Damage::Order);
             }

@@ -79,20 +79,23 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crc32fast::Hasher;
 
-use crate::run::{CorruptRun, Run};
-use std::collections::{HashMap, HashSet};
+use crate::persist::Decoder;
+use crate::run::{CorruptRun, Run, SharedDictionary};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 
 use super::keyspaces::{KeyspaceState, MAX_KEYSPACES};
 use super::{Core, MAX_KEYSPACE_NAME_LEN, MAX_METADATA_LEN, Options, catalog};
 
 mod errors;
+mod files;
 mod manifest;
 mod recover;
 mod tables;
 mod write;
 
 pub(super) use errors::{CheckpointError, Damage, OpenError};
+use files::*;
 use manifest::*;
 pub(super) use recover::recover;
 use recover::*;
@@ -100,6 +103,7 @@ use tables::*;
 pub(super) use write::Metadata;
 #[cfg(test)]
 use write::*;
+use write::{Step, reached};
 
 pub(super) const LOCK: &str = "LOCK";
 const CURRENT: &str = "CURRENT";
@@ -116,9 +120,6 @@ const MANIFEST_METADATA: u32 = 1;
 const MANIFEST_HEADER_LEN: usize = 96;
 const MANIFEST_ENTRY_LEN: usize = 80;
 const TABLE_ENTRY_LEN: usize = 68;
-const RUNS: &str = "runs";
-const DICTS: &str = "dicts";
-const TABLES: &str = "tables";
 // Keep namespace and counter together, including when recovery advances the
 // counter to the end of its range. Rollover starts a fresh namespace.
 static RUN_IDS: Mutex<(Option<u64>, u64)> = Mutex::new((None, 1));
@@ -178,43 +179,12 @@ fn checkpoint_dir(dir: &Path, generation: u64) -> PathBuf {
     dir.join(format!("{PREFIX}{generation:020}"))
 }
 
-fn run_name(id: u128) -> String {
-    format!("{id:032x}")
-}
-
 fn crc(parts: &[&[u8]]) -> u32 {
     let mut hasher = Hasher::new();
     for part in parts {
         hasher.update(part);
     }
     hasher.finalize()
-}
-
-fn dictionary_file(dictionary: &crate::run::SharedDictionary) -> Vec<u8> {
-    let mut out = Vec::with_capacity(dictionary.bytes.len() + 24);
-    out.extend_from_slice(b"TSRDICT1");
-    out.extend_from_slice(&dictionary.id.to_le_bytes());
-    out.extend_from_slice(&(dictionary.bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&dictionary.bytes);
-    let sum = crc(&[&out]);
-    out.extend_from_slice(&sum.to_le_bytes());
-    out
-}
-
-fn recover_dictionary(
-    bytes: &[u8],
-    id: u64,
-    ledger: Arc<crate::ledger::Ledger>,
-) -> Option<Arc<crate::run::SharedDictionary>> {
-    if bytes.len() < 24
-        || &bytes[..8] != b"TSRDICT1"
-        || u64::from_le_bytes(bytes[8..16].try_into().ok()?) != id
-        || u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize != bytes.len() - 24
-        || crc(&[&bytes[..bytes.len() - 4]]).to_le_bytes() != bytes[bytes.len() - 4..]
-    {
-        return None;
-    }
-    crate::run::SharedDictionary::new(id, bytes[20..bytes.len() - 4].to_vec(), ledger)
 }
 
 fn sync_dir(path: &Path) -> io::Result<()> {

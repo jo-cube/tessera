@@ -82,8 +82,6 @@ pub(crate) enum Damage {
     },
     /// A checksum does not match the bytes.
     Checksum,
-    /// A persisted Bloom filter failed its independent checksum.
-    FilterChecksum,
     /// An immutable trained dictionary has invalid framing, identity or tables.
     Dictionary,
     /// The manifest is for another generation than `CURRENT` names.
@@ -154,7 +152,6 @@ impl fmt::Display for Damage {
                 write!(f, "unsupported manifest flags {flags:#x}")
             }
             Self::Checksum => f.write_str("checksum mismatch"),
-            Self::FilterChecksum => f.write_str("key filter checksum mismatch"),
             Self::Dictionary => f.write_str("invalid trained dictionary file"),
             Self::Generation { expected, found } => write!(
                 f,

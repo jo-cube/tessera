@@ -30,7 +30,7 @@ pub(super) enum Step {
 }
 
 #[cfg(not(test))]
-fn reached(_: Step) -> io::Result<()> {
+pub(super) fn reached(_: Step) -> io::Result<()> {
     Ok(())
 }
 
@@ -43,7 +43,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn reached(step: Step) -> io::Result<()> {
+pub(super) fn reached(step: Step) -> io::Result<()> {
     ON_STEP.with(|hook| match hook.borrow_mut().as_mut() {
         Some(hook) => hook(step),
         None => Ok(()),
@@ -52,7 +52,7 @@ fn reached(step: Step) -> io::Result<()> {
 
 /// The generation CURRENT in `dir` names, or `None` if it cannot be read.
 fn current_generation(dir: &Path) -> Option<u64> {
-    let bytes = read_bounded(&dir.join(CURRENT), CURRENT_LEN as u64).ok()?;
+    let bytes = read_exactly(&dir.join(CURRENT), CURRENT_LEN as u64).ok()?;
     decode_current(&bytes).ok()
 }
 
@@ -71,17 +71,6 @@ fn io_error(path: &Path) -> impl FnOnce(io::Error) -> CheckpointError + '_ {
         error,
         committed: None,
     }
-}
-
-/// Writes `bytes` to a new file at `path` and syncs it.
-fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), CheckpointError> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(io_error(path))?;
-    file.write_all(bytes).map_err(io_error(path))?;
-    file.sync_all().map_err(io_error(path))
 }
 
 /// Generations of the `ckpt-*` directories present.
@@ -103,97 +92,10 @@ fn generations(dir: &Path) -> Result<Vec<u64>, CheckpointError> {
     Ok(found)
 }
 
-/// GC runs only after the new CURRENT and its parent are durable. Run,
-/// table and dictionary files and generations outside the new and previous
-/// committed manifests are removed; the previous one is retained even if
-/// abandoned attempts lie between it and the new generation.
-fn reclaim(
-    dir: &Path,
-    found: &[u64],
-    manifest: &Manifest,
-    previous: Option<&Manifest>,
-) -> (usize, usize, usize) {
-    let manifests = || std::iter::once(manifest).chain(previous);
-    let keep_runs: HashSet<_> = manifests()
-        .flat_map(|m| &m.runs)
-        .map(|r| run_name(r.id))
-        .chain(manifests().flat_map(|m| &m.waiting).map(|w| run_name(w.id)))
-        .collect();
-    let keep_tables: HashSet<_> = manifests()
-        .flat_map(|m| &m.tables)
-        .map(|t| run_name(t.id))
-        .collect();
-    let (mut files, mut directories, mut failed) = (0, 0, 0);
-    for (kind, keep) in [(RUNS, keep_runs), (TABLES, keep_tables)] {
-        let Ok(entries) = fs::read_dir(dir.join(kind)) else {
-            failed += 1;
-            continue;
-        };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                failed += 1;
-                continue;
-            };
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let digits = name.strip_suffix(".tmp").unwrap_or(name);
-            if digits.len() == 32
-                && digits.bytes().all(|b| b.is_ascii_hexdigit())
-                && !keep.contains(name)
-            {
-                match fs::remove_file(entry.path()) {
-                    Ok(()) => files += 1,
-                    Err(_) => failed += 1,
-                }
-            }
-        }
-    }
-    let keep_dicts: HashSet<_> = manifest
-        .keyspaces
-        .iter()
-        .chain(previous.into_iter().flat_map(|m| &m.keyspaces))
-        .flat_map(|s| &s.dictionaries)
-        .map(|d| format!("{:016x}", d.id))
-        .collect();
-    if let Ok(entries) = fs::read_dir(dir.join(DICTS)) {
-        for entry in entries {
-            let Ok(entry) = entry else {
-                failed += 1;
-                continue;
-            };
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            let digits = name.strip_suffix(".tmp").unwrap_or(name);
-            if digits.len() == 16
-                && digits.bytes().all(|b| b.is_ascii_hexdigit())
-                && !keep_dicts.contains(name)
-            {
-                match fs::remove_file(entry.path()) {
-                    Ok(()) => files += 1,
-                    Err(_) => failed += 1,
-                }
-            }
-        }
-    } else {
-        failed += 1;
-    }
-    for &generation in found {
-        if generation != manifest.generation && generation != manifest.previous {
-            match fs::remove_dir_all(checkpoint_dir(dir, generation)) {
-                Ok(()) => directories += 1,
-                Err(_) => failed += 1,
-            }
-        }
-    }
-    (files, directories, failed)
-}
-
 /// One keyspace of a checkpoint image.
 struct ImageKeyspace {
-    waiting: std::collections::BTreeMap<u128, Object>,
-    active_dictionary: Option<Arc<crate::run::SharedDictionary>>,
+    waiting: BTreeMap<u128, Object>,
+    active_dictionary: Option<Arc<SharedDictionary>>,
     prefix_filter: crate::PrefixFilter,
     id: u32,
     name: Arc<str>,
@@ -223,6 +125,16 @@ struct Image {
     next_keyspace: u32,
     ceiling: u64,
     _live: Arc<()>,
+}
+
+impl Image {
+    /// Fills in each keyspace's files and returns the encoded schedule that
+    /// refers to them, or `None` if it fails the checks opening will make.
+    fn catalog(&mut self) -> Option<Vec<u8>> {
+        let files = (self.keyspaces.iter_mut())
+            .map(|space| (space.id, &mut space.runs, &mut space.waiting));
+        self.waves.encode(self.ceiling, files)
+    }
 }
 
 impl Core {
@@ -284,438 +196,321 @@ impl Core {
     }
 }
 
-/// Visit the exact file bytes without allocating a contiguous serialization:
-/// the run's chunks, then its filters and their trailer (see
-/// [`FILTER_TRAILER_LEN`]).
-pub(super) fn run_parts(
-    run: &Run<Vec<u8>>,
-    mut part: impl FnMut(&[u8]) -> io::Result<()>,
-) -> io::Result<()> {
-    for bytes in run.chunks() {
-        part(bytes)?;
-    }
-    let mut filter_sum = Hasher::new();
-    let mut filter_part = |bytes: &[u8]| {
-        filter_sum.update(bytes);
-        part(bytes)
-    };
-    for word in run.filter_words().chain(run.prefix_filter_words()) {
-        filter_part(&word)?;
-    }
-    let tag = run.prefix_filter().map_or(0, |pf| pf.tag());
-    filter_part(&tag.to_le_bytes())?;
-    let key_filter_len = u32::try_from(run.filter_bytes()).expect("bounded filter");
-    filter_part(&key_filter_len.to_le_bytes())?;
-    part(&filter_sum.finalize().to_le_bytes())
-}
-
-/// The length of a run file beyond the run and its filters' words.
-pub(super) const FILTER_TRAILER_LEN: usize = 16;
-
-/// The length of `run`'s checkpoint file.
-pub(super) fn run_file_len(run: &Run<Vec<u8>>) -> u64 {
-    (run.stored_len() + run.filter_bytes() + run.prefix_filter_encoded_bytes() + FILTER_TRAILER_LEN)
-        as u64
-}
-
-struct Written {
+/// A generation being written: its manifest, and what it took so far.
+struct Commit<'a> {
+    dir: &'a Path,
     manifest: Manifest,
-    bytes: u64,
-    bytes_reused: u64,
-    runs_written: usize,
-    runs_reused: usize,
-    files_deleted: usize,
-    largest_run_bytes: usize,
+    report: CheckpointReport,
 }
 
-impl Written {
-    fn report(
-        &self,
+impl<'a> Commit<'a> {
+    fn new(
+        dir: &'a Path,
         generation: u64,
-        files_deleted: usize,
-        reclaimed: usize,
-        unreclaimed: usize,
-    ) -> CheckpointReport {
-        CheckpointReport {
-            generation,
-            last_seq: self.manifest.last_seq,
-            records: self.manifest.records
-                + self.manifest.tables.iter().map(|t| t.records).sum::<u64>(),
-            runs: self.manifest.runs.len() + self.manifest.waiting.len(),
-            bytes_written: self.bytes,
-            bytes_reused: self.bytes_reused,
-            runs_written: self.runs_written,
-            runs_reused: self.runs_reused,
-            files_deleted: files_deleted + self.files_deleted,
-            largest_run_bytes: self.largest_run_bytes,
-            reclaimed,
-            unreclaimed,
-        }
-    }
-}
-
-/// Lists each image cohort's table files: the previous commit's for the
-/// same cohort if all are intact, then a new one with the cohort's records
-/// written since them, if any. A cohort whose earlier files are not all
-/// intact is written again in full.
-fn write_tables(
-    image: &Image,
-    dir: &Path,
-    previous: Option<&Manifest>,
-    written: &mut Written,
-) -> Result<(), CheckpointError> {
-    let tables_dir = dir.join(TABLES);
-    fs::create_dir_all(&tables_dir).map_err(io_error(&tables_dir))?;
-    let live: HashSet<u32> = image.keyspaces.iter().map(|space| space.id).collect();
-    for cohort in &image.cohorts {
-        let mut carried: Vec<&TableEntry> = previous
-            .into_iter()
-            .flat_map(|manifest| &manifest.tables)
-            .filter(|entry| entry.cohort == cohort.id)
-            .collect();
-        for entry in &carried {
-            let path = tables_dir.join(run_name(entry.id));
-            match fs::metadata(&path) {
-                Ok(found) if found.len() == entry.len => {}
-                Ok(_) => {
-                    carried.clear();
-                    break;
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    carried.clear();
-                    break;
-                }
-                Err(e) => return Err(io_error(&path)(e)),
-            }
-        }
-        let from = carried.last().map_or(0, |entry| entry.to);
-        for entry in carried {
-            written.bytes_reused += entry.len;
-            written.manifest.tables.push(entry.clone());
-        }
-        // A frozen cohort's files may already hold all its records.
-        if cohort
-            .tables
-            .iter()
-            .all(|table| table.last.is_none_or(|last| last <= from))
-        {
-            continue;
-        }
-        let listed = |record: &Record<'_>| {
-            record.seq > from
-                && KeyPrefix::split(record.key).is_some_and(|(id, _)| live.contains(&id))
-        };
-        let start = Key::plain(&[]);
-        if !(cohort.tables.iter()).any(|image| {
-            let found = image.table.find_from(start, |r| listed(&r).then_some(()));
-            found.is_some()
-        }) {
-            continue;
-        }
-        let records = |write: &mut dyn FnMut(Record<'_>) -> io::Result<()>| {
-            let failed = cohort.tables.iter().find_map(|image| {
-                (image.table).find_from(start, |r| if listed(&r) { write(r).err() } else { None })
-            });
-            failed.map_or(Ok(()), Err)
-        };
-        let id = new_run_id();
-        let file = tables_dir.join(run_name(id));
-        let tmp = tables_dir.join(format!("{}.tmp", run_name(id)));
-        let mut output = BufWriter::new(File::create_new(&tmp).map_err(io_error(&tmp))?);
-        let entry = encode_table(&mut output, id, cohort.id, (from, image.ceiling), records)
-            .map_err(io_error(&tmp))?;
-        output.flush().map_err(io_error(&tmp))?;
-        output.get_ref().sync_all().map_err(io_error(&tmp))?;
-        fs::rename(&tmp, &file).map_err(io_error(&file))?;
-        written.bytes += entry.len;
-        written.manifest.tables.push(entry);
-    }
-    sync_dir(&tables_dir).map_err(io_error(&tables_dir))?;
-    Ok(())
-}
-
-fn write_runs(
-    image: &mut Image,
-    dir: &Path,
-    generation: u64,
-    previous: Option<&Manifest>,
-    metadata: Option<&[u8]>,
-) -> Result<Written, CheckpointError> {
-    let catalog = image
-        .waves
-        .encode(
-            image.ceiling,
-            image
-                .keyspaces
-                .iter_mut()
-                .map(|space| (space.id, &mut space.runs, &mut space.waiting)),
-        )
-        .ok_or_else(|| {
-            io_error(dir)(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "inconsistent checkpoint catalog",
-            ))
-        })?;
-    let dicts_dir = dir.join(DICTS);
-    fs::create_dir_all(&dicts_dir).map_err(io_error(&dicts_dir))?;
-    let runs_dir = dir.join(RUNS);
-    fs::create_dir_all(&runs_dir).map_err(io_error(&runs_dir))?;
-    let image_runs = || {
-        image.keyspaces.iter().flat_map(|space| {
-            space
-                .runs
-                .iter()
-                .map(move |(row, run)| (space.id, *row, run))
-        })
-    };
-    let mut written = Written {
-        manifest: Manifest {
-            catalog,
-            waiting: Vec::new(),
-            generation,
-            last_seq: image.ceiling,
-            records: {
-                let mut seen = HashSet::new();
-                image_runs()
-                    .filter(|(_, _, r)| seen.insert(r.checkpoint(new_run_id).0))
-                    .map(|(_, _, r)| r.len() as u64)
-                    .sum()
-            },
-            next_run_id: image_runs()
-                .map(|(_, _, run)| (run.checkpoint(new_run_id).0 as u64) + 1)
-                .chain(std::iter::once(
-                    RUN_IDS.lock().unwrap_or_else(PoisonError::into_inner).1,
-                ))
-                .max()
-                .unwrap(),
-            previous: previous.map_or(0, |m| m.generation),
-            next_keyspace: image.next_keyspace,
-            keyspaces: image
-                .keyspaces
-                .iter()
-                .map(|space| KeyspaceEntry {
-                    active_dictionary: space.active_dictionary.as_ref().map_or(0, |d| d.id),
-                    prefix_filter: space.prefix_filter,
-                    dictionaries: Vec::new(),
-                    id: space.id,
-                    name: space.name.to_string(),
-                })
-                .collect(),
-            metadata: metadata.map(<[u8]>::to_vec),
-            runs: Vec::with_capacity(image_runs().count()),
-            tables: Vec::new(),
-        },
-        bytes: 0,
-        bytes_reused: 0,
-        runs_written: 0,
-        runs_reused: 0,
-        files_deleted: 0,
-        largest_run_bytes: 0,
-    };
-    for (space, entry) in image.keyspaces.iter().zip(&mut written.manifest.keyspaces) {
-        let dictionaries: std::collections::BTreeMap<_, _> = space
-            .active_dictionary
-            .iter()
-            .chain(space.runs.iter().filter_map(|(_, r)| r.dictionary()))
-            .chain(
-                space
-                    .waiting
-                    .values()
-                    .filter_map(|obj| match obj {
-                        Object::Keys(k) => Some(k),
-                        _ => None,
-                    })
-                    .flat_map(|k| k.dictionaries()),
-            )
-            .map(|d| (d.id, d))
-            .collect();
-        for dictionary in dictionaries.values() {
-            let bytes = dictionary_file(dictionary);
-            let path = dicts_dir.join(format!("{:016x}", dictionary.id));
-            let reuse = match fs::metadata(&path) {
-                Ok(m) => m.len() == bytes.len() as u64,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-                Err(e) => return Err(io_error(&path)(e)),
-            };
-            if reuse {
-                written.bytes_reused += bytes.len() as u64;
-            } else {
-                let tmp = path.with_extension("tmp");
-                match fs::remove_file(&tmp) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(io_error(&tmp)(e)),
-                }
-                write_synced(&tmp, &bytes)?;
-                fs::rename(&tmp, &path).map_err(io_error(&path))?;
-                written.bytes += bytes.len() as u64;
-            }
-            entry.dictionaries.push(DictionaryEntry {
-                id: dictionary.id,
-                len: bytes.len() as u32,
-                sum: crc(&[&bytes]),
-            });
-        }
-    }
-    sync_dir(&dicts_dir).map_err(io_error(&dicts_dir))?;
-    let mut physical_sums = HashMap::new();
-    for (keyspace, row, run) in image_runs() {
-        let (id, checksum) = run.checkpoint(new_run_id);
-        let len = run_file_len(run);
-        let sum = if let Some(&sum) = physical_sums.get(id) {
-            sum
-        } else {
-            let file = runs_dir.join(run_name(*id));
-            let exists = match fs::metadata(&file) {
-                Ok(found) if found.len() == len => true,
-                // Memory holds the exact bytes, so a damaged file is replaced
-                // through a temporary file and a rename, like a missing one.
-                Ok(_) => false,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-                Err(e) => return Err(io_error(&file)(e)),
-            };
-            let sum = if exists {
-                written.bytes_reused += len;
-                written.runs_reused += 1;
-                *checksum.get_or_init(|| {
-                    let mut sum = Hasher::new();
-                    run_parts(run, |bytes| {
-                        sum.update(bytes);
-                        Ok(())
-                    })
-                    .expect("hashing cannot fail");
-                    sum.finalize()
-                })
-            } else {
-                let tmp = runs_dir.join(format!("{}.tmp", run_name(*id)));
-                // An interrupted temporary file is never a reusable final file.
-                match fs::remove_file(&tmp) {
-                    Ok(()) => written.files_deleted += 1,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(io_error(&tmp)(e)),
-                }
-                let mut output = BufWriter::new(File::create_new(&tmp).map_err(io_error(&tmp))?);
-                let mut sum = Hasher::new();
-                run_parts(run, |bytes| {
-                    output.write_all(bytes)?;
-                    sum.update(bytes);
-                    Ok(())
-                })
-                .map_err(io_error(&tmp))?;
-                output.flush().map_err(io_error(&tmp))?;
-                output.get_ref().sync_all().map_err(io_error(&tmp))?;
-                reached(Step::FileWritten).map_err(io_error(&tmp))?;
-                fs::rename(&tmp, &file).map_err(io_error(&file))?;
-                written.bytes += len;
-                written.runs_written += 1;
-                reached(Step::FileNamed).map_err(io_error(&file))?;
-                sum.finalize()
-            };
-            let _ = checksum.set(sum);
-            physical_sums.insert(*id, sum);
-            written.largest_run_bytes = written.largest_run_bytes.max(len as usize);
-            sum
-        };
-        written.manifest.runs.push(RunEntry {
-            dictionary: run.dictionary().map_or(0, |d| d.id),
-            id: *id,
-            keyspace,
-            row,
-            len,
-            run_len: run.stored_len() as u64,
-            sum,
-            bounds: run.slice().map(|(a, b)| (a.to_vec(), b.to_vec())),
+        previous: Option<&Manifest>,
+        image: &Image,
+        metadata: Option<&[u8]>,
+    ) -> Self {
+        let keyspaces = image.keyspaces.iter().map(|space| KeyspaceEntry {
+            active_dictionary: space.active_dictionary.as_ref().map_or(0, |d| d.id),
+            prefix_filter: space.prefix_filter,
+            dictionaries: Vec::new(),
+            id: space.id,
+            name: space.name.to_string(),
         });
-    }
-    // Value backings precede every stream referring to them.
-    for values in [true, false] {
-        for object in image
-            .keyspaces
-            .iter()
-            .flat_map(|s| s.waiting.values())
-            .filter(|o| (o.records() == 0) == values)
-        {
-            write_waiting(&runs_dir, object, &mut written)?;
+        Self {
+            dir,
+            manifest: Manifest {
+                generation,
+                last_seq: image.ceiling,
+                records: 0,
+                next_run_id: 0,
+                previous: previous.map_or(0, |manifest| manifest.generation),
+                next_keyspace: image.next_keyspace,
+                keyspaces: keyspaces.collect(),
+                metadata: metadata.map(<[u8]>::to_vec),
+                catalog: Vec::new(),
+                waiting: Vec::new(),
+                runs: Vec::new(),
+                tables: Vec::new(),
+            },
+            report: CheckpointReport {
+                generation,
+                last_seq: image.ceiling,
+                records: 0,
+                runs: 0,
+                bytes_written: 0,
+                bytes_reused: 0,
+                runs_written: 0,
+                runs_reused: 0,
+                files_deleted: 0,
+                largest_run_bytes: 0,
+                reclaimed: 0,
+                unreclaimed: 0,
+            },
         }
     }
-    sync_dir(&runs_dir).map_err(io_error(&runs_dir))?;
-    write_tables(image, dir, previous, &mut written)?;
-    // Table files take IDs from the same counter as runs, and the counter
-    // stays above every listed ID even after it starts a fresh namespace.
-    let counter = RUN_IDS.lock().unwrap_or_else(PoisonError::into_inner).1;
-    written.manifest.next_run_id = (written.manifest.tables.iter())
-        .map(|table| table.id as u64 + 1)
-        .chain(written.manifest.waiting.iter().map(|w| w.id as u64 + 1))
-        .chain([written.manifest.next_run_id, counter])
-        .max()
-        .unwrap();
-    let path = checkpoint_dir(dir, generation);
-    let file = path.join(MANIFEST);
-    let manifest = written.manifest.encode().map_err(io_error(&file))?;
-    Manifest::decode(&manifest).map_err(|damage| {
-        io_error(&file)(io::Error::other(OpenError::Corrupt {
-            path: file.clone(),
-            damage,
-        }))
-    })?;
-    let total = written.bytes.saturating_add(manifest.len() as u64);
-    write_synced(&file, &manifest)?;
-    written.bytes = total;
-    reached(Step::Manifest).map_err(io_error(&file))?;
-    sync_dir(&path).map_err(io_error(&path))?;
-    sync_dir(dir).map_err(io_error(dir))?;
-    Ok(written)
-}
 
-fn write_waiting(
-    dir: &Path,
-    object: &Object,
-    written: &mut Written,
-) -> Result<(), CheckpointError> {
-    let disk = object.disk();
-    let id = disk.id();
-    let path = dir.join(run_name(id));
-    let stamp = disk.stamp.get().copied();
-    let reuse = match fs::metadata(&path) {
-        Ok(meta) => stamp.filter(|(len, _)| meta.len() == *len),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(io_error(&path)(e)),
-    };
-    let (len, sum) = if let Some((len, sum)) = reuse {
-        written.runs_reused += 1;
-        written.bytes_reused += len;
-        (len, sum)
-    } else {
-        let (header, data) = object.parts();
-        let tmp = path.with_extension("tmp");
-        match fs::remove_file(&tmp) {
-            Ok(()) => written.files_deleted += 1,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(io_error(&tmp)(e)),
+    /// Writes everything the generation consists of, each folder synced
+    /// before the next, so that nothing on disk refers to a file that a crash
+    /// can lose. The manifest comes last.
+    fn write(
+        &mut self,
+        image: &mut Image,
+        previous: Option<&Manifest>,
+    ) -> Result<(), CheckpointError> {
+        self.manifest.catalog = image.catalog().ok_or_else(|| {
+            let error = io::Error::other("inconsistent checkpoint catalog");
+            io_error(self.dir)(error)
+        })?;
+        for folder in Folder::ALL {
+            let path = folder.at(self.dir);
+            fs::create_dir_all(&path).map_err(io_error(&path))?;
+            match folder {
+                Folder::Dictionaries => self.dictionaries(image)?,
+                Folder::Runs => {
+                    self.runs(image)?;
+                    self.waiting(image)?;
+                }
+                Folder::Tables => self.tables(image, previous)?,
+            }
+            sync_dir(&path).map_err(io_error(&path))?;
         }
-        let mut file = File::create_new(&tmp).map_err(io_error(&tmp))?;
-        file.write_all(&header).map_err(io_error(&tmp))?;
-        file.write_all(data).map_err(io_error(&tmp))?;
-        file.sync_all().map_err(io_error(&tmp))?;
-        reached(Step::FileWritten).map_err(io_error(&tmp))?;
-        fs::rename(&tmp, &path).map_err(io_error(&path))?;
-        let stamp = ((header.len() + data.len()) as u64, crc(&[&header, data]));
-        let _ = disk.stamp.set(stamp);
-        written.runs_written += 1;
-        written.bytes += stamp.0;
-        reached(Step::FileNamed).map_err(io_error(&path))?;
-        stamp
-    };
-    written.largest_run_bytes = written.largest_run_bytes.max(len as usize);
-    let records = object.records() as u64;
-    written.manifest.records += records;
-    written.manifest.waiting.push(WaitingEntry {
-        id,
-        len,
-        records,
-        sum,
-    });
-    Ok(())
+        self.manifest()
+    }
+
+    /// Puts data file `id` in `folder`: the one there if its
+    /// length is that of the `known` stamp, else a new one from `fill`, which
+    /// returns its stamp.
+    fn file(
+        &mut self,
+        folder: Folder,
+        id: u128,
+        known: Option<Stamp>,
+        fill: impl FnOnce(&File) -> io::Result<Stamp>,
+    ) -> Result<Stamp, CheckpointError> {
+        let path = folder.path(self.dir, id);
+        let stored = match known {
+            Some((len, _)) => is_stored(&path, len).map_err(io_error(&path))?,
+            None => false,
+        };
+        let stamp = match known {
+            Some(stamp) if stored => stamp,
+            _ => write_file(&path, fill).map_err(io_error(&path))?,
+        };
+        let report = &mut self.report;
+        let (bytes, runs) = if stored {
+            (&mut report.bytes_reused, &mut report.runs_reused)
+        } else {
+            (&mut report.bytes_written, &mut report.runs_written)
+        };
+        *bytes += stamp.0;
+        if folder == Folder::Runs {
+            *runs += 1;
+            report.runs += 1;
+            report.largest_run_bytes = report.largest_run_bytes.max(stamp.0 as usize);
+        }
+        Ok(stamp)
+    }
+
+    /// The dictionaries each keyspace's files and its next flush use.
+    fn dictionaries(&mut self, image: &Image) -> Result<(), CheckpointError> {
+        for (at, space) in image.keyspaces.iter().enumerate() {
+            let packed = space.runs.iter().filter_map(|(_, run)| run.dictionary());
+            let waiting = space.waiting.values().filter_map(|object| match object {
+                Object::Keys(keys) => Some(keys.dictionaries()),
+                Object::Pages(_) => None,
+            });
+            let used: BTreeMap<u64, _> = (space.active_dictionary.iter())
+                .chain(packed)
+                .chain(waiting.flatten())
+                .map(|dictionary| (dictionary.id, dictionary))
+                .collect();
+            for (id, dictionary) in used {
+                let stamp = dictionary_stamp(dictionary);
+                let (len, sum) =
+                    self.file(Folder::Dictionaries, id.into(), Some(stamp), |mut out| {
+                        out.write_all(&dictionary_file(dictionary))?;
+                        Ok(stamp)
+                    })?;
+                let len = len as u32;
+                self.manifest.keyspaces[at]
+                    .dictionaries
+                    .push(DictionaryEntry { id, len, sum });
+            }
+        }
+        Ok(())
+    }
+
+    /// The packed runs. Views of parts of one run share its file.
+    fn runs(&mut self, image: &Image) -> Result<(), CheckpointError> {
+        let mut stamps = HashMap::new();
+        for space in &image.keyspaces {
+            for (row, run) in &space.runs {
+                let (id, sum) = run.checkpoint(new_run_id);
+                let (len, sum) = match stamps.get(id) {
+                    Some(&stamp) => stamp,
+                    None => {
+                        let known = sum.get().map(|&sum| (run_file_len(run), sum));
+                        let stamp =
+                            self.file(Folder::Runs, *id, known, |out| encode_run(run, out))?;
+                        let _ = sum.set(stamp.1);
+                        self.manifest.records += run.len() as u64;
+                        stamps.insert(*id, stamp);
+                        stamp
+                    }
+                };
+                self.manifest.runs.push(RunEntry {
+                    dictionary: run.dictionary().map_or(0, |d| d.id),
+                    id: *id,
+                    keyspace: space.id,
+                    row: *row,
+                    len,
+                    run_len: run.stored_len() as u64,
+                    sum,
+                    bounds: run.slice().map(|(a, b)| (a.to_vec(), b.to_vec())),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The value pages, then the key files, which name pages listed before
+    /// them.
+    fn waiting(&mut self, image: &Image) -> Result<(), CheckpointError> {
+        let objects = || image.keyspaces.iter().flat_map(|s| s.waiting.values());
+        let pages = objects().filter(|object| object.records() == 0);
+        for object in pages.chain(objects().filter(|object| object.records() != 0)) {
+            let disk = object.disk();
+            let known = disk.stamp.get().copied();
+            let (len, sum) = self.file(Folder::Runs, disk.id(), known, |mut out| {
+                let (header, data) = object.parts();
+                out.write_all(&header)?;
+                out.write_all(data)?;
+                let len = (header.len() + data.len()) as u64;
+                Ok((len, crc(&[&header, data])))
+            })?;
+            let _ = disk.stamp.set((len, sum));
+            let records = object.records() as u64;
+            self.manifest.records += records;
+            self.manifest.waiting.push(WaitingEntry {
+                id: disk.id(),
+                len,
+                records,
+                sum,
+            });
+        }
+        Ok(())
+    }
+
+    /// Each unflushed cohort's records: the files the previous commit lists
+    /// for it if all are stored, then a new one with what was written since,
+    /// if anything was. Otherwise one new file with everything.
+    fn tables(
+        &mut self,
+        image: &Image,
+        previous: Option<&Manifest>,
+    ) -> Result<(), CheckpointError> {
+        let live: HashSet<u32> = image.keyspaces.iter().map(|space| space.id).collect();
+        for cohort in &image.cohorts {
+            let mut carried: Vec<&TableEntry> = previous
+                .into_iter()
+                .flat_map(|manifest| &manifest.tables)
+                .filter(|entry| entry.cohort == cohort.id)
+                .collect();
+            for entry in &carried {
+                let path = Folder::Tables.path(self.dir, entry.id);
+                if !is_stored(&path, entry.len).map_err(io_error(&path))? {
+                    carried.clear();
+                    break;
+                }
+            }
+            let from = carried.last().map_or(0, |entry| entry.to);
+            for entry in carried {
+                self.report.bytes_reused += entry.len;
+                self.report.records += entry.records;
+                self.manifest.tables.push(entry.clone());
+            }
+            // A frozen cohort's files may already hold all its records.
+            if (cohort.tables.iter()).all(|table| table.last.is_none_or(|last| last <= from)) {
+                continue;
+            }
+            let listed = |record: &Record<'_>| {
+                record.seq > from
+                    && KeyPrefix::split(record.key).is_some_and(|(id, _)| live.contains(&id))
+            };
+            let start = Key::plain(&[]);
+            let written_since = cohort.tables.iter().any(|image| {
+                let found = image.table.find_from(start, |r| listed(&r).then_some(()));
+                found.is_some()
+            });
+            if !written_since {
+                continue;
+            }
+            let records = |write: &mut dyn FnMut(Record<'_>) -> io::Result<()>| {
+                let failed = cohort.tables.iter().find_map(|image| {
+                    (image.table)
+                        .find_from(start, |r| if listed(&r) { write(r).err() } else { None })
+                });
+                failed.map_or(Ok(()), Err)
+            };
+            let id = new_run_id();
+            let path = Folder::Tables.path(self.dir, id);
+            let range = (from, self.manifest.last_seq);
+            let entry = write_file(&path, |out| {
+                encode_table(out, id, cohort.id, range, records)
+            })
+            .map_err(io_error(&path))?;
+            self.report.bytes_written += entry.len;
+            self.report.records += entry.records;
+            self.manifest.tables.push(entry);
+        }
+        Ok(())
+    }
+
+    /// The manifest, once it passes the checks that opening will make.
+    fn manifest(&mut self) -> Result<(), CheckpointError> {
+        // The counter is above every ID it gave, unless it started a fresh
+        // namespace since. Recovery takes it from here.
+        let counter = RUN_IDS.lock().unwrap_or_else(PoisonError::into_inner).1;
+        self.manifest.next_run_id = (self.manifest.files())
+            .filter(|(folder, _)| *folder != Folder::Dictionaries)
+            .map(|(_, id)| id as u64 + 1)
+            .fold(counter, u64::max);
+        let folder = checkpoint_dir(self.dir, self.manifest.generation);
+        let path = folder.join(MANIFEST);
+        let bytes = self.manifest.encode().map_err(io_error(&path))?;
+        Manifest::decode(&bytes)
+            .map_err(|damage| io_error(&path)(io::Error::other(corrupt(&path, damage))))?;
+        write_synced(&path, |mut out| out.write_all(&bytes)).map_err(io_error(&path))?;
+        self.report.bytes_written += bytes.len() as u64;
+        self.report.records += self.manifest.records;
+        reached(Step::Manifest).map_err(io_error(&path))?;
+        sync_dir(&folder).map_err(io_error(&folder))?;
+        sync_dir(self.dir).map_err(io_error(self.dir))
+    }
+
+    /// Removes what neither this generation nor the one before it needs, once
+    /// the commit is durable.
+    fn reclaim(&mut self, found: &[u64], previous: Option<&Manifest>) {
+        let kept = std::iter::once(&self.manifest).chain(previous);
+        let keep = kept.flat_map(Manifest::files).collect();
+        let (removed, mut failed) = remove_others(self.dir, &keep);
+        self.report.files_deleted = removed;
+        for &generation in found {
+            if generation != self.manifest.previous {
+                match fs::remove_dir_all(checkpoint_dir(self.dir, generation)) {
+                    Ok(()) => self.report.reclaimed += 1,
+                    Err(_) => failed += 1,
+                }
+            }
+        }
+        self.report.unreclaimed = failed;
+        for folder in Folder::ALL {
+            let _ = sync_dir(&folder.at(self.dir));
+        }
+        let _ = sync_dir(self.dir);
+    }
 }
 
 /// The application metadata a checkpoint commits.
@@ -729,9 +524,9 @@ pub(in crate::engine) enum Metadata<'a> {
 
 impl Core {
     /// Commits the state at one sequence ceiling into `dir`, with
-    /// `metadata`, flushing nothing. Existing run and table files are
-    /// reused; file I/O holds no state lock. Keeps one previous generation. The caller holds
-    /// `dir`'s lock and the checkpoint serializer.
+    /// `metadata`, flushing nothing. File I/O holds no state lock. Keeps the
+    /// generation before. The caller holds `dir`'s lock and the checkpoint
+    /// serializer.
     pub(in crate::engine) fn checkpoint_into(
         &self,
         dir: &Path,
@@ -765,55 +560,48 @@ impl Core {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or_else(|| io_error(dir)(io::Error::other("checkpoint generations exhausted")))?;
-        let _ = fs::remove_file(dir.join(CURRENT_TMP));
-        let path = checkpoint_dir(dir, generation);
-        fs::create_dir(&path).map_err(io_error(&path))?;
+        let folder = checkpoint_dir(dir, generation);
+        fs::create_dir(&folder).map_err(io_error(&folder))?;
         let mut image = self.checkpoint_image();
         reached(Step::Pinned).map_err(io_error(dir))?;
         let tmp = dir.join(CURRENT_TMP);
-        let written = write_runs(&mut image, dir, generation, previous.as_ref(), metadata)
-            .and_then(|written| {
-                write_synced(&tmp, &encode_current(generation))?;
-                reached(Step::Rename).map_err(io_error(&tmp))?;
-                Ok(written)
+        let mut commit = Commit::new(dir, generation, previous.as_ref(), &image, metadata);
+        commit
+            .write(&mut image, previous.as_ref())
+            .and_then(|()| {
+                write_synced(&tmp, |mut out| out.write_all(&encode_current(generation)))
+                    .and_then(|()| reached(Step::Rename))
+                    .map_err(io_error(&tmp))
             })
             .inspect_err(|_| discard(dir, generation))?;
-        let renamed = fs::rename(&tmp, dir.join(CURRENT));
-        if let Err(error) = renamed {
+        let ended = |error, committed| CheckpointError::Io {
+            path: dir.to_owned(),
+            error,
+            committed,
+        };
+        if let Err(error) = fs::rename(&tmp, dir.join(CURRENT)) {
             // A rename can report an error after it took effect, so CURRENT
             // decides. If it names the new generation, the commit is done.
             // If it cannot be read, the outcome is unknown: the generation
             // stays and is reported as not committed, and the next commit
             // removes it unless CURRENT names it.
-            let named = current_generation(dir);
-            let committed = named == Some(generation);
-            if committed {
-                let _ = sync_dir(dir);
-            } else if named.is_some() {
-                discard(dir, generation);
-            }
-            return Err(CheckpointError::Io {
-                path: dir.to_owned(),
-                error,
-                committed: committed.then(|| Box::new(written.report(generation, 0, 0, 0))),
+            return Err(match current_generation(dir) {
+                Some(named) if named == generation => {
+                    let _ = sync_dir(dir);
+                    ended(error, Some(Box::new(commit.report)))
+                }
+                Some(_) => {
+                    discard(dir, generation);
+                    ended(error, None)
+                }
+                None => ended(error, None),
             });
         }
-        let synced = reached(Step::Renamed)
+        reached(Step::Renamed)
             .and_then(|()| sync_dir(dir))
-            .and_then(|()| reached(Step::Reclaim));
-        if let Err(error) = synced {
-            return Err(CheckpointError::Io {
-                path: dir.to_owned(),
-                error,
-                committed: Some(Box::new(written.report(generation, 0, 0, 0))),
-            });
-        }
-        let (files_deleted, reclaimed, unreclaimed) =
-            reclaim(dir, &found, &written.manifest, previous.as_ref());
-        let _ = sync_dir(&dir.join(RUNS));
-        let _ = sync_dir(&dir.join(TABLES));
-        let _ = sync_dir(&dir.join(DICTS));
-        let _ = sync_dir(dir);
-        Ok(written.report(generation, files_deleted, reclaimed, unreclaimed))
+            .and_then(|()| reached(Step::Reclaim))
+            .map_err(|error| ended(error, Some(Box::new(commit.report))))?;
+        commit.reclaim(&found, previous.as_ref());
+        Ok(commit.report)
     }
 }

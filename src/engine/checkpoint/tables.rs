@@ -16,7 +16,6 @@ use super::super::keyspaces::{KeyPrefix, MAX_PREFIX_LEN};
 use super::*;
 use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Record, Value};
 use crate::memtable::FrozenMemtable;
-use std::collections::BTreeMap;
 
 const TABLE_MAGIC: [u8; 8] = *b"TSRTBL\0\x02";
 const HEADER_LEN: usize = 56;
@@ -46,21 +45,6 @@ pub(super) struct TableEntry {
     pub(super) sum: u32,
 }
 
-/// Counts and checksums the bytes it passes on.
-struct Counted<W> {
-    out: W,
-    sum: Hasher,
-    len: u64,
-}
-
-impl<W: Write> Counted<W> {
-    fn put(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.sum.update(bytes);
-        self.len += bytes.len() as u64;
-        self.out.write_all(bytes)
-    }
-}
-
 /// Writes table file `id` of `cohort` into `out` and returns its entry. It
 /// holds every record `records` passes on, whose sequence numbers lie in
 /// `(from, to]`.
@@ -71,16 +55,12 @@ pub(super) fn encode_table(
     (from, to): (u64, u64),
     records: impl FnOnce(&mut dyn FnMut(Record<'_>) -> io::Result<()>) -> io::Result<()>,
 ) -> io::Result<TableEntry> {
-    let mut out = Counted {
-        out,
-        sum: Hasher::new(),
-        len: 0,
-    };
-    out.put(&TABLE_MAGIC)?;
-    out.put(&id.to_le_bytes())?;
-    out.put(&cohort.to_le_bytes())?;
-    out.put(&from.to_le_bytes())?;
-    out.put(&to.to_le_bytes())?;
+    let mut out = Summed::buffered(out);
+    out.write_all(&TABLE_MAGIC)?;
+    out.write_all(&id.to_le_bytes())?;
+    out.write_all(&cohort.to_le_bytes())?;
+    out.write_all(&from.to_le_bytes())?;
+    out.write_all(&to.to_le_bytes())?;
     let mut count = 0u64;
     records(&mut |record| {
         debug_assert!(from < record.seq && record.seq <= to);
@@ -94,28 +74,29 @@ pub(super) fn encode_table(
             && let Ok(distance) = u32::try_from(to - record.seq)
         {
             let word = key | SHORT | ((value.len() as u32) << 16);
-            out.put(&word.to_le_bytes())?;
-            out.put(&distance.to_le_bytes())?;
+            out.write_all(&word.to_le_bytes())?;
+            out.write_all(&distance.to_le_bytes())?;
         } else {
-            out.put(&key.to_le_bytes())?;
-            out.put(&(value.len() as u32).to_le_bytes())?;
-            out.put(&record.seq.to_le_bytes())?;
+            out.write_all(&key.to_le_bytes())?;
+            out.write_all(&(value.len() as u32).to_le_bytes())?;
+            out.write_all(&record.seq.to_le_bytes())?;
         }
-        out.put(record.key)?;
-        out.put(value)?;
+        out.write_all(record.key)?;
+        out.write_all(value)?;
         count += 1;
         Ok(())
     })?;
-    out.put(&count.to_le_bytes())?;
-    let sum = out.sum.clone().finalize();
-    out.out.write_all(&sum.to_le_bytes())?;
+    out.write_all(&count.to_le_bytes())?;
+    let (len, sum) = Summed::stamp(&mut out)?;
+    out.write_all(&sum.to_le_bytes())?;
+    out.flush()?;
     Ok(TableEntry {
         id,
         cohort,
         from,
         to,
         records: count,
-        len: out.len + 4,
+        len: len + 4,
         sum,
     })
 }
@@ -232,7 +213,7 @@ pub(super) fn recover_tables(
     pool: &ChunkPool,
 ) -> Result<Vec<RecoveredCohort>, OpenError> {
     let (partitions, partition_key) = (options.partition_count(), options.partition_key);
-    let path = |entry: &TableEntry| dir.join(TABLES).join(run_name(entry.id));
+    let path = |entry: &TableEntry| Folder::Tables.path(dir, entry.id);
     let mut cohorts = Vec::new();
     // The highest sequence number loaded so far.
     // Wave files discard individual sequences. Every table record
@@ -255,7 +236,7 @@ pub(super) fn recover_tables(
             room(pool, options, peak)?;
         }
         let files = (entries.iter())
-            .map(|entry| read_bounded(&path(entry), entry.len))
+            .map(|entry| read_exactly(&path(entry), entry.len))
             .collect::<Result<Vec<_>, _>>()?;
         let mut parts = vec![Vec::new(); partitions];
         let mut accepted = BTreeMap::new();

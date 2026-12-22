@@ -61,12 +61,12 @@ fn recovery_reports_damage_in_manifest_order_at_each_thread_count() {
     engine.close().unwrap();
     let (_, path, mut manifest) = committed_manifest(&dir).unwrap();
     assert_eq!(manifest.runs.len(), 5);
-    let damaged = dir.join(RUNS).join(run_name(manifest.runs[1].id));
+    let damaged = Folder::Runs.path(&dir, manifest.runs[1].id);
     let mut data = fs::read(&damaged).unwrap();
     data[0] ^= 1;
     manifest.runs[1].sum = crc(&[&data]);
     fs::write(&damaged, data).unwrap();
-    fs::remove_file(dir.join(RUNS).join(run_name(manifest.runs[3].id))).unwrap();
+    fs::remove_file(Folder::Runs.path(&dir, manifest.runs[3].id)).unwrap();
     fs::write(dir.join(LOCK), []).unwrap();
     for assembly_error in [false, true] {
         if assembly_error {
@@ -75,7 +75,7 @@ fn recovery_reports_damage_in_manifest_order_at_each_thread_count() {
         fs::write(&path, manifest.encode().unwrap()).unwrap();
         let before = files(&dir);
         let expected_path = if assembly_error {
-            dir.join(RUNS).join(run_name(manifest.runs[0].id))
+            Folder::Runs.path(&dir, manifest.runs[0].id)
         } else {
             damaged.clone()
         };
@@ -409,7 +409,7 @@ fn a_run_file_of_the_wrong_length_is_rewritten_at_the_next_checkpoint() {
     let first = engine.checkpoint_to(&dir).unwrap();
     assert_eq!(first.runs_written, 2);
     let runs = manifest(&dir).runs;
-    let damaged = dir.join(RUNS).join(run_name(runs[0].id));
+    let damaged = Folder::Runs.path(&dir, runs[0].id);
     let file = OpenOptions::new().write(true).open(&damaged).unwrap();
     file.set_len(runs[0].len - 1).unwrap();
     drop(file);
@@ -421,8 +421,9 @@ fn a_run_file_of_the_wrong_length_is_rewritten_at_the_next_checkpoint() {
     assert_eq!((report.runs_written, report.runs_reused), (1, 1));
     assert_eq!(fs::metadata(&damaged).unwrap().len(), runs[0].len);
     assert!(
-        !dir.join(RUNS)
-            .join(format!("{}.tmp", run_name(runs[0].id)))
+        !Folder::Runs
+            .path(&dir, runs[0].id)
+            .with_extension("tmp")
             .exists()
     );
     let expected = state(&engine);
@@ -606,7 +607,7 @@ fn an_error_between_run_files_cleans_up_and_the_next_checkpoint_reuses_them() {
     assert_eq!(ids.len(), 3);
     // A directory where the last run's temporary file goes cannot be
     // removed as a file, so writing that run fails.
-    let obstacle = dir.join(RUNS).join(format!("{}.tmp", run_name(ids[2])));
+    let obstacle = Folder::Runs.path(&dir, ids[2]).with_extension("tmp");
     fs::create_dir(&obstacle).unwrap();
     fs::write(obstacle.join("inside"), b"x").unwrap();
     let error = engine.checkpoint_to(&dir).unwrap_err();
@@ -614,8 +615,8 @@ fn an_error_between_run_files_cleans_up_and_the_next_checkpoint_reuses_them() {
     assert!(!error.checkpoint_committed());
     assert_eq!(manifest(&dir).generation, 1);
     assert!(!checkpoint_dir(&dir, 2).exists());
-    assert!(dir.join(RUNS).join(run_name(ids[1])).exists());
-    assert!(!dir.join(RUNS).join(run_name(ids[2])).exists());
+    assert!(Folder::Runs.path(&dir, ids[1]).exists());
+    assert!(!Folder::Runs.path(&dir, ids[2]).exists());
     let expected = state(&engine);
     assert_ne!(expected, old);
     let recovered = Engine::open(&dir, Options::default()).unwrap();
@@ -665,11 +666,7 @@ fn incremental_checkpoints_write_only_new_runs_and_gc_keeps_two_commits() {
         .iter()
         .map(|(id, run)| {
             let mut bytes = Vec::new();
-            run_parts(run, |part| {
-                bytes.extend_from_slice(part);
-                Ok(())
-            })
-            .unwrap();
+            encode_run(run, &mut bytes).unwrap();
             (*id, bytes)
         })
         .collect();
@@ -679,10 +676,7 @@ fn incremental_checkpoints_write_only_new_runs_and_gc_keeps_two_commits() {
     assert_eq!((first.runs_written, first.runs_reused), (1, 0));
     assert_eq!(first.bytes_reused, 0);
     for (id, bytes) in &expected {
-        assert_eq!(
-            &fs::read(dir.join(RUNS).join(run_name(*id))).unwrap(),
-            bytes
-        );
+        assert_eq!(&fs::read(Folder::Runs.path(&dir, *id)).unwrap(), bytes);
     }
     let original = manifest(&dir);
     // Keep the overwrite as a waiting key stream and value file
@@ -722,10 +716,7 @@ fn incremental_checkpoints_write_only_new_runs_and_gc_keeps_two_commits() {
     );
     assert!(second.bytes_written < first.bytes_written / 10);
     for (id, bytes) in &expected {
-        assert_eq!(
-            &fs::read(dir.join(RUNS).join(run_name(*id))).unwrap(),
-            bytes
-        );
+        assert_eq!(&fs::read(Folder::Runs.path(&dir, *id)).unwrap(), bytes);
     }
 
     assert_eq!(second_manifest.waiting.len(), 2);
@@ -763,10 +754,10 @@ fn incremental_checkpoints_write_only_new_runs_and_gc_keeps_two_commits() {
     );
     assert_eq!(fourth.bytes_reused, third_manifest.runs[0].len);
     for entry in &second_manifest.runs {
-        assert!(!dir.join(RUNS).join(run_name(entry.id)).exists());
+        assert!(!Folder::Runs.path(&dir, entry.id).exists());
     }
     for entry in &second_manifest.waiting {
-        assert!(!dir.join(RUNS).join(run_name(entry.id)).exists());
+        assert!(!Folder::Runs.path(&dir, entry.id).exists());
     }
     // Recovery preserves IDs and the persisted filter exactly, allowing a
     // metadata-only checkpoint without rehashing any keys or rewriting files.

@@ -70,7 +70,7 @@ fn waiting_keys_and_values_are_checked_reused_and_reclaimed() {
     assert!(current.waiting.iter().any(|w| w.records != 0));
     let mut files = vec![];
     for w in &current.waiting {
-        let file = dir.0.join(RUNS).join(run_name(w.id));
+        let file = Folder::Runs.path(&dir.0, w.id);
         let bytes = fs::read(&file).unwrap();
         let mut changed = bytes.clone();
         let end = changed.len() - 1;

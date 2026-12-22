@@ -237,7 +237,7 @@ fn a_crash_between_two_checkpoints_recovers_one_of_them() {
             .tables
             .iter()
             .chain(&previous.tables)
-            .map(|t| run_name(t.id))
+            .map(|t| format!("{:032x}", t.id))
             .collect();
         listed.sort();
         listed.dedup();

@@ -660,12 +660,12 @@ fn damaged_or_missing_files_are_rejected_and_never_replaced_by_an_empty_engine()
     assert_eq!(damage(&run), Damage::Checksum);
     restore();
 
-    // A filter has its own checksum, checked before it is trusted.
+    // The filters after the run are part of the file.
     let filter_at = run_payloads(&scratch.0)[1].1;
     let mut filter_damage = fs::read(&run).unwrap();
     filter_damage[filter_at] ^= 1;
     fs::write(&run, &filter_damage).unwrap();
-    assert_eq!(damage(&run), Damage::FilterChecksum);
+    assert_eq!(damage(&run), Damage::Checksum);
     restore();
 
     fs::write(&run, &bytes[..middle]).unwrap();
