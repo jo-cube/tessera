@@ -16,13 +16,13 @@
 //! 4. the removal of files that neither this generation nor the one before
 //!    it needs, once the rename is synced.
 //!
-//! Every step is synced before the next. So a crash before the rename leaves
-//! `CURRENT` naming the previous generation, of which nothing has been
+//! Steps 1 to 3 are each synced before the next. So a crash before the rename
+//! leaves `CURRENT` naming the previous generation, of which nothing has been
 //! touched, and a crash after it leaves a new generation that is complete.
 //! The next commit removes what is left over.
 //!
 //! Opening reads exactly the generation in `CURRENT`, checks every file and
-//! changes nothing (`recover.rs`). The writer runs the checks of the manifest
+//! changes none (`recover.rs`). The writer runs the checks of the manifest
 //! and of the schedule in it before it commits, so that no commit replaces a
 //! generation that opens by one that does not.
 //!
