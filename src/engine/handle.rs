@@ -102,6 +102,14 @@ impl Shared {
         }
     }
 
+    fn enter_name(&self, name: &str) -> Result<RwLockReadGuard<'_, bool>> {
+        let open = self.enter()?;
+        if !valid_name(name) {
+            return Err(invalid_name(name));
+        }
+        Ok(open)
+    }
+
     fn stop_workers(&self) -> Result<(), BackgroundError> {
         let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
         self.core.waves.stop();
@@ -246,7 +254,7 @@ impl Engine {
     /// creating the keyspace would exceed the limit; [`ErrorKind::Stopped`] after
     /// [`Engine::close`].
     pub fn keyspace(&self, name: &str) -> Result<Keyspace> {
-        Ok(self.open_keyspace(name, true)?.unwrap())
+        self.open_keyspace(name, None)
     }
 
     /// Returns the keyspace `name` with `options`, creating it if it does not
@@ -264,44 +272,38 @@ impl Engine {
     /// keyspace would exceed the limit; [`ErrorKind::Stopped`] after
     /// [`Engine::close`].
     pub fn keyspace_with(&self, name: &str, options: KeyspaceOptions) -> Result<Keyspace> {
-        let _open = self.shared.enter()?;
-        if !valid_name(name) {
-            return Err(invalid_name(name));
-        }
-        options.prefix_filter.validate()?;
-        let mut state = self.core.write_shared();
-        if let Some(&id) = state.names.get(name) {
-            let space = state.space_mut(id);
-            space.prefix_filter.store(
-                options.prefix_filter.tag(),
-                std::sync::atomic::Ordering::Release,
-            );
-            return Ok(self.handle(id, space));
-        }
-        let id =
-            state.create_keyspace(name, options.prefix_filter, &self.core.gates.dir_version)?;
-        Ok(self.handle(id, &state.keyspaces[&id]))
+        self.open_keyspace(name, Some(options.prefix_filter))
     }
 
-    fn open_keyspace(&self, name: &str, create: bool) -> Result<Option<Keyspace>> {
-        let _open = self.shared.enter()?;
-        if !valid_name(name) {
-            return Err(invalid_name(name));
+    fn lookup(&self, name: &str) -> Option<Keyspace> {
+        let state = self.core.read_shared();
+        let &id = state.names.get(name)?;
+        Some(self.handle(id, &state.keyspaces[&id]))
+    }
+
+    fn open_keyspace(&self, name: &str, filter: Option<PrefixFilter>) -> Result<Keyspace> {
+        let _open = self.shared.enter_name(name)?;
+        if let Some(rule) = filter {
+            rule.validate()?;
+        } else if let Some(space) = self.lookup(name) {
+            return Ok(space);
         }
-        {
-            let state = self.core.read_shared();
-            match state.names.get(name) {
-                None if !create => return Ok(None),
-                None => {}
-                Some(&id) => return Ok(Some(self.handle(id, &state.keyspaces[&id]))),
-            }
-        }
+
+        // Another caller may have created the name since the lookup.
         let mut state = self.core.write_shared();
         if let Some(&id) = state.names.get(name) {
-            return Ok(Some(self.handle(id, &state.keyspaces[&id])));
+            let space = &state.keyspaces[&id];
+            if let Some(rule) = filter {
+                space.prefix_filter.store(rule.tag(), Ordering::Release);
+            }
+            return Ok(self.handle(id, space));
         }
-        let id = state.create_keyspace(name, PrefixFilter::None, &self.core.gates.dir_version)?;
-        Ok(Some(self.handle(id, &state.keyspaces[&id])))
+        let id = state.create_keyspace(
+            name,
+            filter.unwrap_or_default(),
+            &self.core.gates.dir_version,
+        )?;
+        Ok(self.handle(id, &state.keyspaces[&id]))
     }
 
     /// Returns the keyspace `name` if it exists, and `None` otherwise; unlike
@@ -322,7 +324,8 @@ impl Engine {
     /// [`ErrorKind::InvalidInput`] for a name outside the rules;
     /// [`ErrorKind::Stopped`] after [`Engine::close`].
     pub fn existing_keyspace(&self, name: &str) -> Result<Option<Keyspace>> {
-        self.open_keyspace(name, false)
+        let _open = self.shared.enter_name(name)?;
+        Ok(self.lookup(name))
     }
 
     fn handle(&self, id: u32, space: &KeyspaceState) -> Keyspace {
@@ -354,10 +357,7 @@ impl Engine {
     /// [`ErrorKind::InvalidInput`] for a name outside the rules;
     /// [`ErrorKind::Stopped`] after [`Engine::close`].
     pub fn drop_keyspace(&self, name: &str) -> Result<bool> {
-        let _open = self.shared.enter()?;
-        if !valid_name(name) {
-            return Err(invalid_name(name));
-        }
+        let _open = self.shared.enter_name(name)?;
         Ok(self.core.drop_keyspace(name))
     }
 
@@ -557,16 +557,8 @@ impl Engine {
         let usage = self.core.usage_stats(&state);
         let keyspaces: Vec<_> = state
             .names
-            .iter()
-            .map(|(name, id)| {
-                let space = &state.keyspaces[id];
-                let (_, stored, logical_bytes) = self.core.storage(*id, space);
-                KeyspaceStats {
-                    name: name.to_string(),
-                    stored_bytes: stored,
-                    logical_bytes,
-                }
-            })
+            .values()
+            .map(|&id| self.core.space_stats(id, &state.keyspaces[&id]))
             .collect();
         let stored_bytes = keyspaces.iter().map(|ks| ks.stored_bytes).sum();
         let logical_bytes = keyspaces.iter().map(|ks| ks.logical_bytes).sum();
@@ -747,11 +739,10 @@ impl Keyspace {
     }
 
     /// Names this keyspace in a dropped-keyspace error.
-    pub(super) fn named(&self, error: Error) -> Error {
-        if error.kind() == ErrorKind::KeyspaceDropped {
-            Error::keyspace_dropped(&self.name)
-        } else {
-            error
+    fn named(&self, error: UpdateError) -> Error {
+        match error {
+            UpdateError::KeyspaceDropped => Error::keyspace_dropped(&self.name),
+            other => other.into(),
         }
     }
 
@@ -782,7 +773,7 @@ impl Keyspace {
         self.shared
             .core
             .update(partition, self.id, &self.live, key, value)
-            .map_err(|error| self.named(error.into()))?;
+            .map_err(|error| self.named(error))?;
         Ok(())
     }
 
@@ -809,15 +800,19 @@ impl Keyspace {
     pub fn stats(&self) -> Result<KeyspaceStats> {
         let _open = self.shared.enter()?;
         let state = self.shared.core.read_shared();
-        let space = state
-            .keyspace(self.id)
-            .map_err(|error| self.named(error.into()))?;
-        let (_, stored, logical_bytes) = self.shared.core.storage(self.id, space);
-        Ok(KeyspaceStats {
-            name: self.name.to_string(),
-            stored_bytes: stored,
+        let space = state.keyspace(self.id).map_err(|error| self.named(error))?;
+        Ok(self.shared.core.space_stats(self.id, space))
+    }
+}
+
+impl Core {
+    fn space_stats(&self, id: u32, space: &KeyspaceState) -> KeyspaceStats {
+        let (_, stored_bytes, logical_bytes) = self.storage(id, space);
+        KeyspaceStats {
+            name: space.name.to_string(),
+            stored_bytes,
             logical_bytes,
-        })
+        }
     }
 }
 

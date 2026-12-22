@@ -429,11 +429,6 @@ impl SharedState {
         self.keyspaces.get(&id).ok_or(UpdateError::KeyspaceDropped)
     }
 
-    /// The live keyspace `id`, which the caller knows is live.
-    pub(super) fn space_mut(&mut self, id: u32) -> &mut KeyspaceState {
-        self.keyspaces.get_mut(&id).expect("a live keyspace")
-    }
-
     /// Creates keyspace `name` with the next ID.
     pub(super) fn create_keyspace(
         &mut self,
