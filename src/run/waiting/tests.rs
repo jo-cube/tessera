@@ -300,10 +300,14 @@ fn pooled_values_are_pinned_and_damaged_pages_fail_closed() {
 #[test]
 fn prepared_waiting_pages_and_packed_blocks_share_a_decoder_dictionary() {
     let pool = ChunkPool::new(0);
-    let mut dict = crate::run::tests::dictionary::trained(3, pool.ledger().clone());
-    let packed_bytes = dict.memory();
-    Arc::get_mut(&mut dict).unwrap().prepare_waiting();
-    assert!(dict.memory() > packed_bytes);
+    let dict = crate::run::tests::dictionary::trained(3, pool.ledger().clone());
+    assert!(dict.waiting.is_some());
+    let recovered =
+        crate::run::SharedDictionary::new(dict.id, dict.bytes.to_vec(), pool.ledger().clone())
+            .unwrap();
+    assert!(recovered.waiting.is_some());
+    assert_eq!(dict.memory(), recovered.memory());
+    drop(recovered);
     assert_eq!(pool.ledger().used(), dict.memory());
     {
         let mut flush = Flush::new(Codec::Zstd, Some(&dict));

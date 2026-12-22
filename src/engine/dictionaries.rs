@@ -369,7 +369,7 @@ impl Core {
         // when none of the training windows compressed.
         let skip = job.context.active().is_none()
             && crate::run::incompressible_sample(&train, &sizes, self.encoding);
-        let mut candidate = if skip {
+        let candidate = if skip {
             None
         } else {
             SharedDictionary::train(&train, &sizes, job.target, Arc::clone(self.chunks.ledger()))
@@ -386,9 +386,6 @@ impl Core {
             evaluate(&held, Some(d.clone()), self.encoding)
                 + d.bytes.len() as f64 * raw as f64 / job.raw.max(raw as u64) as f64
         });
-        if let Some(dict) = candidate.as_mut().and_then(Arc::get_mut) {
-            dict.prepare_waiting();
-        }
         let _catalog = self.write_shared();
         let mut state = job
             .context

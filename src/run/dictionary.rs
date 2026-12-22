@@ -122,26 +122,22 @@ impl SharedDictionary {
         }
         let ddict = DDict::try_create(&bytes)?;
         let cdict = CDict::try_create(&bytes, super::codec::ZSTD_LEVEL)?;
-        let charged = size_of::<Self>() + bytes.len() + ddict.sizeof() + cdict.sizeof();
+        // Both trained and recovered dictionaries can encode waiting pages.
+        // If the fast tables cannot be allocated, the packed tables work too.
+        let waiting = CDict::try_create(&bytes, super::codec::WAITING_LEVEL);
+        let charged = size_of::<Self>()
+            + bytes.len()
+            + ddict.sizeof()
+            + cdict.sizeof()
+            + waiting.as_ref().map_or(0, CDict::sizeof);
         Some(Arc::new(Self {
             id,
             bytes: bytes.into_boxed_slice(),
             cdict,
-            waiting: None,
+            waiting,
             ddict,
             charge: ledger.charge(Account::Dictionaries, charged),
         }))
-    }
-
-    /// Prepare once before publication. A failed allocation leaves the
-    /// ordinary tables available for both kinds of file.
-    pub(crate) fn prepare_waiting(&mut self) {
-        if self.waiting.is_none()
-            && let Some(tables) = CDict::try_create(&self.bytes, super::codec::WAITING_LEVEL)
-        {
-            self.charge.resize(self.charge.bytes() + tables.sizeof());
-            self.waiting = Some(tables);
-        }
     }
 
     pub(crate) fn train(
