@@ -62,7 +62,9 @@ pub use options::{Compression, Options};
 use read::View;
 pub use read::{KeyRange, MultiGet, Reader, Scan, Snapshot};
 use shared_writes::Scope;
-pub(crate) use stats::{EngineStats, FlushReport, KeyspaceDetail};
+#[cfg(test)]
+pub(crate) use stats::EngineStats;
+pub(crate) use stats::{FlushReport, KeyspaceDetail};
 use worker::BackgroundError;
 #[cfg(test)]
 use worker::BackgroundStatus;
@@ -658,29 +660,6 @@ impl Core {
         &self.partitions[0]
     }
 
-    /// Reserve the whole range or leave the counter unchanged. Writers
-    /// holding disjoint partitions can race for the last numbers.
-    fn try_alloc_seqs(&self, count: u64) -> Option<u64> {
-        debug_assert!(count > 0);
-        let previous = self
-            .writes
-            .last_seq
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-                old.checked_add(count)
-            })
-            .ok()?;
-        shared_writes::note(Scope::Global, 1);
-        Some(previous + 1)
-    }
-
-    fn alloc_seqs(&self, count: u64) -> u64 {
-        self.try_alloc_seqs(count).expect(SEQUENCES)
-    }
-
-    fn current_seq(&self) -> u64 {
-        self.writes.last_seq.load(Ordering::Acquire)
-    }
-
     fn add_unreported(base: usize, part: &PartState) -> usize {
         let active = part.active.memory().charged;
         if active >= part.reported_active {
@@ -956,17 +935,6 @@ impl Core {
         Some(room)
     }
 
-    /// Waits until an ingest opens its gate or a keyspace is dropped after
-    /// `seen`, the gate generation observed while holding the partition lock,
-    /// or returns `Stopped` on shutdown.
-    fn wait_for_ingest_gate_since(&self, seen: u64) -> Result<(), UpdateError> {
-        self.ingest_gate.wait_since(seen, &self.closing, || {
-            #[cfg(test)]
-            self.ingest_gate_waits.fetch_add(1, Ordering::SeqCst);
-        });
-        self.check_writing()
-    }
-
     pub(super) fn wait_for_cohort(&self, target: u64) -> Result<(), UpdateError> {
         while !self
             .cohorts
@@ -1026,25 +994,6 @@ impl Core {
         let actives = parts.iter().map(|part| part.active.latest()).collect();
         *self.actives.lock().unwrap_or_else(PoisonError::into_inner) = actives;
         self.gates.dir_version.fetch_add(1, Ordering::Release);
-    }
-
-    /// Makes what was written to `parts`, up to the sequence number given for
-    /// each, visible at once. The caller holds their write locks and has not
-    /// yet answered for any of the writes.
-    fn commit(&self, parts: impl Iterator<Item = (usize, u64)> + Clone) {
-        shared_writes::note(Scope::Global, 1);
-        self.commits
-            .commit(parts.map(|(p, seq)| (&self.partitions[p].commits, seq)));
-    }
-
-    /// [`commit`](Self::commit) for all that was written to `parts`.
-    fn commit_parts(&self, parts: &[usize], guards: &[PartWriteGuard<'_>]) {
-        self.commit(
-            parts
-                .iter()
-                .zip(guards)
-                .map(|(&p, part)| (p, part.last_seq)),
-        );
     }
 
     /// The latest value of `key` in keyspace `keyspace`, copied into `value`.
@@ -1125,39 +1074,6 @@ impl Core {
         pins::Pins::snapshot(self, &self.waves)
     }
 
-    /// Drops keyspace `name` and retires its runs, and returns whether it
-    /// was live. Snapshots keep what they hold. Its memtable records stay
-    /// charged until the next flush leaves them out.
-    ///
-    /// Holding every partition lock and the state lock keeps any in-flight
-    /// write from reading or publishing after this; a batch built outside the
-    /// lock checks its keyspaces when it publishes. It does not wait for a
-    /// flush or compaction in progress: each checks the keyspace under the
-    /// state lock when it publishes, and publishes no runs for it if gone.
-    fn drop_keyspace(&self, name: &str) -> bool {
-        if !self.read_shared().names.contains_key(name) {
-            return false;
-        }
-        let _parts = self.write_all_partitions();
-        let mut shared = self.write_shared();
-        let Some(&id) = shared.names.get(name) else {
-            return false;
-        };
-        if !shared.remove_keyspace(name, &self.gates.dir_version) {
-            return false;
-        }
-        let retired = self.waves.remove(self, id);
-        drop(shared);
-        drop(_parts);
-        drop(retired);
-        if let Some(records) = &self.records {
-            records.forget_prefix(KeyPrefix::new(id).as_bytes());
-        }
-        self.evict_reader_caches();
-        self.ingest_gate.notify();
-        true
-    }
-
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     fn flush(&self) -> Result<FlushReport, BackgroundError> {
         let before = self.read_shared().flush_totals;
@@ -1221,133 +1137,6 @@ impl Core {
     #[cfg(any(test, feature = "diagnostics"))]
     fn complete_compaction(&self) -> Result<(), BackgroundError> {
         self.waves.settle(self)
-    }
-
-    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
-    fn stats(&self) -> EngineStats {
-        let parts = self.read_all_partitions();
-        let shared = self.read_shared();
-        let mut retained = shared.retained();
-        // Catalog backings remain charged in Runs until final drop.
-        // Classify pins for reporting without charging the ledger twice.
-        let pins = self.waves.retained();
-        retained.sources += pins.sources;
-        retained.run_bytes += pins.run_bytes;
-        retained.held_bytes += pins.held_bytes;
-        let usage = self.usage_stats(&shared);
-        let (spaces, dictionaries) = self.keyspace_stats_in(&shared);
-        let sum = |field: fn(&KeyspaceDetail) -> usize| spaces.iter().map(field).sum::<usize>();
-        let most =
-            |field: fn(&KeyspaceDetail) -> usize| spaces.iter().map(field).max().unwrap_or(0);
-        let sum_usage = |a: MemoryUsage, b: MemoryUsage| MemoryUsage {
-            payload: a.payload + b.payload,
-            arena_bytes: a.arena_bytes + b.arena_bytes,
-            charged: a.charged + b.charged,
-            budget: a.budget + b.budget,
-        };
-        let active = parts.iter().fold(
-            MemoryUsage {
-                budget: self.memtable_budget,
-                ..MemoryUsage::default()
-            },
-            |acc, part| MemoryUsage {
-                budget: acc.budget,
-                ..sum_usage(acc, part.active.memory())
-            },
-        );
-        let visible = self.cohorts.visible();
-        let mut frozen_tables = 0usize;
-        let frozen = visible
-            .iter()
-            .flat_map(|c| c.tables())
-            .map(|t| {
-                frozen_tables += 1;
-                t.memory()
-            })
-            .reduce(sum_usage);
-
-        EngineStats {
-            build: self.chunks.counters(),
-            filter_bytes: sum(|space| space.filter_bytes),
-            index_bytes: sum(|space| space.index_bytes),
-            chunk_bytes_held: sum(|space| space.chunk_bytes_held),
-            block_bytes_live: sum(|space| space.block_bytes_live),
-            used: usage.used,
-            memory_limit: self.memory_limit,
-            memtable_bytes: usage.memtables,
-            snapshot_bytes: usage.snapshots + pins.bytes,
-            pool_unaccounted_bytes: usage.pool_unaccounted,
-            build_output_bytes: usage.build_output,
-            build_workspace_bytes: usage.build_workspace,
-            directory_bytes: usage.directory,
-            reader_bytes: usage.readers,
-            pool_reserve_bytes: usage.pool_reserve,
-            pool_in_use_bytes: usage.pool_in_use,
-            pool_reserve_limit: usage.pool_cap,
-            last_seq: self.current_seq(),
-            active,
-            frozen,
-            frozen_tables,
-            runs: sum(|space| space.runs),
-            run_bytes: sum(|s| s.run_bytes),
-            held_bytes: sum(|s| s.held_bytes) + usage.dictionaries.saturating_sub(dictionaries),
-            max_overlap: most(|space| space.max_overlap),
-            snapshots: Arc::strong_count(&self.snapshots) - 1,
-            retained_sources: retained.sources,
-            retained_bytes: usage.snapshots + pins.bytes,
-            retained_run_bytes: retained.run_bytes,
-            retained_held_bytes: retained.held_bytes,
-            max_waiting_rows: most(|s| s.waiting_rows),
-            waiting_files: sum(|space| space.waiting_files),
-            max_stripes: most(|space| space.stripes),
-            partitions: self.partitions.len(),
-            flushes: shared.flushes,
-            flushed_bytes: shared.flushed_bytes,
-            keyspaces: spaces.len(),
-        }
-    }
-
-    /// Stored bytes for each live keyspace, in name order.
-    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
-    fn keyspace_stats(&self) -> Vec<KeyspaceDetail> {
-        self.keyspace_stats_in(&self.read_shared()).0
-    }
-
-    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
-    fn keyspace_stats_in(&self, state: &SharedState) -> (Vec<KeyspaceDetail>, usize) {
-        // Stored dictionary bytes already occur in run_bytes. Subtract the
-        // same set from the ledger, including older dictionaries retained
-        // by a published file after training replaces the active one.
-        let mut dictionaries = 0;
-        let spaces = state
-            .names
-            .values()
-            .map(|id| {
-                let space = &state.keyspaces[id];
-                if let Some(pic) = self.waves.picture(*id) {
-                    let bytes = pic.dictionary_storage(space);
-                    dictionaries += bytes;
-                    return pic.detail(space, bytes);
-                }
-                let bytes = space.dictionary_storage();
-                dictionaries += bytes;
-                KeyspaceDetail {
-                    name: space.name.to_string(),
-                    run_bytes: bytes,
-                    stripes: 1,
-                    ..Default::default()
-                }
-            })
-            .collect();
-        (spaces, dictionaries)
-    }
-
-    fn storage(&self, id: u32, space: &KeyspaceState) -> (usize, usize, usize) {
-        if let Some(pic) = self.waves.picture(id) {
-            let (runs, bytes, logical) = pic.storage();
-            return (runs, bytes + pic.dictionary_storage(space), logical);
-        }
-        (0, space.dictionary_storage(), 0)
     }
 
     fn read_partition_at(&self, slot: usize) -> PartReadGuard<'_> {

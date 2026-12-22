@@ -470,6 +470,41 @@ impl SharedState {
     }
 }
 
+impl Core {
+    /// Drops keyspace `name` and retires its runs, and returns whether it
+    /// was live. Snapshots keep what they hold. Its memtable records stay
+    /// charged until the next flush leaves them out.
+    ///
+    /// Holding every partition lock and the state lock keeps any in-flight
+    /// write from reading or publishing after this; a batch built outside the
+    /// lock checks its keyspaces when it publishes. It does not wait for a
+    /// flush or compaction in progress: each checks the keyspace under the
+    /// state lock when it publishes, and publishes no runs for it if gone.
+    pub(super) fn drop_keyspace(&self, name: &str) -> bool {
+        if !self.read_shared().names.contains_key(name) {
+            return false;
+        }
+        let _parts = self.write_all_partitions();
+        let mut shared = self.write_shared();
+        let Some(&id) = shared.names.get(name) else {
+            return false;
+        };
+        if !shared.remove_keyspace(name, &self.gates.dir_version) {
+            return false;
+        }
+        let retired = self.waves.remove(self, id);
+        drop(shared);
+        drop(_parts);
+        drop(retired);
+        if let Some(records) = &self.records {
+            records.forget_prefix(KeyPrefix::new(id).as_bytes());
+        }
+        self.evict_reader_caches();
+        self.ingest_gate.notify();
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

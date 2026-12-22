@@ -226,3 +226,132 @@ fn publishing_a_flush_at_the_counter_limit_keeps_the_data_readable() {
     assert_eq!(stats.flushed_bytes, report.run_bytes as u64 - 1);
     assert_eq!(e.reader().get(&ks, b"key").unwrap(), Some(&b"value"[..]));
 }
+
+impl Core {
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    pub(super) fn stats(&self) -> EngineStats {
+        let parts = self.read_all_partitions();
+        let shared = self.read_shared();
+        let mut retained = shared.retained();
+        // Catalog backings remain charged in Runs until final drop.
+        // Classify pins for reporting without charging the ledger twice.
+        let pins = self.waves.retained();
+        retained.sources += pins.sources;
+        retained.run_bytes += pins.run_bytes;
+        retained.held_bytes += pins.held_bytes;
+        let usage = self.usage_stats(&shared);
+        let (spaces, dictionaries) = self.keyspace_stats_in(&shared);
+        let sum = |field: fn(&KeyspaceDetail) -> usize| spaces.iter().map(field).sum::<usize>();
+        let most =
+            |field: fn(&KeyspaceDetail) -> usize| spaces.iter().map(field).max().unwrap_or(0);
+        let sum_usage = |a: MemoryUsage, b: MemoryUsage| MemoryUsage {
+            payload: a.payload + b.payload,
+            arena_bytes: a.arena_bytes + b.arena_bytes,
+            charged: a.charged + b.charged,
+            budget: a.budget + b.budget,
+        };
+        let active = parts.iter().fold(
+            MemoryUsage {
+                budget: self.memtable_budget,
+                ..MemoryUsage::default()
+            },
+            |acc, part| MemoryUsage {
+                budget: acc.budget,
+                ..sum_usage(acc, part.active.memory())
+            },
+        );
+        let visible = self.cohorts.visible();
+        let mut frozen_tables = 0usize;
+        let frozen = visible
+            .iter()
+            .flat_map(|c| c.tables())
+            .map(|t| {
+                frozen_tables += 1;
+                t.memory()
+            })
+            .reduce(sum_usage);
+
+        EngineStats {
+            build: self.chunks.counters(),
+            filter_bytes: sum(|space| space.filter_bytes),
+            index_bytes: sum(|space| space.index_bytes),
+            chunk_bytes_held: sum(|space| space.chunk_bytes_held),
+            block_bytes_live: sum(|space| space.block_bytes_live),
+            used: usage.used,
+            memory_limit: self.memory_limit,
+            memtable_bytes: usage.memtables,
+            snapshot_bytes: usage.snapshots + pins.bytes,
+            pool_unaccounted_bytes: usage.pool_unaccounted,
+            build_output_bytes: usage.build_output,
+            build_workspace_bytes: usage.build_workspace,
+            directory_bytes: usage.directory,
+            reader_bytes: usage.readers,
+            pool_reserve_bytes: usage.pool_reserve,
+            pool_in_use_bytes: usage.pool_in_use,
+            pool_reserve_limit: usage.pool_cap,
+            last_seq: self.current_seq(),
+            active,
+            frozen,
+            frozen_tables,
+            runs: sum(|space| space.runs),
+            run_bytes: sum(|s| s.run_bytes),
+            held_bytes: sum(|s| s.held_bytes) + usage.dictionaries.saturating_sub(dictionaries),
+            max_overlap: most(|space| space.max_overlap),
+            snapshots: Arc::strong_count(&self.snapshots) - 1,
+            retained_sources: retained.sources,
+            retained_bytes: usage.snapshots + pins.bytes,
+            retained_run_bytes: retained.run_bytes,
+            retained_held_bytes: retained.held_bytes,
+            max_waiting_rows: most(|s| s.waiting_rows),
+            waiting_files: sum(|space| space.waiting_files),
+            max_stripes: most(|space| space.stripes),
+            partitions: self.partitions.len(),
+            flushes: shared.flushes,
+            flushed_bytes: shared.flushed_bytes,
+            keyspaces: spaces.len(),
+        }
+    }
+
+    /// Stored bytes for each live keyspace, in name order.
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    pub(super) fn keyspace_stats(&self) -> Vec<KeyspaceDetail> {
+        self.keyspace_stats_in(&self.read_shared()).0
+    }
+
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    pub(super) fn keyspace_stats_in(&self, state: &SharedState) -> (Vec<KeyspaceDetail>, usize) {
+        // Stored dictionary bytes already occur in run_bytes. Subtract the
+        // same set from the ledger, including older dictionaries retained
+        // by a published file after training replaces the active one.
+        let mut dictionaries = 0;
+        let spaces = state
+            .names
+            .values()
+            .map(|id| {
+                let space = &state.keyspaces[id];
+                if let Some(pic) = self.waves.picture(*id) {
+                    let bytes = pic.dictionary_storage(space);
+                    dictionaries += bytes;
+                    return pic.detail(space, bytes);
+                }
+                let bytes = space.dictionary_storage();
+                dictionaries += bytes;
+                KeyspaceDetail {
+                    name: space.name.to_string(),
+                    run_bytes: bytes,
+                    stripes: 1,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        (spaces, dictionaries)
+    }
+
+    pub(super) fn storage(&self, id: u32, space: &KeyspaceState) -> (usize, usize, usize) {
+        if let Some(pic) = self.waves.picture(id) {
+            let (runs, bytes, logical) = pic.storage();
+            return (runs, bytes + pic.dictionary_storage(space), logical);
+        }
+        (0, space.dictionary_storage(), 0)
+    }
+}

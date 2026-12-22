@@ -473,6 +473,17 @@ impl Core {
 
         Ok(seq)
     }
+
+    /// Waits until an ingest opens its gate or a keyspace is dropped after
+    /// `seen`, the gate generation observed while holding the partition lock,
+    /// or returns `Stopped` on shutdown.
+    pub(super) fn wait_for_ingest_gate_since(&self, seen: u64) -> Result<(), UpdateError> {
+        self.ingest_gate.wait_since(seen, &self.closing, || {
+            #[cfg(test)]
+            self.ingest_gate_waits.fetch_add(1, Ordering::SeqCst);
+        });
+        self.check_writing()
+    }
 }
 
 #[cfg(test)]
