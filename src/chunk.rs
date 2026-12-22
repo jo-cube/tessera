@@ -13,19 +13,13 @@ use crate::ledger::Ledger;
 pub(crate) const CHUNK_BYTES: usize = 1 << 20;
 const MAX_RESERVE_BYTES: usize = 32 << 20;
 
-/// The free reserve's bound `R`: `min(32 MiB, limit / 32)` in whole chunks,
+/// The free reserve's bound `R`: `min(32 MiB, limit / 128)` in whole chunks,
 /// or 32 MiB without a limit.
 pub(crate) fn free_reserve(memory_limit: Option<usize>) -> usize {
     let bytes = memory_limit.map_or(MAX_RESERVE_BYTES, |limit| {
-        (limit / 32).min(MAX_RESERVE_BYTES)
+        (limit / 128).min(MAX_RESERVE_BYTES)
     });
     bytes / CHUNK_BYTES * CHUNK_BYTES
-}
-
-#[derive(Debug)]
-struct State {
-    free: Vec<Box<[u8]>>,
-    limit: usize,
 }
 
 /// Per-partition usage counters, cache-line isolated so writers in different
@@ -52,7 +46,8 @@ impl UsageSlot {
 
 #[derive(Debug)]
 struct Pool {
-    state: Mutex<State>,
+    free: Mutex<Vec<Box<[u8]>>>,
+    limit: usize,
     arena_bytes: AtomicUsize,
     /// Partitioned slack and ingestion counters, summed on read.
     slots: Arc<[UsageSlot]>,
@@ -126,10 +121,8 @@ impl ChunkPool {
         ledger.track_pool(Arc::clone(&slots));
         Self(Arc::new(Pool {
             arena_bytes: AtomicUsize::new(CHUNK_BYTES),
-            state: Mutex::new(State {
-                free: Vec::new(),
-                limit: reserve_bytes / CHUNK_BYTES,
-            }),
+            free: Mutex::default(),
+            limit: reserve_bytes / CHUNK_BYTES,
             slots,
             counters: Counters::default(),
             ledger,
@@ -219,14 +212,15 @@ impl ChunkPool {
             .each_ref()
             .map(|slot| slot.each_ref().map(|n| n.load(Ordering::Relaxed)))
     }
-    /// Set once before the first write. A sparse table can otherwise
+    /// Set before the first write. A sparse table can otherwise
     /// leave one full chunk per partition pinned by every snapshot.
-    pub(crate) fn limit_arena(&self, limit: usize, partitions: usize) -> usize {
+    pub(crate) fn limit_arena(&self, limit: usize, partitions: usize) {
         let size = (limit / (256 * partitions)).clamp(32 << 10, CHUNK_BYTES);
         self.0.arena_bytes.store(size, Ordering::Relaxed);
-        let mut state = self.0.state.lock().unwrap();
-        state.limit = state.limit.min(limit / 128 / CHUNK_BYTES);
-        state.limit * CHUNK_BYTES
+    }
+
+    pub(crate) fn reserve_limit(&self) -> usize {
+        self.0.limit * CHUNK_BYTES
     }
 
     pub(crate) fn arena_bytes(&self) -> usize {
@@ -244,19 +238,14 @@ impl ChunkPool {
         } else {
             self.arena_bytes()
         };
-        let bytes = {
-            let mut state = self
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            self.0.ledger.checkout(capacity);
-            self.0.slots[slot]
-                .slack
-                .fetch_add(capacity, Ordering::Relaxed);
-            (capacity == CHUNK_BYTES)
-                .then(|| state.free.pop())
-                .flatten()
+        self.0.ledger.checkout(capacity);
+        self.0.slots[slot]
+            .slack
+            .fetch_add(capacity, Ordering::Relaxed);
+        let bytes = if capacity == CHUNK_BYTES && self.0.limit != 0 {
+            self.0.free.lock().unwrap_or_else(|e| e.into_inner()).pop()
+        } else {
+            None
         }
         .unwrap_or_else(|| vec![0; capacity].into_boxed_slice());
         Chunk {
@@ -274,30 +263,19 @@ impl ChunkPool {
         let (reserve, in_use, cap, _) = self.accounting();
         (reserve, in_use, cap)
     }
-    /// Pool sizes under the mutex. Appends can still change the slack.
+    /// Pool counters sampled separately, exact when the pool is idle.
     pub(crate) fn accounting(&self) -> (usize, usize, usize, usize) {
-        let state = self
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let free = self.0.free.lock().unwrap_or_else(|e| e.into_inner()).len();
         (
-            state.free.len() * CHUNK_BYTES,
+            free * CHUNK_BYTES,
             self.0.ledger.checked_out(),
-            state.limit * CHUNK_BYTES,
+            self.reserve_limit(),
             self.0.ledger.pool_slack(),
         )
     }
     #[cfg(test)]
     pub(crate) fn trim(&self) {
-        let dropped = {
-            let mut state = self
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            std::mem::take(&mut state.free)
-        };
+        let dropped = std::mem::take(&mut *self.0.free.lock().unwrap_or_else(|e| e.into_inner()));
         drop(dropped);
     }
 }
@@ -390,15 +368,17 @@ impl Clone for Chunk {
 
 impl Drop for Chunk {
     fn drop(&mut self) {
-        if let Some(pool) = self.pool.upgrade() {
-            let mut state = pool.state.lock().unwrap_or_else(|error| error.into_inner());
-            pool.ledger
-                .return_chunk(self.slot, self.used, self.bytes.len());
-            if self.bytes.len() == CHUNK_BYTES && state.free.len() < state.limit {
-                state.free.push(std::mem::take(&mut self.bytes));
-            }
-        } else if let Some(ledger) = &self.ledger {
+        if let Some(ledger) = &self.ledger {
             ledger.return_chunk(self.slot, self.used, self.bytes.len());
+        }
+        if self.bytes.len() == CHUNK_BYTES
+            && let Some(pool) = self.pool.upgrade()
+            && pool.limit != 0
+        {
+            let mut free = pool.free.lock().unwrap_or_else(|e| e.into_inner());
+            if free.len() < pool.limit {
+                free.push(std::mem::take(&mut self.bytes));
+            }
         }
     }
 }
@@ -634,11 +614,11 @@ mod tests {
     }
 
     #[test]
-    fn the_free_reserve_is_a_thirty_second_of_the_limit_up_to_32_mib() {
+    fn the_free_reserve_is_a_128th_of_the_limit_in_whole_chunks_up_to_32_mib() {
         assert_eq!(free_reserve(None), 32 << 20);
         assert_eq!(free_reserve(Some(20 << 30)), 32 << 20);
-        assert_eq!(free_reserve(Some(256 << 20)), 8 << 20);
-        assert_eq!(free_reserve(Some(100 << 20)), 3 << 20);
+        assert_eq!(free_reserve(Some(256 << 20)), 2 << 20);
+        assert_eq!(free_reserve(Some(100 << 20)), 0);
         assert_eq!(free_reserve(Some(2 << 20)), 0);
     }
 }

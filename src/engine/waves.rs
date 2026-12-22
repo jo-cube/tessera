@@ -50,10 +50,14 @@ impl Pool {
         let budget = options.memory_limit.map(|limit| {
             let share = (limit / 12).min(320 << 20);
             let deletes = (limit / 64).clamp(512 << 10, 8 << 20).min(limit / 16);
-            let free = chunks.limit_arena(limit, parts);
-            chunks
-                .ledger()
-                .configure_limits(share, 0, Some(limit), deletes, free);
+            chunks.limit_arena(limit, parts);
+            chunks.ledger().configure_limits(
+                share,
+                0,
+                Some(limit),
+                deletes,
+                chunks.reserve_limit(),
+            );
             *step = (*step).min((limit / (384 * parts)).max(1));
 
             let b = Budget::new(chunks, options.block_size, limit);

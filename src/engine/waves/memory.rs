@@ -20,7 +20,7 @@ impl Budget {
         // gather. Give the cache room for repeated updates to meet while
         // still reserving it in full beside every concurrent output.
         let cache = (limit / 32).min(40 << 20);
-        let usable = limit - chunks.accounting().2;
+        let usable = limit - chunks.reserve_limit();
         // The weighted cuts aim for less than twice the mean. Include
         // an open output chunk and scratch before starting any sibling.
         let slot =
