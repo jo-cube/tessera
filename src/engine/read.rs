@@ -245,6 +245,139 @@ impl fmt::Debug for Snapshot {
     }
 }
 
+impl Core {
+    pub(super) fn reader_cache<'c>(
+        &self,
+        slot: &'c mut Option<Arc<ReaderCache>>,
+    ) -> &'c Arc<ReaderCache> {
+        slot.get_or_insert_with(|| {
+            let cache = Arc::new(ReaderCache {
+                pins: Mutex::new(None),
+                reading: Mutex::new(()),
+            });
+            shared_writes::note(Scope::Global, 1);
+            let mut caches = self
+                .reader_caches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            caches.retain(|weak| weak.strong_count() > 0);
+            caches.push(Arc::downgrade(&cache));
+            cache
+        })
+    }
+
+    /// Clears stale directory caches on live readers so retired runs are freed
+    /// promptly without waiting for idle readers to make another call. Must be
+    /// called outside engine state locks.
+    pub(super) fn evict_reader_caches(&self) {
+        let current = self.dir_version();
+        for cache in self.live_readers() {
+            let mut slot = cache.pins.lock().unwrap_or_else(PoisonError::into_inner);
+            // A slower publisher can reach this cache after a newer
+            // one. Leave newer pins in place.
+            if slot.as_ref().is_some_and(|p| p.version < current) {
+                let retired = slot.take();
+                drop(slot);
+                drop(retired);
+            }
+        }
+    }
+
+    pub(super) fn live_readers(&self) -> Vec<Arc<ReaderCache>> {
+        let mut caches = self
+            .reader_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut live = Vec::with_capacity(caches.len());
+        caches.retain(|weak| match weak.upgrade() {
+            Some(cache) => {
+                live.push(cache);
+                true
+            }
+            None => false,
+        });
+        live
+    }
+
+    /// The latest value of `key` in keyspace `keyspace`, copied into `value`.
+    fn get<'w>(
+        &self,
+        shared: &handle::Shared,
+        partition: usize,
+        space: &Keyspace,
+        key: &[u8],
+        buffers: &'w mut read::Buffers,
+    ) -> Result<Option<&'w [u8]>> {
+        let keyspace = space.id();
+        let live = space.live();
+        let read::Buffers {
+            value,
+            dir_cache: cache_slot,
+            point,
+            ..
+        } = buffers;
+        let stored = KeyPrefix::new(keyspace);
+        let stored = stored.key(key);
+        let mut copy = |v: Version<'_>| match v.value {
+            Value::Bytes(bytes) => {
+                value.clear();
+                value.extend_from_slice(bytes);
+                true
+            }
+            Value::Tombstone => false,
+        };
+        let pool = &self.waves;
+        let cache = self.reader_cache(cache_slot);
+        let _open = cache.enter(shared)?;
+        let pins = pins::Pins::take(self, pool, cache, keyspace, partition..partition + 1);
+        if !live.load(Ordering::Acquire) {
+            return Err(UpdateError::KeyspaceDropped.into());
+        }
+        let in_memory =
+            (pins.tables(Some(partition)).iter()).find_map(|table| table.read(stored, &mut copy));
+        let result = match (in_memory, pins.picture(keyspace)) {
+            (Some(present), _) => Ok(present),
+            (None, Some(picture)) => {
+                if let Some(records) = &self.records {
+                    value.clear();
+                    value.extend_from_slice(KeyPrefix::new(keyspace).as_bytes());
+                    value.extend_from_slice(key);
+                    if let Some(present) = records.get(value, 0, picture.generation) {
+                        pins.put(self, cache);
+                        return Ok(present.then_some(&value[..]));
+                    }
+                }
+                point
+                    .get_or_insert_default()
+                    .lookup(picture, key, self.blocks.as_deref())
+                    .map(|found| {
+                        let bytes = found.and_then(|v| match v.value {
+                            Value::Bytes(bytes) => Some(bytes),
+                            Value::Tombstone => None,
+                        });
+                        if let Some(records) = &self.records {
+                            #[cfg(test)]
+                            self.run_before_record();
+                            records.insert(value, picture.generation, bytes);
+                        }
+                        if let Some(bytes) = bytes {
+                            value.clear();
+                            value.extend_from_slice(bytes);
+                        }
+                        bytes.is_some()
+                    })
+            }
+            (None, None) => Ok(false),
+        };
+        pins.put(self, cache);
+        Ok(result.map_err(ReadError::from)?.then_some(&value[..]))
+    }
+
+    pub(super) fn snapshot(&self) -> View {
+        pins::Pins::snapshot(self, &self.waves)
+    }
+}
+
 impl ReaderCache {
     pub(super) fn enter(&self, shared: &handle::Shared) -> Result<MutexGuard<'_, ()>> {
         let guard = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
