@@ -166,6 +166,9 @@ These variables add measurements that need no clock:
 - `TESSERA_BENCH_REPLAY_TIDY=1` advances the folds until none is left if the
   settled store is not `tidy`, and reports that state with a `tidied_` prefix.
   The footprint, the reads and everything below then describe the tidy store.
+- `TESSERA_BENCH_REPLAY_COUNTS=1` makes one pass over 20,000 sampled live
+  keys: `counted` lines give the blocks and decoded bytes of a hit and of a
+  scan of ten records, by keyspace.
 - `TESSERA_BENCH_REPLAY_UNLINK=1` deletes the staged oplog once it is in
   memory. Use it with one cell per workload.
 

@@ -13,6 +13,7 @@ const GET_SAMPLE_CAP: usize = 100_000;
 const SCAN_SAMPLE_CAP: usize = 20_000;
 const GET_CHECK_CAP: usize = 10_000;
 const SCAN_CHECK_CAP: usize = 2_000;
+const COUNTED_READS: usize = 20_000;
 const READ_WINDOW: Duration = Duration::from_secs(2);
 const SAMPLE_SEED: u64 = 0x8267_6f6e_6f67_6f01;
 
@@ -870,7 +871,9 @@ fn footprint(
     for (i, l) in diagnostics::stripes(engine).iter().enumerate() {
         println!("stripe,{i},{}", stripe_row(l));
     }
-    let do_reads = std::env::var_os("TESSERA_BENCH_REPLAY_READS").is_some();
+    let timed = std::env::var_os("TESSERA_BENCH_REPLAY_READS").is_some();
+    let counted = std::env::var_os("TESSERA_BENCH_REPLAY_COUNTS").is_some();
+    let do_reads = timed || counted;
     let scan_spec = if do_reads { ScanSpec::from_env() } else { None };
     let mut get_rng = SplitMix64(SAMPLE_SEED);
     let mut get_seen = 0u64;
@@ -960,19 +963,27 @@ fn footprint(
             metric("get_check_value_bytes", vbytes_sum);
         }
 
-        if !get_sample.is_empty() {
+        if counted {
+            count_reads(engine, spaces, &get_sample);
+        }
+
+        if timed && !get_sample.is_empty() {
             run_get_phase(engine, spaces, &get_sample, 1, "get_1t");
             if std::env::var_os("TESSERA_BENCH_REPLAY_SHORT_SCANS").is_none() {
                 run_get_phase(engine, spaces, &get_sample, 4, "get_4t");
             }
         }
 
-        if std::env::var_os("TESSERA_BENCH_REPLAY_SHORT_SCANS").is_some() && !get_sample.is_empty()
+        if timed
+            && std::env::var_os("TESSERA_BENCH_REPLAY_SHORT_SCANS").is_some()
+            && !get_sample.is_empty()
         {
             run_scan_phase(engine, spaces, &get_sample, 1, "short_scan_1t", true);
         }
 
-        if !scan_sample.is_empty() && std::env::var_os("TESSERA_BENCH_REPLAY_SHORT_SCANS").is_none()
+        if timed
+            && !scan_sample.is_empty()
+            && std::env::var_os("TESSERA_BENCH_REPLAY_SHORT_SCANS").is_none()
         {
             {
                 let mut reader = engine.reader();
@@ -992,7 +1003,10 @@ fn footprint(
             run_scan_phase(engine, spaces, &scan_sample, 4, "scan_4t", false);
         }
 
-        if std::env::var_os("TESSERA_BENCH_REPLAY_STEADY").is_some() && !get_sample.is_empty() {
+        if timed
+            && std::env::var_os("TESSERA_BENCH_REPLAY_STEADY").is_some()
+            && !get_sample.is_empty()
+        {
             steady_reads(engine, spaces, &get_sample);
         }
 
@@ -1006,6 +1020,50 @@ fn footprint(
         if let (Some(base_fp), Some(now_fp)) = (base_footprint, phys_footprint_bytes()) {
             metric("post_read_footprint", now_fp.saturating_sub(base_fp));
             metric("post_read_total_ram_bytes", now_fp.saturating_sub(base_fp));
+        }
+    }
+}
+
+/// One pass over the sample: blocks and decoded bytes per hit and per scan
+/// of ten records, without a clock.
+fn count_reads(engine: &Engine, spaces: &[tessera::Keyspace], sample: &[(u8, Vec<u8>)]) {
+    println!("counted,kind,space,ops,records,record_bytes,blocks,values_loaded,decoded");
+    for scan in [false, true] {
+        let mut totals = vec![[0u64; 6]; spaces.len()];
+        let mut reader = engine.reader();
+        for (id, key) in sample.iter().take(COUNTED_READS) {
+            let space = &spaces[usize::from(*id)];
+            let before = reader.counters();
+            let (mut records, mut bytes) = (0, 0);
+            if scan {
+                let mut range = reader.range(space, key.as_slice()..);
+                while records < 10
+                    && let Some((k, v)) = range.next().unwrap()
+                {
+                    records += 1;
+                    bytes += (k.len() + v.len()) as u64;
+                }
+            } else {
+                let value = reader.get(space, key).unwrap().expect("live key");
+                records = 1;
+                bytes = (key.len() + value.len()) as u64;
+            }
+            let after = reader.counters();
+            let work = [
+                1,
+                records,
+                bytes,
+                after.blocks_loaded - before.blocks_loaded,
+                after.values_loaded - before.values_loaded,
+                after.decoded_bytes - before.decoded_bytes,
+            ];
+            for (total, n) in totals[usize::from(*id)].iter_mut().zip(work) {
+                *total += n;
+            }
+        }
+        let kind = if scan { "scan10" } else { "get" };
+        for (id, t) in totals.iter().enumerate().filter(|(_, t)| t[0] > 0) {
+            println!("counted,{kind},{id},{}", t.map(|n| n.to_string()).join(","));
         }
     }
 }
