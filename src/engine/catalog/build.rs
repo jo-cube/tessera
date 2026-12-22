@@ -326,7 +326,7 @@ impl Work {
         Ok(output.finish())
     }
 
-    /// Re-encodes one stripe in place, passing through whole interior files
+    /// Re-encodes the bottom stripe, passing through whole interior files
     /// that already match the target dictionary and filter policy.
     fn fold_single<'a>(
         &self,
@@ -334,9 +334,9 @@ impl Work {
         builder: impl Fn() -> RunBuilder<'a>,
         span: Span<'_>,
     ) -> Result<(Vec<Data>, u64), waiting::Error> {
+        debug_assert!(self.job.plan.bottom);
         let mut output = FoldOutput::new(builder);
         let target_dict = output.out.dictionary_id();
-        let want_filter = !self.job.plan.bottom;
         let hi = span.hi.map_or(Bound::Unbounded, Bound::Excluded);
         for file in &self.inputs[0] {
             let run = file.run();
@@ -344,8 +344,8 @@ impl Work {
                 file.bounds().0 >= span.lo && span.hi.is_none_or(|hi| file.bounds().1 < hi);
             let fresh = interior
                 && run.dictionary().map(|d| d.id) == target_dict
-                && run.filter().is_some() == want_filter
-                && (!self.job.plan.bottom || !run.reclaimable());
+                && run.filter().is_none()
+                && !run.reclaimable();
             if fresh {
                 output.seal();
                 output.size += run.logical_len() as u64;
@@ -361,7 +361,7 @@ impl Work {
             cursor.seek_range(span.lo, hi, None)?;
             while cursor.advance()? {
                 let (key, _, delete) = cursor.current_key().unwrap();
-                if delete && self.job.plan.bottom {
+                if delete {
                     continue;
                 }
                 #[cfg(test)]

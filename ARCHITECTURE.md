@@ -377,8 +377,9 @@ Publication checks the job identity and the unfinished bit. Cumulative
 output cannot exceed logical input since each winner came from one input,
 with the same key, value and fixed charge. One picture swap removes the
 interval from the inputs and makes its output visible. Boundary files lend
-views of the surviving keys. A bottom fold can reuse a whole file, but
-must rewrite a slice to count only its remaining records. The
+views of the surviving keys. A fold of a single stripe must be at the
+bottom. It can reuse a whole file, but must rewrite a slice to count
+only its remaining records. The
 [file index](src/engine/pages.rs) copies only edited paths, so older
 pictures keep their original files. The last piece releases the inputs and
 any empty packed output. A dropped keyspace has no publisher and its

@@ -963,6 +963,36 @@ fn recovery_lets_an_input_cross_a_finished_interval_only_if_it_is_empty() {
 }
 
 #[test]
+fn a_partial_single_stripe_fold_can_only_resume_at_the_bottom() {
+    let pool = ChunkPool::new(0);
+    let limits = Limits::new(4096, 1);
+    let mut catalog = Catalog::new(&pool, 1);
+    let mut planner = Planner::new(limits);
+    let run = packed(&pool, &data(0..128, 1));
+    let size = run.logical_len() as u64;
+    let ids = planner.add_space(1, &[size]);
+    catalog
+        .flush(1, ids[0], None, Batch::packed(&pool, vec![run]))
+        .unwrap();
+    planner.set_stale(1, &[(ids[0], 1)]);
+    planner.set_writers(1, Writers::Still);
+    planner.pay_idle(1, size);
+    let p = planner.claim().unwrap();
+    assert_eq!(p.kind, Kind::Fold);
+    assert!(p.of > 1);
+    start(&mut catalog, &pool, p, &ids, true);
+    let built = catalog.take(p).unwrap().build(&pool).unwrap();
+    planner.finish(p, built.size, 0);
+    catalog.apply(built).unwrap();
+    assert!(catalog.current.rows[0].files[0].run().slice().is_some());
+    let opens = |c: &Catalog| reload(&pool, limits, &planner, c, Some(&[255])).is_some();
+    assert!(opens(&catalog));
+    let job = Arc::get_mut(&mut catalog.jobs[0].job).unwrap();
+    Arc::get_mut(&mut job.plan).unwrap().bottom = false;
+    assert!(!opens(&catalog));
+}
+
+#[test]
 fn recovery_refuses_a_fold_output_that_breaks_the_stripe_prefix() {
     let pool = ChunkPool::new(0);
     let limits = Limits::new(4096, 1);

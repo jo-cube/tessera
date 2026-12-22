@@ -309,13 +309,17 @@ impl Coverage<'_> {
 
 impl Plan {
     fn valid_bottom(&self, older: &[Row], owned: &[Row]) -> bool {
-        !self.bottom
-            || Coverage::Job {
-                kind: self.kind,
-                older,
-                owned,
-            }
-            .may_forget()
+        if !self.bottom {
+            // Only the final pass can fold a single stripe. It rewrites
+            // slices so they never count the whole file a second time.
+            return self.kind != Kind::Fold || self.inputs.len() > 1;
+        }
+        Coverage::Job {
+            kind: self.kind,
+            older,
+            owned,
+        }
+        .may_forget()
     }
 }
 
