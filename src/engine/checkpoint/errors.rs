@@ -115,14 +115,6 @@ pub(crate) enum Damage {
         /// The run's keyspace ID.
         id: u32,
     },
-    /// A record has a sequence number above the checkpoint's ceiling.
-    #[non_exhaustive]
-    Sequence {
-        /// The record's.
-        seq: u64,
-        /// The ceiling.
-        ceiling: u64,
-    },
     /// A table file's header, record framing or sequence numbers disagree
     /// with its format or its manifest entry.
     Table,
@@ -168,10 +160,6 @@ impl fmt::Display for Damage {
             Self::UnknownKeyspace { id } => {
                 write!(f, "a run belongs to keyspace ID {id}, which is not listed")
             }
-            Self::Sequence { seq, ceiling } => write!(
-                f,
-                "sequence number {seq} is above the checkpoint's ceiling {ceiling}"
-            ),
             Self::Table => f.write_str("invalid table file"),
             Self::Records { expected, found } => write!(
                 f,

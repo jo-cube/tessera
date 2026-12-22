@@ -232,6 +232,16 @@ pub(super) fn encode_run(run: &Run<Vec<u8>>, out: impl Write) -> io::Result<Stam
     Summed::stamp(&mut out)
 }
 
+/// What follows the run of `run_len` bytes in a run file that has passed its
+/// checksum: the words of both filters, the prefix rule's tag and the length
+/// of the key filter. The manifest checked that the file has room for them.
+pub(super) fn split_filters(file: &[u8], run_len: usize) -> (&[u8], u64, usize) {
+    let (words, trailer) = file[run_len..].split_at(file.len() - run_len - RUN_TRAILER_LEN);
+    let tag = u64::from_le_bytes(trailer[..8].try_into().unwrap());
+    let key_filter = u32::from_le_bytes(trailer[8..12].try_into().unwrap());
+    (words, tag, key_filter as usize)
+}
+
 /// The length of a dictionary's file beyond the dictionary.
 pub(super) const DICTIONARY_OVERHEAD: usize = 24;
 

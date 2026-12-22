@@ -1,74 +1,317 @@
-//! Opening and validating a committed checkpoint.
+//! Opening a committed checkpoint: every file of the generation CURRENT names
+//! is read, checked against the manifest and decoded before the engine
+//! exists. Nothing on disk changes, and there is no fallback.
 
 use super::*;
+use crate::run::waiting::persist::{Files, ValidationError, consistent, validate};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// A recovered engine core and the checkpoint's metadata.
 pub(in crate::engine) type Recovered = (Core, Option<Vec<u8>>);
 
-#[cfg(test)]
-thread_local! {
-    static FAIL_SPAWN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-}
-
-fn spawn_validator<'scope, 'env, F, T>(
-    scope: &'scope std::thread::Scope<'scope, 'env>,
-    path: &Path,
-    f: F,
-) -> Result<std::thread::ScopedJoinHandle<'scope, T>, OpenError>
-where
-    F: FnOnce() -> T + Send + 'scope,
-    T: Send + 'scope,
-{
-    #[cfg(test)]
-    if FAIL_SPAWN.with(|fail| match fail.get() {
-        Some(0) => {
-            fail.set(None);
-            true
-        }
-        Some(n) => {
-            fail.set(Some(n - 1));
-            false
-        }
-        None => false,
-    }) {
-        return Err(OpenError::Io {
-            path: path.to_owned(),
-            error: io::Error::other("injected spawn failure"),
-        });
+/// Recovers the checkpoint in `dir`, which the caller has locked. Sequence
+/// numbers continue after its ceiling. Returns `None` if nothing has been
+/// committed there.
+pub(in crate::engine) fn recover(
+    dir: &Path,
+    options: &Options,
+) -> Result<Option<Recovered>, OpenError> {
+    let Some((path, manifest)) = committed_manifest(dir, options.memory_limit)? else {
+        return Ok(None);
+    };
+    let pool = ChunkPool::with_slots(
+        free_reserve(options.memory_limit),
+        options.partition_count() + 1,
+    );
+    if let Some(limit) = options.memory_limit {
+        pool.limit_arena(limit, options.partition_count());
     }
-    std::thread::Builder::new()
-        .spawn_scoped(scope, f)
-        .map_err(|error| OpenError::Io {
-            path: path.to_owned(),
-            error,
-        })
+    let generation = Generation {
+        dir,
+        path,
+        manifest,
+        options,
+        pool,
+    };
+    let contents = generation.read()?;
+    let core = generation.core(contents)?;
+    Ok(Some((core, generation.manifest.metadata)))
 }
 
-/// `read` of each item on up to `threads` workers, each holding one item at
-/// a time, in item order. Once one fails, workers take no further items, so
-/// every result is present up to the first failure, which is the lowest
-/// failing item's, and some after it are `None`.
+type Dictionaries = HashMap<u64, Arc<SharedDictionary>>;
+
+/// A committed generation being opened.
+struct Generation<'a> {
+    dir: &'a Path,
+    /// The manifest's path, blamed when files disagree with each other.
+    path: PathBuf,
+    manifest: Manifest,
+    options: &'a Options,
+    pool: ChunkPool,
+}
+
+/// What a generation's data files hold.
+struct Contents {
+    dictionaries: Dictionaries,
+    /// Each keyspace's packed runs, in the manifest's order of keyspaces.
+    runs: Vec<catalog::Runs>,
+    waiting: Files,
+    /// The cohorts not yet flushed, oldest first.
+    tables: Vec<RecoveredCohort>,
+}
+
+impl Generation<'_> {
+    fn damaged(&self, damage: Damage) -> OpenError {
+        corrupt(&self.path, damage)
+    }
+
+    /// Refuses to go on if `extra` more bytes would exceed the memory limit.
+    fn room(&self, extra: usize) -> Result<(), OpenError> {
+        room(&self.pool, self.options, extra)
+    }
+
+    /// Workers for reading files. Each holds a file and its decoded form at a
+    /// time, which a memory limit allows only once.
+    fn threads(&self) -> usize {
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        validation_threads(self.options, cpus)
+    }
+
+    fn read(&self) -> Result<Contents, OpenError> {
+        let manifest = &self.manifest;
+        let _scratch = (self.options.memory_limit.is_some()).then(|| {
+            let bytes = manifest.catalog.len()
+                + manifest.runs.len() * (size_of::<RunEntry>() + size_of::<(u64, Run<Vec<u8>>)>())
+                + manifest.waiting.len() * size_of::<WaitingEntry>()
+                + manifest.metadata.as_ref().map_or(0, Vec::len);
+            (self.pool.ledger()).charge(crate::ledger::Account::BuildWorkspace, bytes)
+        });
+        let dictionaries = self.dictionaries()?;
+        let (runs, packed) = self.runs(&dictionaries)?;
+        let waiting = self.waiting(&dictionaries)?;
+        let found = packed
+            + manifest
+                .waiting
+                .iter()
+                .map(|file| file.records)
+                .sum::<u64>();
+        if found != manifest.records {
+            let expected = manifest.records;
+            return Err(self.damaged(Damage::Records { expected, found }));
+        }
+        let tables = recover_tables(self.dir, manifest, self.options, &self.pool)?;
+        Ok(Contents {
+            dictionaries,
+            runs,
+            waiting,
+            tables,
+        })
+    }
+
+    fn dictionaries(&self) -> Result<Dictionaries, OpenError> {
+        let mut dictionaries = HashMap::new();
+        for entry in (self.manifest.keyspaces.iter()).flat_map(|space| &space.dictionaries) {
+            let path = Folder::Dictionaries.path(self.dir, entry.id.into());
+            self.room(entry.len as usize * 2)?;
+            let bytes = read_file(&path, (entry.len.into(), entry.sum))?;
+            let ledger = Arc::clone(self.pool.ledger());
+            let dictionary = recover_dictionary(&bytes, entry.id, ledger)
+                .ok_or_else(|| corrupt(&path, Damage::Dictionary))?;
+            dictionaries.insert(entry.id, dictionary);
+        }
+        Ok(dictionaries)
+    }
+
+    /// The packed runs and how many records they hold. Views of parts of one
+    /// run share its file, which is read once.
+    fn runs(&self, dictionaries: &Dictionaries) -> Result<(Vec<catalog::Runs>, u64), OpenError> {
+        let Manifest {
+            keyspaces, runs, ..
+        } = &self.manifest;
+        let mut seen = HashSet::new();
+        let files: Vec<_> = runs.iter().filter(|entry| seen.insert(entry.id)).collect();
+        let mut read = read_in_order(&files, self.threads(), |entry| {
+            let run = self.read_run(entry, dictionaries.get(&entry.dictionary))?;
+            let _ = run.checkpoint(|| entry.id).1.set(entry.sum);
+            Ok(run)
+        });
+        let mut whole: HashMap<u128, Run<Vec<u8>>> = HashMap::with_capacity(files.len());
+        let mut found = vec![catalog::Runs::new(); keyspaces.len()];
+        let mut records = 0;
+        for entry in runs {
+            let mut run = if let Some(run) = whole.get(&entry.id) {
+                run.clone()
+            } else {
+                let run = read.next().expect("reading stops only at a failure")?;
+                records += run.len() as u64;
+                whole.insert(entry.id, run.clone());
+                run
+            };
+            if let Some((min, max)) = &entry.bounds {
+                run.restore_slice(min.clone(), max.clone())
+                    .map_err(|error| {
+                        corrupt(&Folder::Runs.path(self.dir, entry.id), Damage::Run(error))
+                    })?;
+            }
+            let at = keyspaces
+                .binary_search_by_key(&entry.keyspace, |space| space.id)
+                .expect("the manifest lists each run's keyspace");
+            found[at].push((entry.row, run));
+        }
+        Ok((found, records))
+    }
+
+    fn read_run(
+        &self,
+        entry: &RunEntry,
+        dictionary: Option<&Arc<SharedDictionary>>,
+    ) -> Result<Run<Vec<u8>>, OpenError> {
+        let path = Folder::Runs.path(self.dir, entry.id);
+        let damaged = |damage| corrupt(&path, damage);
+        self.room((entry.len as usize).saturating_mul(2))?;
+        let mut data = read_file(&path, (entry.len, entry.sum))?;
+        let (filters, tag, key_filter_len) = split_filters(&data, entry.run_len as usize);
+        if key_filter_len > filters.len() {
+            return Err(damaged(Damage::Length {
+                expected: filters.len() as u64,
+                found: key_filter_len as u64,
+            }));
+        }
+        let filters = filters.to_vec();
+        data.truncate(entry.run_len as usize);
+        if self.options.memory_limit.is_some() {
+            // A tiny compressed file can contain a very large single record.
+            // Checking frame headers also checks the dictionary ID.
+            let largest = crate::run::RunView::open(&data)
+                .and_then(|mut view| {
+                    view.dictionary = dictionary.map(Arc::as_ref);
+                    view.largest_block_len()
+                })
+                .map_err(|error| damaged(Damage::Run(error)))?;
+            self.room(data.capacity() + 2 * filters.len() + largest)?;
+        }
+        let (keys, prefix) = filters.split_at(key_filter_len);
+        let filters = crate::run::PersistedFilters { keys, prefix, tag };
+        let (run, _) = Run::recover_persisted(data, filters, &self.pool, dictionary.cloned())
+            .map_err(|error| damaged(Damage::Run(error)))?;
+        // The schedule is checked by the bounds of its files.
+        if run.key_range().is_none() {
+            return Err(damaged(Damage::Order));
+        }
+        Ok(run)
+    }
+
+    /// The value pages and key files. Each file is read in turn, since a key
+    /// file refers to pages. Every key and value is then checked in parallel.
+    fn waiting(&self, dictionaries: &Dictionaries) -> Result<Files, OpenError> {
+        let entries = &self.manifest.waiting;
+        let path = |entry: &WaitingEntry| Folder::Runs.path(self.dir, entry.id);
+        let mut waiting = Files::default();
+        for entry in entries {
+            self.room((entry.len as usize).saturating_mul(2))?;
+            let bytes = read_file(&path(entry), (entry.len, entry.sum))?;
+            let records = entry.records as usize;
+            waiting
+                .restore(
+                    &self.pool,
+                    dictionaries,
+                    entry.id,
+                    records,
+                    entry.sum,
+                    bytes,
+                )
+                .ok_or_else(|| corrupt(&path(entry), Damage::Order))?;
+        }
+        let (sources, scratch) = waiting.validation_space();
+        self.room(scratch)?;
+        let available = self.options.memory_limit.map(|limit| {
+            limit
+                .saturating_sub(self.pool.ledger().totals().used())
+                .saturating_sub(scratch)
+        });
+        let streams: Vec<_> = entries.iter().filter(|entry| entry.records != 0).collect();
+        let checked = read_in_order(&streams, self.threads(), |entry| {
+            validate(&waiting.keys[&entry.id], available).map_err(|error| match error {
+                ValidationError::Memory => {
+                    OpenError::MemoryLimit(self.options.memory_limit.unwrap())
+                }
+                ValidationError::Data => corrupt(&path(entry), Damage::Order),
+            })
+        });
+        let mut extents = Vec::with_capacity(sources);
+        for pages in checked {
+            extents.extend(pages?);
+        }
+        if !consistent(&mut extents) {
+            return Err(self.damaged(Damage::Order));
+        }
+        drop(extents);
+        Ok(waiting)
+    }
+
+    /// The engine with these contents, before any worker starts.
+    fn core(&self, contents: Contents) -> Result<Core, OpenError> {
+        let manifest = &self.manifest;
+        let ceiling = manifest.last_seq;
+        {
+            let mut ids = RUN_IDS.lock().unwrap_or_else(PoisonError::into_inner);
+            ids.1 = ids.1.max(manifest.next_run_id);
+        }
+        let core = Core::with_pool(self.options, self.pool.clone());
+        let mut stripes = Vec::with_capacity(manifest.keyspaces.len());
+        {
+            core.writes.last_seq.store(ceiling, Ordering::Release);
+            let mut parts = core.write_all_partitions();
+            for (slot, part) in parts.iter_mut().enumerate() {
+                part.last_seq = ceiling;
+                core.partitions[slot].commits.start_at(ceiling);
+                part.active = crate::memtable::Memtable::in_pool_slot(
+                    self.options.memtable_size,
+                    Some(ceiling),
+                    &core.chunks,
+                    slot,
+                );
+            }
+            let mut state = core.write_shared();
+            state.next_keyspace = manifest.next_keyspace;
+            for (entry, runs) in manifest.keyspaces.iter().zip(contents.runs) {
+                let name: Arc<str> = Arc::from(entry.name.as_str());
+                let space = KeyspaceState::new(Arc::clone(&name), entry.prefix_filter);
+                space.dictionaries.state.lock().unwrap().active =
+                    contents.dictionaries.get(&entry.active_dictionary).cloned();
+                state.names.insert(name, entry.id);
+                state.keyspaces.insert(entry.id, space);
+                stripes.push((entry.id, runs));
+            }
+            state.live_ids = state.keyspaces.keys().copied().collect();
+            drop(state);
+            // The unflushed cohorts return frozen, under their IDs, for the
+            // flush worker to publish once it starts.
+            for cohort in contents.tables {
+                assert_eq!(cohort.tables.len(), parts.len(), "one table per partition");
+                (core.cohorts).restore(
+                    cohort.id,
+                    cohort.tables.into_boxed_slice(),
+                    cohort.accepted,
+                );
+            }
+        }
+        core.waves
+            .restore(&core, &manifest.catalog, stripes, contents.waiting)
+            .ok_or_else(|| self.damaged(Damage::Order))?;
+        self.room(0)?;
+        Ok(core)
+    }
+}
+
+/// `read` of the items, in their order, up to and including the first that
+/// fails. Up to `threads` threads take one item at a time, this one included:
+/// if the system starts fewer, the others do the work.
 fn read_in_order<I: Sync, T: Send>(
     items: &[I],
     threads: usize,
-    path: &Path,
     read: impl Fn(&I) -> Result<T, OpenError> + Sync,
-) -> Result<Vec<Option<Result<T, OpenError>>>, OpenError> {
-    let workers = threads.min(items.len());
-    if workers <= 1 {
-        let mut failed = false;
-        return Ok(items
-            .iter()
-            .map(|item| {
-                (!failed).then(|| {
-                    let result = read(item);
-                    failed = result.is_err();
-                    result
-                })
-            })
-            .collect());
-    }
+) -> impl Iterator<Item = Result<T, OpenError>> {
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let work = || {
@@ -84,143 +327,35 @@ fn read_in_order<I: Sync, T: Send>(
         }
         done
     };
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            handles.push(spawn_validator(scope, path, work)?);
+    let mut done = std::thread::scope(|scope| {
+        let others: Vec<_> = (1..threads.min(items.len()))
+            .map_while(|_| {
+                let thread = std::thread::Builder::new();
+                thread.spawn_scoped(scope, work).ok()
+            })
+            .collect();
+        let mut done = work();
+        for thread in others {
+            done.extend(thread.join().unwrap());
         }
-        let mut results: Vec<_> = items.iter().map(|_| None).collect();
-        for handle in handles {
-            for (at, result) in handle.join().unwrap() {
-                results[at] = Some(result);
-            }
-        }
-        Ok(results)
+        done
+    });
+    // Items are taken in order and every taken item is finished, so nothing
+    // is missing before the first failure.
+    done.sort_unstable_by_key(|(at, _)| *at);
+    let mut going = true;
+    done.into_iter().map_while(move |(_, result)| {
+        let item = going.then_some(result);
+        going = item.as_ref().is_some_and(Result::is_ok);
+        item
     })
 }
 
-/// Recovers the checkpoint `CURRENT` names in `dir`, which the caller has
-/// locked, without rewriting checkpoint data and with no fallback; sequences
-/// continue after its ceiling. Returns `None` if `dir` has no `CURRENT`.
-pub(in crate::engine) fn recover(
-    dir: &Path,
-    options: &Options,
-) -> Result<Option<Recovered>, OpenError> {
-    let Some((path, manifest)) = committed_manifest(dir, options.memory_limit)? else {
-        return Ok(None);
-    };
-    let mut loaded = load(dir, path, manifest, options)?;
-    let metadata = loaded.metadata.take();
-    Ok(Some((loaded.into_core(options)?, metadata)))
-}
-
-pub(super) fn read_error(path: &Path) -> impl FnOnce(io::Error) -> OpenError + '_ {
-    move |error: io::Error| match error.kind() {
-        io::ErrorKind::NotFound => OpenError::Corrupt {
-            path: path.to_owned(),
-            damage: Damage::Missing,
-        },
-        _ => OpenError::Io {
-            path: path.to_owned(),
-            error,
-        },
-    }
-}
-
-/// One recovered keyspace.
-struct LoadedKeyspace {
-    active_dictionary: Option<Arc<SharedDictionary>>,
-    prefix_filter: crate::PrefixFilter,
-    id: u32,
-    name: String,
-    runs: catalog::Runs,
-}
-
-/// A committed checkpoint, checked in full before starting any worker.
-pub(super) struct Loaded {
-    manifest_path: PathBuf,
-    catalog: Vec<u8>,
-    waiting: crate::run::waiting::persist::Files,
-    pub(super) ceiling: u64,
-    metadata: Option<Vec<u8>>,
-    next_run_id: u64,
-    next_keyspace: u32,
-    keyspaces: Vec<LoadedKeyspace>,
-    /// The table files' cohorts, oldest first.
-    tables: Vec<RecoveredCohort>,
-    pool: ChunkPool,
-}
-
-impl Loaded {
-    pub(super) fn into_core(self, options: &Options) -> Result<Core, OpenError> {
-        {
-            let mut ids = RUN_IDS.lock().unwrap_or_else(PoisonError::into_inner);
-            ids.1 = ids.1.max(self.next_run_id);
-        }
-        let core = Core::with_pool(options, self.pool);
-        let mut stripes = Vec::new();
-        let mut recovered = Vec::with_capacity(self.keyspaces.len());
-        for keyspace in self.keyspaces {
-            let name: Arc<str> = Arc::from(keyspace.name);
-            let space = KeyspaceState::new(Arc::clone(&name), keyspace.prefix_filter);
-            space.dictionaries.state.lock().unwrap().active = keyspace.active_dictionary;
-            stripes.push((keyspace.id, keyspace.runs));
-            recovered.push((keyspace.id, name, space));
-        }
-        {
-            core.writes.last_seq.store(self.ceiling, Ordering::Release);
-            let mut parts = core.write_all_partitions();
-            for (slot, part) in parts.iter_mut().enumerate() {
-                part.last_seq = self.ceiling;
-                core.partitions[slot].commits.start_at(self.ceiling);
-                part.active = crate::memtable::Memtable::in_pool_slot(
-                    options.memtable_size,
-                    Some(self.ceiling),
-                    &core.chunks,
-                    slot,
-                );
-            }
-            let mut state = core.write_shared();
-            state.next_keyspace = self.next_keyspace;
-            for (id, name, space) in recovered {
-                state.names.insert(name, id);
-                state.keyspaces.insert(id, space);
-            }
-            state.live_ids = state.keyspaces.keys().copied().collect();
-
-            drop(state);
-            // The checkpoint's unflushed cohorts return frozen, under their
-            // IDs, for the flush worker to publish once it starts.
-            for cohort in self.tables {
-                assert_eq!(cohort.tables.len(), parts.len(), "one table per partition");
-                (core.cohorts).restore(
-                    cohort.id,
-                    cohort.tables.into_boxed_slice(),
-                    cohort.accepted,
-                );
-            }
-        }
-        core.waves
-            .restore(&core, &self.catalog, stripes, self.waiting)
-            .ok_or_else(|| corrupt(&self.manifest_path, Damage::Order))?;
-        room(&core.chunks, options, 0)?;
-        Ok(core)
-    }
-}
-
-pub(super) fn room(pool: &ChunkPool, options: &Options, extra: usize) -> Result<(), OpenError> {
-    if let Some(limit) = options.memory_limit
-        && pool.ledger().totals().used().saturating_add(extra) > limit
-    {
-        return Err(OpenError::MemoryLimit(limit));
-    }
-    Ok(())
-}
-
-pub(super) fn corrupt(path: &Path, damage: Damage) -> OpenError {
-    OpenError::Corrupt {
-        path: path.to_owned(),
-        damage,
+fn validation_threads(options: &Options, cpus: usize) -> usize {
+    if options.memory_limit.is_some() {
+        1
+    } else {
+        options.background_threads.max(cpus.clamp(1, 4))
     }
 }
 
@@ -269,224 +404,33 @@ pub(super) fn committed_manifest(
     Ok(Some((path, manifest)))
 }
 
-fn read_run(
-    dir: &Path,
-    entry: &RunEntry,
-    options: Option<&Options>,
-    pool: &ChunkPool,
-    dictionaries: &HashMap<u64, Arc<SharedDictionary>>,
-) -> Result<(Run<Vec<u8>>, u64), OpenError> {
-    let file = Folder::Runs.path(dir, entry.id);
-    let mut data = read_file(&file, (entry.len, entry.sum))?;
-    // The manifest checked that the run leaves room for the trailer.
-    let filter_at = entry.run_len as usize;
-    let (words, fixed) = data[filter_at..].split_at(data.len() - filter_at - RUN_TRAILER_LEN);
-    let tag = u64::from_le_bytes(fixed[..8].try_into().unwrap());
-    let key_filter_len = u32::from_le_bytes(fixed[8..12].try_into().unwrap()) as usize;
-    if key_filter_len > words.len() {
-        return Err(corrupt(
-            &file,
-            Damage::Length {
-                expected: words.len() as u64,
-                found: key_filter_len as u64,
-            },
-        ));
+pub(super) fn room(pool: &ChunkPool, options: &Options, extra: usize) -> Result<(), OpenError> {
+    if let Some(limit) = options.memory_limit
+        && pool.ledger().totals().used().saturating_add(extra) > limit
+    {
+        return Err(OpenError::MemoryLimit(limit));
     }
-    let words = words.to_vec();
-    data.truncate(filter_at);
-    let dictionary = dictionaries.get(&entry.dictionary);
-    if let Some(options) = options {
-        // A tiny compressed file can contain a very large single record.
-        // Checking frame headers also checks the dictionary ID.
-        let largest = crate::run::RunView::open(&data)
-            .and_then(|mut view| {
-                view.dictionary = dictionary.map(Arc::as_ref);
-                view.largest_block_len()
-            })
-            .map_err(|error| corrupt(&file, Damage::Run(error)))?;
-        room(pool, options, data.capacity() + 2 * words.len() + largest)?;
-    }
-    let (keys, prefix) = words.split_at(key_filter_len);
-    let filters = crate::run::PersistedFilters { keys, prefix, tag };
-    Run::recover_persisted(data, filters, pool, dictionary.cloned())
-        .map_err(|error| corrupt(&file, Damage::Run(error)))
+    Ok(())
 }
 
-fn validation_threads(options: &Options, cpus: usize) -> usize {
-    if options.memory_limit.is_some() {
-        1
-    } else {
-        options.background_threads.max(cpus.clamp(1, 4))
+pub(super) fn corrupt(path: &Path, damage: Damage) -> OpenError {
+    OpenError::Corrupt {
+        path: path.to_owned(),
+        damage,
     }
 }
 
-/// Reads and checks every file of the generation.
-fn load(
-    dir: &Path,
-    manifest_path: PathBuf,
-    manifest: Manifest,
-    options: &Options,
-) -> Result<Loaded, OpenError> {
-    let pool = ChunkPool::with_slots(
-        free_reserve(options.memory_limit),
-        options.partition_count() + 1,
-    );
-    if let Some(limit) = options.memory_limit {
-        pool.limit_arena(limit, options.partition_count());
+pub(super) fn read_error(path: &Path) -> impl FnOnce(io::Error) -> OpenError + '_ {
+    move |error: io::Error| match error.kind() {
+        io::ErrorKind::NotFound => OpenError::Corrupt {
+            path: path.to_owned(),
+            damage: Damage::Missing,
+        },
+        _ => OpenError::Io {
+            path: path.to_owned(),
+            error,
+        },
     }
-    let _scratch = (options.memory_limit.is_some()).then(|| {
-        let bytes = manifest.catalog.len()
-            + manifest.runs.len() * (size_of::<RunEntry>() + size_of::<(u64, Run<Vec<u8>>)>())
-            + manifest.waiting.len() * size_of::<WaitingEntry>()
-            + manifest.metadata.as_ref().map_or(0, Vec::len);
-        pool.ledger()
-            .charge(crate::ledger::Account::BuildWorkspace, bytes)
-    });
-    let mut dictionaries = HashMap::new();
-    for entry in manifest.keyspaces.iter().flat_map(|s| &s.dictionaries) {
-        let path = Folder::Dictionaries.path(dir, entry.id.into());
-        room(&pool, options, entry.len as usize * 2)?;
-        let bytes = read_file(&path, (entry.len.into(), entry.sum))?;
-        let dictionary = recover_dictionary(&bytes, entry.id, Arc::clone(pool.ledger()))
-            .ok_or_else(|| corrupt(&path, Damage::Dictionary))?;
-        dictionaries.insert(entry.id, dictionary);
-    }
-    let mut runs_by_keyspace = vec![catalog::Runs::new(); manifest.keyspaces.len()];
-    let mut records = 0u64;
-    let mut backings: HashMap<u128, Run<Vec<u8>>> = HashMap::new();
-    let threads = validation_threads(
-        options,
-        std::thread::available_parallelism().map_or(1, usize::from),
-    );
-    // Slices of one packed run share a file: each file is read once, in parallel.
-    let mut seen = HashSet::new();
-    let files: Vec<&RunEntry> = (manifest.runs.iter())
-        .filter(|entry| seen.insert(entry.id))
-        .collect();
-    let mut read = read_in_order(&files, threads, &manifest_path, |entry| {
-        room(&pool, options, (entry.len as usize).saturating_mul(2))?;
-        let bounded = (options.memory_limit.is_some()).then_some(options);
-        read_run(dir, entry, bounded, &pool, &dictionaries)
-    })?
-    .into_iter();
-    for entry in &manifest.runs {
-        let file = Folder::Runs.path(dir, entry.id);
-        // Decoding checked that the keyspace is listed.
-        let at = manifest
-            .keyspaces
-            .binary_search_by_key(&entry.keyspace, |keyspace| keyspace.id)
-            .map_err(|_| {
-                corrupt(
-                    &manifest_path,
-                    Damage::UnknownKeyspace { id: entry.keyspace },
-                )
-            })?;
-        let runs = &mut runs_by_keyspace[at];
-        let (mut run, max_seq) = if let Some(backing) = backings.get(&entry.id) {
-            (backing.clone(), backing.max_seq())
-        } else {
-            // Results are consumed in order, so a failure returns first.
-            let (run, max_seq) = read
-                .next()
-                .flatten()
-                .expect("only files after a failure are skipped")?;
-            records += run.len() as u64;
-            backings.insert(entry.id, run.clone());
-            (run, max_seq)
-        };
-        if max_seq > manifest.last_seq {
-            return Err(corrupt(
-                &file,
-                Damage::Sequence {
-                    seq: max_seq,
-                    ceiling: manifest.last_seq,
-                },
-            ));
-        }
-        if let Some((min, max)) = &entry.bounds {
-            run.restore_slice(min.clone(), max.clone())
-                .map_err(|error| corrupt(&file, Damage::Run(error)))?;
-        }
-        let Some(range) = run.key_range() else {
-            return Err(corrupt(&file, Damage::Order));
-        };
-        if runs.last().is_some_and(|(row, previous)| {
-            *row == entry.row && previous.key_range().unwrap().max >= range.min
-        }) {
-            return Err(corrupt(&file, Damage::Order));
-        }
-        let _ = run.checkpoint(|| entry.id).1.set(entry.sum);
-        runs.push((entry.row, run));
-    }
-    let mut waiting = crate::run::waiting::persist::Files::default();
-    for w in &manifest.waiting {
-        let path = Folder::Runs.path(dir, w.id);
-        room(&pool, options, (w.len as usize).saturating_mul(2))?;
-        let bytes = read_file(&path, (w.len, w.sum))?;
-        waiting
-            .restore(&pool, &dictionaries, w.id, w.records as usize, w.sum, bytes)
-            .ok_or_else(|| corrupt(&path, Damage::Order))?;
-        records += w.records;
-    }
-    // Validate independent streams once their shared value sources are
-    // present. A limited open uses one decoder and no page cache.
-    use crate::run::waiting::persist::{ValidationError, consistent, validate};
-    let (sources, scratch) = waiting.validation_space();
-    room(&pool, options, scratch)?;
-    let mut extents = Vec::with_capacity(sources);
-    let streams: Vec<_> = manifest.waiting.iter().filter(|w| w.records != 0).collect();
-    let available = options.memory_limit.map(|limit| {
-        limit
-            .saturating_sub(pool.ledger().totals().used())
-            .saturating_sub(scratch)
-    });
-    for result in read_in_order(&streams, threads, &manifest_path, |w| {
-        validate(&waiting.keys[&w.id], available).map_err(|e| match e {
-            ValidationError::Memory => OpenError::MemoryLimit(options.memory_limit.unwrap()),
-            ValidationError::Data => corrupt(&Folder::Runs.path(dir, w.id), Damage::Order),
-        })
-    })? {
-        extents.extend(result.expect("only streams after a failure are skipped")?);
-    }
-    if !consistent(&mut extents) {
-        return Err(corrupt(&manifest_path, Damage::Order));
-    }
-    drop(extents);
-    if records != manifest.records {
-        return Err(corrupt(
-            &manifest_path,
-            Damage::Records {
-                expected: manifest.records,
-                found: records,
-            },
-        ));
-    }
-    let tables = recover_tables(dir, &manifest, options, &pool)?;
-    let keyspaces = manifest
-        .keyspaces
-        .into_iter()
-        .zip(runs_by_keyspace)
-        .map(|(keyspace, runs)| LoadedKeyspace {
-            active_dictionary: dictionaries.get(&keyspace.active_dictionary).cloned(),
-            prefix_filter: keyspace.prefix_filter,
-            id: keyspace.id,
-            name: keyspace.name,
-
-            runs,
-        })
-        .collect();
-    Ok(Loaded {
-        manifest_path,
-        catalog: manifest.catalog,
-        waiting,
-        ceiling: manifest.last_seq,
-        metadata: manifest.metadata,
-        next_run_id: manifest.next_run_id,
-        next_keyspace: manifest.next_keyspace,
-        keyspaces,
-        tables,
-        pool,
-    })
 }
 
 #[cfg(test)]
