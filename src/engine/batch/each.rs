@@ -5,7 +5,7 @@ use super::*;
 use crate::engine::options::MAX_PARTITIONS;
 
 /// Number of partition indices stored inline before allocating a vector.
-pub(in crate::engine) const INLINE_OPS: usize = wide::PARALLEL_OPS - 1;
+pub(in crate::engine) const INLINE_OPS: usize = 31;
 
 /// The operations of a batch that route to one partition, in input order,
 /// borrowed from the batch.

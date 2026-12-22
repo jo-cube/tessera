@@ -8,7 +8,7 @@ use std::sync::Condvar;
 const MAX_OPS: usize = 2048;
 const MAX_BATCHES: usize = 16;
 // For small groups it costs more to wake another caller than to insert.
-pub(in crate::engine) const PARALLEL_OPS: usize = 32;
+const PARALLEL_OPS: usize = 64;
 
 #[cfg(feature = "diagnostics")]
 thread_local! {
