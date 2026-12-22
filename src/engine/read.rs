@@ -66,7 +66,7 @@ impl View {
         };
         point_read(
             &self.tables,
-            self.picture(keyspace),
+            || self.picture(keyspace),
             KeyPrefix::new(keyspace),
             key,
             &mut logical.key,
@@ -260,7 +260,7 @@ impl Core {
         let (_open, pins) = cache.pin(shared, space, partition..partition + 1, None)?;
         let result = point_read(
             pins.tables(Some(partition)),
-            pins.picture(keyspace),
+            || pins.picture(keyspace),
             KeyPrefix::new(keyspace),
             key,
             value,
@@ -280,9 +280,9 @@ impl Core {
 /// tables is stable for the picture's generation. Snapshots use the block
 /// cache but never consult or populate the latest record cache.
 #[inline]
-fn point_read<'r>(
+fn point_read<'r, 'p>(
     tables: &[TableView],
-    picture: Option<&catalog::Picture>,
+    picture: impl FnOnce() -> Option<&'p catalog::Picture>,
     prefix: KeyPrefix,
     key: &[u8],
     value: &'r mut Vec<u8>,
@@ -299,7 +299,7 @@ fn point_read<'r>(
     };
     let seq = if let Some(hit) = tables::lookup(tables, prefix.key(key), |v| copy(v, value)) {
         hit
-    } else if let Some(picture) = picture {
+    } else if let Some(picture) = picture() {
         let records = latest.and_then(|core| core.records.as_ref());
         if let Some(records) = records {
             value.clear();
@@ -762,7 +762,7 @@ impl<'a> Reader<'a> {
                 match snapshot.view.visible(keyspace.id()) {
                     Visible::Live => Ok(point_read(
                         snapshot.view.tables_for(keyspace.partition_of(key)),
-                        snapshot.view.picture(keyspace.id()),
+                        || snapshot.view.picture(keyspace.id()),
                         KeyPrefix::new(keyspace.id()),
                         key,
                         &mut self.buffers.value,
