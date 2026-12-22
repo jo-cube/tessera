@@ -310,6 +310,7 @@ struct Job {
     plan: Arc<Plan>,
     /// Logical input bytes, including the fixed charge per record.
     size: u64,
+    lane: Lane,
     /// Bytes flushed while writers pay for all of it.
     due: u64,
     pieces: Pieces,
@@ -328,59 +329,34 @@ impl Job {
     }
 }
 
-/// Jobs in the order they are worked on, and what writers owe them.
+/// What a job waits among.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    Merges,
+    Gathers,
+    /// Folds that writers pay for.
+    Folds,
+    /// Folds that only tidy up.
+    Tidy,
+}
+
+/// The jobs of a lane with a piece to claim, first come first served, and
+/// what writers owe them.
 #[derive(Debug, Default)]
-struct Lane {
-    queue: VecDeque<Id>,
+struct Queue {
+    jobs: VecDeque<Id>,
     /// Bytes of work due; negative once workers are ahead.
     owed: i64,
 }
 
-impl Lane {
-    /// The first job with a piece to claim. Jobs leave the queue when they
-    /// have none, and come back if a piece does.
-    fn front(&mut self, jobs: &HashMap<Id, Job>) -> Option<Id> {
-        while let Some(&id) = self.queue.front() {
-            if jobs.get(&id).is_some_and(|job| job.pieces.claimable()) {
-                return Some(id);
-            }
-            self.queue.pop_front();
+impl Queue {
+    /// Takes a job out, usually the first. An empty queue is owed nothing.
+    fn remove(&mut self, job: Id) {
+        if let Some(at) = self.jobs.iter().position(|&id| id == job) {
+            self.jobs.remove(at);
         }
-        self.owed = 0;
-        None
-    }
-
-    fn claim(&mut self, jobs: &mut HashMap<Id, Job>) -> Option<Piece> {
-        self.front(jobs)?;
-        let id = *self.queue.iter().find(|id| {
-            jobs.get(id)
-                .is_some_and(|job| !job.pieces.preparing && job.pieces.claimable())
-        })?;
-        let job = jobs.get_mut(&id)?;
-        let index = job.pieces.claim()?;
-        self.owed -= job.share(1) as i64;
-        Some(Piece {
-            kind: job.plan.kind,
-            job: id,
-            index,
-            of: job.pieces.of,
-        })
-    }
-
-    fn claim_owed(&mut self, jobs: &mut HashMap<Id, Job>) -> Option<Piece> {
-        if self.owed <= 0 {
-            return None;
-        }
-        self.claim(jobs)
-    }
-
-    /// Charges writers for `size` flushed bytes. The surcharge lets a gather
-    /// end before the wave behind it is full.
-    fn charge(&mut self, size: u64, jobs: &HashMap<Id, Job>) {
-        if let Some(front) = self.front(jobs) {
-            let job = &jobs[&front];
-            let size = u128::from(size + size / SURCHARGE);
-            self.owed += (size * u128::from(job.size) / u128::from(job.due)) as i64;
+        if self.jobs.is_empty() {
+            self.owed = 0;
         }
     }
 }
@@ -475,6 +451,15 @@ enum Reason {
     Stripes,
     /// A third of what the stripes hold is dead, so writers pay, and more.
     Space,
+}
+
+impl Reason {
+    fn lane(self) -> Lane {
+        match self {
+            Self::Tidy => Lane::Tidy,
+            Self::Stripes | Self::Space => Lane::Folds,
+        }
+    }
 }
 
 /// Everything below the tables in one keyspace. A key's newest version is in
@@ -604,12 +589,8 @@ pub(super) struct Planner {
     tables: VecDeque<Table>,
     spaces: HashMap<SpaceId, Space>,
     jobs: HashMap<Id, Job>,
-    merges: Lane,
-    gathers: Lane,
-    /// Folds writers pay for.
-    folds: Lane,
-    /// Folds that only tidy up.
-    tidy: Lane,
+    /// One for each [`Lane`].
+    queues: [Queue; 4],
     wave: Wave,
     /// Waiting reservation in all unfinished parts, the open ones included.
     waiting_cost: u64,
@@ -642,10 +623,7 @@ impl Planner {
             tables: VecDeque::new(),
             spaces: HashMap::new(),
             jobs: HashMap::new(),
-            merges: Lane::default(),
-            gathers: Lane::default(),
-            folds: Lane::default(),
-            tidy: Lane::default(),
+            queues: Default::default(),
             wave: Wave::default(),
             waiting_cost: 0,
             waiting_records: 0,
@@ -697,7 +675,9 @@ impl Planner {
                 Stage::Gathered { .. } => 0,
             };
         }
-        self.jobs.retain(|_, job| job.plan.space != space);
+        for (id, job) in self.jobs.extract_if(|_, job| job.plan.space == space) {
+            self.queues[job.lane as usize].remove(id);
+        }
         self.pressing -= usize::from(gone.writers == Writers::Pressing);
         self.count_ceiling(gone.stop, None);
     }
@@ -791,16 +771,72 @@ impl Planner {
 
     /// The next piece of work, or nothing until something changes.
     pub(super) fn claim(&mut self) -> Option<Piece> {
-        let jobs = &mut self.jobs;
-        let piece = self
-            .merges
-            .claim(jobs)
-            .or_else(|| self.gathers.claim_owed(jobs))
-            .or_else(|| self.folds.claim_owed(jobs))
-            .or_else(|| self.claim_slice(false))
-            .or_else(|| self.claim_unowed());
-        self.running += usize::from(piece.is_some());
+        self.next().map(|id| self.take(id))
+    }
+
+    /// Whether there is one, for a worker that would have to wake up for it.
+    pub(super) fn ready(&self) -> bool {
+        self.next().is_some()
+    }
+
+    /// The job or table that offers it.
+    fn next(&self) -> Option<Id> {
+        let any = |lane: Lane| {
+            let mut jobs = self.queues[lane as usize].jobs.iter();
+            jobs.find(|id| !self.jobs[id].pieces.preparing).copied()
+        };
+        let owed = |lane: Lane| any(lane).filter(|_| self.queues[lane as usize].owed > 0);
+        // While writers press, work that is not due is left alone if half of
+        // the workers are busy, so that the next table finds some free. A
+        // worker beside a stopped writer takes it all the same.
+        let ahead = || {
+            self.running < self.limits.workers.div_ceil(2)
+                || self.pressing == 0
+                || self.stop().is_some()
+        };
+        any(Lane::Merges)
+            .or_else(|| owed(Lane::Gathers))
+            .or_else(|| owed(Lane::Folds))
+            .or_else(|| self.next_table(self.flush_stop().is_some()))
+            .or_else(|| {
+                let lanes = [Lane::Gathers, Lane::Folds, Lane::Tidy];
+                lanes.into_iter().find_map(any).filter(|_| ahead())
+            })
+    }
+
+    /// The oldest table with a slice to flush. A stop spares those begun.
+    fn next_table(&self, stop: bool) -> Option<Id> {
+        let mut tables = self.tables.iter();
+        let table = tables.find(|t| t.pieces.preparing || t.pieces.claimable())?;
+        let held = table.pieces.preparing || (stop && table.pieces.untouched());
+        (!held).then_some(table.id)
+    }
+
+    fn take(&mut self, id: Id) -> Piece {
+        self.running += 1;
+        let (kind, pieces) = match self.jobs.get_mut(&id) {
+            Some(job) => (job.plan.kind, &mut job.pieces),
+            None => (Kind::Flush, &mut self.table(id).pieces),
+        };
+        let piece = Piece {
+            kind,
+            job: id,
+            index: pieces.claim().expect("a piece on offer"),
+            of: pieces.of,
+        };
+        if let Some(job) = self.jobs.get(&id) {
+            self.queues[job.lane as usize].owed -= job.share(1) as i64;
+            self.leave_if_claimed(id);
+        }
         piece
+    }
+
+    /// A job without pieces to claim comes back if one is returned.
+    fn leave_if_claimed(&mut self, id: Id) {
+        let job = &self.jobs[&id];
+        if !job.pieces.claimable() {
+            self.queues[job.lane as usize].remove(id);
+        }
     }
 
     /// Hide siblings until the first worker has chosen their boundaries.
@@ -827,35 +863,9 @@ impl Planner {
             job.pieces.of = of;
             job.pieces.unfinished = of;
             let extra = job.share(1) - charged;
-            self.lane(piece.job).owed -= extra as i64;
+            self.queues[job.lane as usize].owed -= extra as i64;
+            self.leave_if_claimed(piece.job);
         }
-    }
-
-    /// Whether a sleeper could take a piece, without consuming a claim.
-    pub(super) fn ready(&self) -> bool {
-        let ahead = self.running < self.limits.workers.div_ceil(2)
-            || self.pressing == 0
-            || self.stop().is_some();
-        let lane_ready = |lane: &Lane| {
-            lane.queue.iter().any(|id| {
-                self.jobs
-                    .get(id)
-                    .is_some_and(|job| !job.pieces.preparing && job.pieces.claimable())
-            })
-        };
-        if lane_ready(&self.merges)
-            || ((ahead || self.gathers.owed > 0) && lane_ready(&self.gathers))
-            || ((ahead || self.folds.owed > 0) && lane_ready(&self.folds))
-            || (ahead && lane_ready(&self.tidy))
-        {
-            return true;
-        }
-        self.tables
-            .iter()
-            .find(|t| t.pieces.preparing || t.pieces.claimable())
-            .is_some_and(|t| {
-                !t.pieces.preparing && (!t.pieces.untouched() || self.flush_stop().is_none())
-            })
     }
 
     pub(super) fn idle(&self) -> bool {
@@ -944,21 +954,6 @@ impl Planner {
         self.spaces.get(&space).is_some_and(|space| {
             space.stripes.is_empty() || (space.stripes.len() == 1 && space.fold.is_none())
         })
-    }
-
-    /// Work that is not due. While writers press it is left alone if half of
-    /// the workers are busy, so that the next table finds some free; a worker
-    /// beside a stopped writer takes it all the same.
-    fn claim_unowed(&mut self) -> Option<Piece> {
-        let busy = self.running >= self.limits.workers.div_ceil(2);
-        if busy && self.pressing > 0 && self.stop().is_none() {
-            return None;
-        }
-        let jobs = &mut self.jobs;
-        self.gathers
-            .claim(jobs)
-            .or_else(|| self.folds.claim(jobs))
-            .or_else(|| self.tidy.claim(jobs))
     }
 
     /// Routes a claimed merge, gather or fold to its catalog. A flush
@@ -1050,24 +1045,12 @@ impl Planner {
         let Some(job) = self.jobs.get_mut(&piece.job) else {
             return;
         };
+        let queue = &mut self.queues[job.lane as usize];
+        if !job.pieces.claimable() {
+            queue.jobs.push_front(piece.job);
+        }
         job.pieces.returned.push(piece.index);
-        let refund = job.share(1);
-        let lane = self.lane(piece.job);
-        lane.owed += refund as i64;
-        if lane.queue.front() != Some(&piece.job) {
-            lane.queue.push_front(piece.job);
-        }
-    }
-
-    fn lane(&mut self, id: Id) -> &mut Lane {
-        let plan = &self.jobs[&id].plan;
-        match plan.kind {
-            Kind::Gather => &mut self.gathers,
-            Kind::Fold if self.spaces[&plan.space].writers_pay_for(id) => &mut self.folds,
-            Kind::Fold => &mut self.tidy,
-            Kind::Merge => &mut self.merges,
-            Kind::Flush => unreachable!("tables have no job lane"),
-        }
+        queue.owed += job.share(1) as i64;
     }
 
     fn new_id(&mut self) -> Id {
@@ -1109,26 +1092,7 @@ impl Planner {
     /// Only when even a single rewrite cannot fit. Finish already frozen
     /// tables before parking, so no writer can be stranded on the queue.
     pub(super) fn drain_table(&mut self) -> Option<Piece> {
-        let piece = self.claim_slice(true)?;
-        self.running += 1;
-        Some(piece)
-    }
-
-    fn claim_slice(&mut self, drain: bool) -> Option<Piece> {
-        let stop = !drain && self.flush_stop().is_some();
-        let table = self
-            .tables
-            .iter_mut()
-            .find(|t| t.pieces.preparing || t.pieces.claimable())?;
-        if table.pieces.preparing || (stop && table.pieces.untouched()) {
-            return None;
-        }
-        Some(Piece {
-            kind: Kind::Flush,
-            job: table.id,
-            index: table.pieces.claim()?,
-            of: table.pieces.of,
-        })
+        self.next_table(false).map(|id| self.take(id))
     }
 
     /// A direct batch already has its values packed. Unless it extends
@@ -1170,13 +1134,23 @@ impl Planner {
         (table, extension)
     }
 
+    /// Charges writers for `size` flushed bytes.
+    fn charge(&mut self, size: u64) {
+        let size = u128::from(size + size / SURCHARGE);
+        for lane in [Lane::Gathers, Lane::Folds] {
+            let queue = &mut self.queues[lane as usize];
+            if let Some(job) = queue.jobs.front().map(|id| &self.jobs[id]) {
+                queue.owed += (size * u128::from(job.size) / u128::from(job.due)) as i64;
+            }
+        }
+    }
+
     /// Adds a flushed table to the open wave, and seals the wave if full.
     fn publish(&mut self, table: Table) -> Published {
         let mut extended = Vec::new();
         // The most tables that any part has data from.
         let mut tables = 0;
-        self.gathers.charge(table.size, &self.jobs);
-        self.folds.charge(table.size, &self.jobs);
+        self.charge(table.size);
         for held in table.held.expect("assembled table") {
             let id = held.space;
             let Some(space) = self.spaces.get_mut(&id) else {
@@ -1349,25 +1323,12 @@ impl Planner {
         self.many_stripes += usize::from(now == Some(Stop::Stripes));
     }
 
-    fn open_job(
-        &mut self,
-        space: SpaceId,
-        kind: Kind,
-        inputs: Vec<Id>,
-        size: u64,
-        bottom: bool,
-        due: u64,
-    ) {
-        let id = self.new_id();
+    fn open_job(&mut self, plan: Plan, lane: Lane, size: u64, due: u64) {
+        let id = plan.id;
         let job = Job {
-            plan: Arc::new(Plan {
-                id,
-                space,
-                kind,
-                inputs,
-                bottom,
-            }),
+            plan: Arc::new(plan),
             size,
+            lane,
             due,
             // A long last interval holds the whole reservation. Leave
             // several intervals per worker even in a large pool.
@@ -1383,6 +1344,7 @@ impl Planner {
             replaced: 0,
         };
         self.jobs.insert(id, job);
+        self.queues[lane as usize].jobs.push_back(id);
     }
 
     /// Merges eight neighbours of the open part whose keys went through
@@ -1400,12 +1362,19 @@ impl Planner {
                 return;
             };
             let runs = &mut runs[..MERGE_WIDTH];
-            let job = self.last_id + 1;
+            self.last_id += 1;
+            let job = self.last_id;
             runs.iter_mut().for_each(|run| run.merge = Some(job));
             let inputs = runs.iter().map(|run| run.id).collect();
             let size = runs.iter().map(|run| run.size).sum();
-            self.open_job(id, Kind::Merge, inputs, size, false, size);
-            self.merges.queue.push_back(job);
+            let plan = Plan {
+                id: job,
+                space: id,
+                kind: Kind::Merge,
+                inputs,
+                bottom: false,
+            };
+            self.open_job(plan, Lane::Merges, size, size);
         }
     }
 
@@ -1423,12 +1392,20 @@ impl Planner {
             }) else {
                 return;
             };
-            let job = self.last_id + 1;
+            self.last_id += 1;
+            let job = self.last_id;
             part.stage = Stage::Gathering(job);
             let inputs = part.runs.iter().map(|run| run.id).collect();
             let size = part.size;
-            self.open_job(id, Kind::Gather, inputs, size, bottom && at == 0, size);
-            self.gathers.queue.push_back(job);
+            let bottom = bottom && at == 0;
+            let plan = Plan {
+                id: job,
+                space: id,
+                kind: Kind::Gather,
+                inputs,
+                bottom,
+            };
+            self.open_job(plan, Lane::Gathers, size, size);
         }
     }
 
@@ -1440,52 +1417,62 @@ impl Planner {
             return;
         };
         let choice = space.choose_fold(&self.limits);
-        if let Some(fold) = &space.fold {
-            let job = self.jobs.get_mut(&fold.job).expect("the job of a fold");
-            if !job.pieces.untouched() {
-                if fold.reason == Reason::Tidy
-                    && let Some((_, reason)) = choice
-                    && reason != Reason::Tidy
-                {
-                    job.due = space.due(reason, job.size, &self.limits);
-                    self.folds.queue.push_back(fold.job);
-                    space.fold.as_mut().unwrap().reason = reason;
+        let old = space.fold.as_ref().map(|fold| fold.job);
+        if let Some(id) = old
+            && let Some(job) = self.jobs.get_mut(&id).filter(|j| !j.pieces.untouched())
+        {
+            if job.lane == Lane::Tidy
+                && let Some((_, reason)) = choice
+                && reason != Reason::Tidy
+            {
+                space.fold.as_mut().unwrap().reason = reason;
+                job.due = space.due(reason, job.size, &self.limits);
+                job.lane = Lane::Folds;
+                self.queues[Lane::Tidy as usize].remove(id);
+                if job.pieces.claimable() {
+                    self.queues[Lane::Folds as usize].jobs.push_back(id);
                 }
-                return;
             }
-            self.jobs.remove(&fold.job);
-            space.fold = None;
-        }
-        let Some((stripes, reason)) = choice else {
             return;
-        };
+        }
+        space.fold = None;
+        if let Some((stripes, reason)) = choice {
+            self.begin_fold(id, stripes, reason);
+        }
+        // Only now, since the next fold inherits what is owed to this one.
+        if let Some(old) = old
+            && let Some(job) = self.jobs.remove(&old)
+        {
+            self.queues[job.lane as usize].remove(old);
+        }
+    }
+
+    fn begin_fold(&mut self, id: SpaceId, stripes: Range<usize>, reason: Reason) {
+        let space = self.spaces.get_mut(&id).unwrap();
         let inputs = &space.stripes[stripes.clone()];
         let size = inputs.iter().map(|stripe| stripe.size).sum();
         let inputs = inputs.iter().map(|stripe| stripe.id).collect();
         let bottom = stripes.start == 0;
         let due = space.due(reason, size, &self.limits);
-        let job = self.last_id + 1;
+        self.last_id += 1;
+        let job = self.last_id;
         space.fold = Some(Fold {
             job,
             stripes,
             reason,
         });
-        self.open_job(id, Kind::Fold, inputs, size, bottom, due);
-        let lane = if reason == Reason::Tidy {
-            &mut self.tidy
-        } else {
-            &mut self.folds
+        let plan = Plan {
+            id: job,
+            space: id,
+            kind: Kind::Fold,
+            inputs,
+            bottom,
         };
-        lane.queue.push_back(job);
+        self.open_job(plan, reason.lane(), size, due);
     }
 }
 
 impl Space {
-    fn writers_pay_for(&self, job: Id) -> bool {
-        let fold = self.fold.as_ref();
-        fold.is_some_and(|fold| fold.job == job && fold.reason != Reason::Tidy)
-    }
-
     /// Appends records above every older key to the newest stripe, or begins
     /// one if that is being folded.
     fn extend(&mut self, id: Id, size: u64) -> Id {

@@ -399,6 +399,15 @@ impl Model {
         );
         assert!(planner.waiting <= limits.most_waiting());
         assert_eq!(planner.running, self.running.len());
+        for (at, queue) in planner.queues.iter().enumerate() {
+            let queued: BTreeSet<_> = queue.jobs.iter().copied().collect();
+            let jobs = planner.jobs.iter();
+            let offering =
+                jobs.filter(|(_, job)| job.lane as usize == at && job.pieces.claimable());
+            assert_eq!(queued, offering.map(|(&id, _)| id).collect());
+            assert_eq!(queued.len(), queue.jobs.len());
+            assert!(queue.owed == 0 || !queued.is_empty());
+        }
         for (id, job) in &planner.jobs {
             // Whatever else goes on, a worker soon takes a merge or gather.
             let claimed = self.claimed.entry(*id).or_insert(self.added);
@@ -842,7 +851,7 @@ fn initial_training_can_share_a_gather_without_spending_a_larger_window() {
         p.set_hold_gather(0, false);
         assert_eq!(p.waiting_cost, 1536);
         assert_eq!(p.waiting_records, 2 * rows);
-        assert_eq!(p.gathers.queue.len(), expected);
+        assert_eq!(p.queues[Lane::Gathers as usize].jobs.len(), expected);
         if expected == 1 {
             let piece = p.claim().unwrap();
             let job = &p.jobs[&piece.job];

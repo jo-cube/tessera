@@ -241,7 +241,7 @@ impl Planner {
         }
         let s = self.spaces.get_mut(&plan.space)?;
         let mut due = None;
-        let size = match plan.kind {
+        let (lane, size) = match plan.kind {
             Kind::Flush => return None,
             Kind::Fold => {
                 let start = s.stripes.iter().position(|t| t.id == plan.inputs[0])?;
@@ -259,13 +259,7 @@ impl Planner {
                     stripes: range,
                     reason,
                 });
-                let lane = if reason == Reason::Tidy {
-                    &mut self.tidy
-                } else {
-                    &mut self.folds
-                };
-                lane.queue.push_back(id);
-                size
+                (reason.lane(), size)
             }
             Kind::Gather => {
                 let (at, part) =
@@ -279,8 +273,7 @@ impl Planner {
                     return None;
                 }
                 part.stage = Stage::Gathering(id);
-                self.gathers.queue.push_back(id);
-                part.size
+                (Lane::Gathers, part.size)
             }
             Kind::Merge => {
                 if plan.bottom || plan.inputs.len() != MERGE_WIDTH {
@@ -300,8 +293,7 @@ impl Planner {
                         return None;
                     }
                 }
-                self.merges.queue.push_back(id);
-                runs.iter().map(|run| run.size).sum()
+                (Lane::Merges, runs.iter().map(|run| run.size).sum())
             }
         };
         let of = u32::try_from(done.len()).ok()?;
@@ -319,6 +311,7 @@ impl Planner {
         let job = Job {
             plan,
             size,
+            lane,
             due: due.unwrap_or(size),
             pieces,
             output,
@@ -328,6 +321,7 @@ impl Planner {
             self.waiting -= size - job.left();
         }
         self.jobs.insert(id, job);
+        self.queues[lane as usize].jobs.push_back(id);
         Some(size)
     }
 
