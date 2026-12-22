@@ -5,8 +5,10 @@ use crate::persist::{Decoder, Encoder};
 use waiting::persist::{Files, Object};
 
 struct Pinned {
+    space: u32,
     picture: Arc<Picture>,
-    schedule: Encoder,
+    /// Where its part of `schedules` ends.
+    end: usize,
 }
 
 pub(in crate::engine) struct Snapshot {
@@ -14,7 +16,10 @@ pub(in crate::engine) struct Snapshot {
     through: u64,
     watermark: Id,
     progress: (usize, u64),
-    spaces: BTreeMap<u32, Pinned>,
+    /// In the order of keyspace IDs, with their schedules one after another:
+    /// writers wait while these are taken.
+    spaces: Vec<Pinned>,
+    schedules: Vec<u8>,
 }
 
 fn high_key(input: &mut Decoder<'_>) -> Option<Option<Vec<u8>>> {
@@ -41,22 +46,20 @@ fn header(
 impl Pool {
     pub(in crate::engine) fn checkpoint(&self) -> Snapshot {
         let state = self.state.lock().unwrap();
-        let mut spaces = BTreeMap::new();
+        let mut spaces = Vec::with_capacity(state.spaces.len());
+        let mut schedule = Encoder::default();
         for (&id, s) in &state.spaces {
-            let mut schedule = Encoder::default();
             schedule.word(u64::from(s.published_high.is_some()));
             if let Some(high) = &s.published_high {
                 schedule.bytes(high);
             }
             state.planner.save_space(id, &mut schedule);
             s.catalog.save_jobs(&state.planner, &mut schedule);
-            spaces.insert(
-                id,
-                Pinned {
-                    picture: s.catalog.pin(),
-                    schedule,
-                },
-            );
+            spaces.push(Pinned {
+                space: id,
+                picture: s.catalog.pin(),
+                end: schedule.0.len(),
+            });
         }
         Snapshot {
             limits: state.planner.limits(),
@@ -64,6 +67,7 @@ impl Pool {
             watermark: state.planner.watermark(),
             progress: state.planner.wave_progress(),
             spaces,
+            schedules: schedule.0,
         }
     }
 
@@ -158,14 +162,19 @@ impl Snapshot {
         let mut planner = Planner::new(self.limits);
         let (_, tables, bytes) = header(&mut Decoder(&out.0), &mut planner, ceiling)?;
         for (id, runs, objects) in spaces {
-            let Some(pin) = self.spaces.get(&id) else {
+            let Ok(at) = self.spaces.binary_search_by_key(&id, |pin| pin.space) else {
                 out.word(0);
                 continue;
             };
+            let pin = &self.spaces[at];
+            let start = at
+                .checked_sub(1)
+                .map_or(0, |before| self.spaces[before].end);
+            let schedule = &self.schedules[start..pin.end];
             out.word(1);
-            out.0.extend_from_slice(&pin.schedule.0);
+            out.0.extend_from_slice(schedule);
             pin.picture.save_files(&mut out, runs, objects);
-            let mut input = Decoder(&pin.schedule.0);
+            let mut input = Decoder(schedule);
             let high = high_key(&mut input)?;
             pin.picture
                 .check_schedule(&mut planner, &mut input, high.as_deref(), objects)?;
