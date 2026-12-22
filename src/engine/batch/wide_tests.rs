@@ -301,7 +301,12 @@ fn wide_dropped_member_consumes_no_range_or_live_update() {
 
 #[test]
 fn wide_participant_panic_returns_all_claims_and_releases_queue() {
-    for fault in [Event::Claimed, Event::Published] {
+    for faults in [
+        &[Event::Claimed][..],
+        &[Event::Published],
+        &[Event::Claimed, Event::Published],
+        &[Event::Inserted, Event::Published],
+    ] {
         let (engine, ks, keys) = setup();
         let (first, second) = (batch(&ks, &keys, 1), batch(&ks, &keys, 2));
         let (tx, claimed) = mpsc::channel();
@@ -313,7 +318,7 @@ fn wide_participant_panic_returns_all_claims_and_releases_queue() {
             if e == Event::Published {
                 claimed.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
             }
-            if e == fault {
+            if faults.contains(&e) {
                 panic!("injected participant panic");
             }
         });
@@ -327,7 +332,9 @@ fn wide_participant_panic_returns_all_claims_and_releases_queue() {
                 (leader.join(), Event::Published),
                 (helper.join(), Event::Claimed),
             ] {
-                if event == fault {
+                if faults.contains(&event)
+                    || event == Event::Claimed && faults.contains(&Event::Inserted)
+                {
                     assert!(result.is_err());
                 } else {
                     result.unwrap().unwrap();
@@ -339,7 +346,7 @@ fn wide_participant_panic_returns_all_claims_and_releases_queue() {
         }
         *engine.core.wide.hook.lock().unwrap() = None;
         engine.write(&first).unwrap();
-        assert!(!engine.core.wide.lock().busy);
+        assert!(matches!(engine.core.wide.lock().phase, Phase::Idle));
     }
 }
 
@@ -421,7 +428,7 @@ fn wide_late_helper_joins_leaders_own_group_beside_a_snapshot() {
             assert_eq!(ks.get(key).unwrap(), Some(vec![3, 15]));
         }
     });
-    assert!(!engine.core.wide.lock().busy);
+    assert!(matches!(engine.core.wide.lock().phase, Phase::Idle));
 }
 
 // A leader panic fails its helpers only while none of the group is applied.
@@ -472,13 +479,13 @@ fn wide_leader_panic_fails_helpers_only_before_the_group_applies() {
             let expected = Some(vec![if applied { 2 } else { 0 }, 15]);
             assert_eq!(ks.get(key).unwrap(), expected);
         }
-        assert!(!engine.core.wide.lock().busy);
+        assert!(matches!(engine.core.wide.lock().phase, Phase::Idle));
         *engine.core.wide.hook.lock().unwrap() = None;
         engine.write(&third).unwrap();
         for key in &keys {
             assert_eq!(ks.get(key).unwrap(), Some(vec![3, 15]));
         }
-        assert!(!engine.core.wide.lock().busy);
+        assert!(matches!(engine.core.wide.lock().phase, Phase::Idle));
     }
 }
 
@@ -579,7 +586,7 @@ fn wide_parked_waiter_wakes_and_oversubscribed_writers_complete() {
         engine.core.current_seq(),
         total_ops.load(Ordering::Relaxed) as u64
     );
-    assert!(!engine.core.wide.lock().busy);
+    assert!(matches!(engine.core.wide.lock().phase, Phase::Idle));
 }
 
 #[test]
