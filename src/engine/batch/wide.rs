@@ -345,11 +345,14 @@ impl Core {
         let max_bytes = self.wide_group_max_bytes();
         if batch.len() > MAX_OPS
             || batch.payload_bytes() > max_bytes
-            || !self.may_copy_request(charge)
             || self.needs_large_turn(charge)
         {
             return self.wide_alone(batch);
         }
+        // A leader can also copy its own batch to lend work to helpers.
+        let Some(_copy) = self.chunks.ledger().reserve_copy(self.memory_limit, charge) else {
+            return self.wide_alone(batch);
+        };
         let mut state = self.wide.lock();
         if !matches!(state.phase, Phase::Idle) {
             drop(state);

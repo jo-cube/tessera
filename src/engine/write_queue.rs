@@ -518,7 +518,7 @@ impl WriteQueue {
         }
     }
 
-    fn submit(&self, can_group: bool, to_owned: impl FnOnce() -> Request) -> Submit {
+    fn submit(&self, request: impl FnOnce() -> Option<Request>) -> Submit {
         match self.try_enter_idle() {
             Ok(()) => return Submit::Lead,
             Err(Phase::Closed) => return Submit::Closed,
@@ -529,7 +529,7 @@ impl WriteQueue {
         // copies never hold up the applier or other arriving writers.
         let waiter = Arc::new(Waiter::new());
         let ticket = Ticket {
-            request: can_group.then(to_owned),
+            request: request(),
             reply: Arc::clone(&waiter),
         };
         self.enqueue_or_enter(ticket, waiter)
@@ -697,10 +697,19 @@ impl Core {
     ) -> Result<u64, UpdateError> {
         let charge = op.base_charge();
         let _turn = self.large_write(charge);
-        let can_group = can_group && _turn.is_none() && self.may_copy_request(charge);
+        let can_group = can_group && _turn.is_none();
         let queue = &self.partition_at(p).write_queue;
         loop {
-            let outcome = match queue.submit(can_group, &to_owned) {
+            // Only a contended caller needs a copy. Keep the allowance
+            // through its reply, even if the applier drains the ticket.
+            let mut copy = None;
+            let outcome = match queue.submit(|| {
+                if !can_group {
+                    return None;
+                }
+                copy = self.chunks.ledger().reserve_copy(self.memory_limit, charge);
+                copy.as_ref().map(|_| to_owned())
+            }) {
                 Submit::Closed => return Err(UpdateError::Stopped),
                 Submit::Lead => self.apply_group(p, op, can_group, false),
                 Submit::Wait(waiter) => {
@@ -1208,29 +1217,42 @@ mod tests {
     }
 
     #[test]
-    fn a_large_waiting_put_keeps_its_bytes_with_the_caller() {
-        let engine = Engine::in_memory(Options {
-            memory_limit: Some(64 << 20),
-            ..one_partition()
-        })
-        .unwrap();
-        let ks = engine.ks();
-        let (entered, resume) = pause_before_drain(&engine.core);
-        let value = [7; 32 << 10];
-        std::thread::scope(|scope| {
-            let leader = scope.spawn(|| ks.put_seq(b"first", b""));
-            entered.recv().unwrap();
-            let next = scope.spawn(|| ks.put_seq(b"next", &value));
-            wait_for_queued(&engine.core, 1);
-            let copied = engine.core.partition().write_queue.lock_waiting()[0]
-                .request
-                .is_some();
-            resume.send(()).unwrap();
-            assert_eq!(leader.join().unwrap(), Ok(1));
-            assert_eq!(next.join().unwrap(), Ok(2));
-            assert!(!copied);
-        });
-        assert_eq!(ks.get(b"next").unwrap().as_deref(), Some(&value[..]));
+    fn waiting_puts_share_the_copy_allowance_and_return_it_after_their_turn() {
+        for (limit, occupied, expect_copy) in [
+            (256 << 20, 0, true),
+            (64 << 20, (1 << 20) - (32 << 10), false),
+            (2 << 20, 0, false),
+        ] {
+            let engine = Engine::in_memory(Options {
+                memory_limit: Some(limit),
+                ..one_partition()
+            })
+            .unwrap();
+            let ks = engine.ks();
+            let core = &engine.core;
+            let ledger = core.chunks.ledger();
+            let held = ledger.reserve_copy(Some(limit), occupied).unwrap();
+            let (entered, resume) = pause_before_drain(core);
+            let value = [7; 32 << 10];
+            std::thread::scope(|scope| {
+                let leader = scope.spawn(|| ks.put_seq(b"first", b""));
+                entered.recv().unwrap();
+                let next = scope.spawn(|| ks.put_seq(b"next", &value));
+                wait_for_queued(core, 1);
+                let copied = core.partition().write_queue.lock_waiting()[0]
+                    .request
+                    .is_some();
+                let room = ledger.reserve_copy(Some(limit), limit / 64 - occupied);
+                resume.send(()).unwrap();
+                assert_eq!(leader.join().unwrap(), Ok(1));
+                assert_eq!(next.join().unwrap(), Ok(2));
+                assert_eq!(copied, expect_copy);
+                assert_eq!(room.is_none(), copied);
+            });
+            drop(held);
+            assert!(ledger.reserve_copy(Some(limit), limit / 64).is_some());
+            assert_eq!(ks.get(b"next").unwrap().as_deref(), Some(&value[..]));
+        }
     }
 
     #[test]

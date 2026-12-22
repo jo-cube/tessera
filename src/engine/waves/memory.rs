@@ -46,14 +46,6 @@ pub(super) fn filter_workspace(limit: usize) -> usize {
 }
 
 impl Core {
-    /// Queued copies are outside the ledger. With 256 waiting writers,
-    /// keep their combined input charge within one fortieth of the limit.
-    /// Larger requests can still write directly from the caller's buffers.
-    pub(in crate::engine) fn may_copy_request(&self, charge: usize) -> bool {
-        self.memory_limit
-            .is_none_or(|limit| charge <= limit / (256 * 40))
-    }
-
     /// One credit step always fits the small-write allowance. Only
     /// larger writes need to divide the available room among partitions.
     pub(in crate::engine) fn needs_large_turn(&self, bytes: usize) -> bool {
