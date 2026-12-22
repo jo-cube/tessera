@@ -53,7 +53,7 @@ struct Inner {
     kind: ErrorKind,
     message: String,
     path: Option<PathBuf>,
-    source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    source: Option<io::Error>,
     /// What a failed checkpoint committed, if it did.
     committed: Option<CheckpointReport>,
     /// The positions of a batch that a failed `write_each` did not apply.
@@ -79,16 +79,10 @@ impl Error {
         self
     }
 
-    pub(crate) fn caused_by(
-        mut self,
-        source: impl std::error::Error + Send + Sync + 'static,
-    ) -> Self {
-        self.inner.source = Some(Box::new(source));
-        self
-    }
-
-    pub(crate) fn io(path: &Path, error: io::Error, message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::Io, message).at(path).caused_by(error)
+    pub(crate) fn io(action: &str, source: io::Error) -> Self {
+        let mut error = Self::new(ErrorKind::Io, action);
+        error.inner.source = Some(source);
+        error
     }
 
     pub(crate) fn stopped() -> Self {
@@ -105,7 +99,7 @@ impl Error {
     /// Records that a checkpoint is committed although it failed.
     pub(super) fn with_committed(mut self, report: CheckpointReport) -> Self {
         self.inner.committed = Some(report);
-        self.with_note(", after CURRENT was replaced")
+        self
     }
 
     /// Adds `note` to the end of the message.
@@ -166,13 +160,24 @@ impl fmt::Debug for Error {
             .field("message", &self.inner.message)
             .field("path", &self.inner.path)
             .field("source", &self.inner.source)
+            .field("checkpoint_committed", &self.checkpoint_committed())
             .finish_non_exhaustive()
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.inner.message)
+        f.write_str(&self.inner.message)?;
+        if let Some(source) = &self.inner.source {
+            if let Some(path) = self.path() {
+                write!(f, " {}", path.display())?;
+            }
+            write!(f, ": {source}")?;
+        }
+        if self.checkpoint_committed() {
+            f.write_str(", after CURRENT was replaced")?;
+        }
+        Ok(())
     }
 }
 
@@ -180,21 +185,20 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.inner
             .source
-            .as_deref()
+            .as_ref()
             .map(|source| source as &(dyn std::error::Error + 'static))
     }
 }
 
 impl From<Error> for io::Error {
     /// Keeps the kind of an underlying [`io::Error`]; maps the other kinds to
-    /// the closest [`io::ErrorKind`]. The [`Error`] is the new error's source.
+    /// the closest [`io::ErrorKind`]. Retrieve the [`Error`] with [`io::Error::get_ref`].
     fn from(error: Error) -> Self {
         let kind = match error.kind() {
             ErrorKind::Io => error
                 .inner
                 .source
-                .as_deref()
-                .and_then(|source| source.downcast_ref::<io::Error>())
+                .as_ref()
                 .map_or(io::ErrorKind::Other, io::Error::kind),
             ErrorKind::Config | ErrorKind::InvalidInput | ErrorKind::UnknownKeyspace => {
                 io::ErrorKind::InvalidInput

@@ -172,20 +172,14 @@ impl Engine {
         let dir = dir.as_ref();
         options.validate()?;
         checkpoint::create_dir(dir)
-            .map_err(|error| Error::io(dir, error, format!("cannot create {}", dir.display())))?;
+            .map_err(|error| Error::io("cannot create or sync", error).at(dir))?;
         let lock = match checkpoint::lock(dir) {
             Ok(Ok(file)) => DirectoryLock(file),
             Ok(Err(())) => {
                 let message = format!("{} is locked by another engine or process", dir.display());
                 return Err(Error::new(ErrorKind::Locked, message).at(dir));
             }
-            Err(error) => {
-                return Err(Error::io(
-                    dir,
-                    error,
-                    format!("cannot lock {}", dir.display()),
-                ));
-            }
+            Err(error) => return Err(Error::io("cannot lock", error).at(dir)),
         };
         let (core, metadata) = match checkpoint::recover(dir, &options)? {
             Some(recovered) => recovered,
@@ -231,10 +225,8 @@ impl Engine {
         // On failure, dropping `shared` stops what has started.
         let mut workers = shared.workers.lock().unwrap();
         for index in 0..core.background_threads {
-            let worker = waves::start(core.clone(), index).map_err(|error| {
-                let message = format!("cannot start a background worker: {error}");
-                Error::new(ErrorKind::Io, message).caused_by(error)
-            })?;
+            let worker = waves::start(core.clone(), index)
+                .map_err(|error| Error::io("cannot start a background worker", error))?;
             workers.pool.push(worker);
         }
         drop(workers);
@@ -951,7 +943,7 @@ impl Engine {
     ) -> Result<checkpoint::CheckpointReport> {
         let _open = self.shared.enter()?;
         checkpoint::create_dir(dir)
-            .map_err(|error| Error::io(dir, error, "creating the directory"))?;
+            .map_err(|error| Error::io("cannot create or sync", error).at(dir))?;
         let _serial = self.core.lock_checkpointing();
         let mut carried = None;
         let request = match metadata {

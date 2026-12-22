@@ -58,19 +58,13 @@ pub(super) fn corrupt(path: &Path, damage: Damage) -> Error {
 pub(super) fn read_error(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
     move |error| match error.kind() {
         io::ErrorKind::NotFound => corrupt(path, Damage::Missing),
-        _ => {
-            let message = format!("cannot read {}: {error}", path.display());
-            Error::io(path, error, message)
-        }
+        _ => Error::io("cannot read", error).at(path),
     }
 }
 
 /// A file or folder of a commit could not be read or written.
 pub(super) fn write_error(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
-    move |error| {
-        let message = format!("checkpoint failed at {}: {error}", path.display());
-        Error::io(path, error, message)
-    }
+    move |error| Error::io("checkpoint failed at", error).at(path)
 }
 
 pub(super) fn over_limit(limit: usize) -> Error {

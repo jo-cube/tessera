@@ -767,9 +767,25 @@ fn background_compaction_runs_for_a_handle_and_stops_with_it() {
     engine.close().unwrap();
 }
 
+#[test]
+fn a_lock_file_error_shows_the_path_and_system_error() {
+    let scratch = Scratch::new("lock-file");
+    std::fs::create_dir_all(scratch.0.join("LOCK")).unwrap();
+    let error = Engine::open(&scratch.0, Options::default()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Io);
+    assert_eq!(error.path(), Some(scratch.0.as_path()));
+    let message = error.to_string();
+    assert!(
+        message.contains(&scratch.0.display().to_string()),
+        "{error}"
+    );
+    let cause = std::error::Error::source(&error).unwrap();
+    assert!(message.contains(&cause.to_string()), "{error}");
+}
+
 /// Converted to [`std::io::Error`], an error keeps the kind of an underlying
 /// I/O failure, maps every other kind to the closest I/O kind, and carries
-/// itself as the source.
+/// itself as the inner error.
 #[test]
 fn errors_convert_to_io_errors_of_the_closest_kind() {
     use std::io;
@@ -786,10 +802,9 @@ fn errors_convert_to_io_errors_of_the_closest_kind() {
     std::fs::write(&file, b"not a directory").unwrap();
     let failed = Engine::open(file.join("engine"), Options::default()).unwrap_err();
     assert_eq!(failed.kind(), ErrorKind::Io);
-    let underlying = std::error::Error::source(&failed)
-        .and_then(|source| source.downcast_ref::<io::Error>())
-        .unwrap()
-        .kind();
+    let cause = std::error::Error::source(&failed).unwrap();
+    assert!(failed.to_string().contains(&cause.to_string()), "{failed}");
+    let underlying = cause.downcast_ref::<io::Error>().unwrap().kind();
     check(failed, underlying);
 
     let dir = scratch.0.join("engine");
