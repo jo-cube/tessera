@@ -175,6 +175,8 @@ These variables add measurements that need no clock:
   part its copy starts in; copies from the block (`near`) and from the
   dictionary (`far`) are kept apart. Table descriptions are shared out by the
   bits coded with them. The decoder checks every frame against its block.
+  `class` lines give frames, records, decoded and stored bytes of blocks whose
+  keys are coded apart, of whole blocks, and of whole blocks under 4 records.
 - `TESSERA_BENCH_REPLAY_DUMP=DIR` writes the live records of each keyspace in
   key order as separate files: values, keys, front-coded keys, their lengths
   and, for fixed widths, values by byte position. Compress them whole for a
