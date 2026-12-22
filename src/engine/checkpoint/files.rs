@@ -106,7 +106,7 @@ pub(super) fn is_stored(path: &Path, len: u64) -> io::Result<bool> {
 
 /// Reads a file that must have exactly `len` bytes. Another length is damage,
 /// found before anything is allocated for it.
-pub(super) fn read_exactly(path: &Path, len: u64) -> Result<Vec<u8>, OpenError> {
+pub(super) fn read_exactly(path: &Path, len: u64) -> Result<Vec<u8>> {
     let check = |found| {
         let expected = len;
         (found == len)
@@ -124,7 +124,7 @@ pub(super) fn read_exactly(path: &Path, len: u64) -> Result<Vec<u8>, OpenError> 
 }
 
 /// Reads a file that must have the length and checksum of its manifest entry.
-pub(super) fn read_file(path: &Path, (len, sum): Stamp) -> Result<Vec<u8>, OpenError> {
+pub(super) fn read_file(path: &Path, (len, sum): Stamp) -> Result<Vec<u8>> {
     let bytes = read_exactly(path, len)?;
     if crc(&[&bytes]) != sum {
         return Err(corrupt(path, Damage::Checksum));

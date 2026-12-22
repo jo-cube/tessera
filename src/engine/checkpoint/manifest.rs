@@ -19,7 +19,7 @@ pub(super) fn decode_current(bytes: &[u8]) -> Result<u64, Damage> {
         });
     }
     if bytes[..8] != CURRENT_MAGIC {
-        return Err(Damage::BadMagic);
+        return Err(Damage::MAGIC);
     }
     if crc(&[&bytes[..16]]).to_le_bytes() != bytes[16..] {
         return Err(Damage::Checksum);
@@ -143,7 +143,7 @@ impl Lengths {
             let version = u32::from_le_bytes(start[8..12].try_into().unwrap());
             let flags = u32::from_le_bytes(start[12..].try_into().unwrap());
             if start[..8] != MANIFEST_MAGIC {
-                return Err(Damage::BadMagic);
+                return Err(Damage::MAGIC);
             }
             if version != MANIFEST_VERSION || flags & !MANIFEST_METADATA != 0 {
                 return Err(Damage::Unsupported { version, flags });
@@ -161,12 +161,12 @@ impl Lengths {
             || lengths.table > max_table
             || lengths.table < lengths.keyspaces * (KEYSPACE_ENTRY_LEN as u64 + 1)
         {
-            return Err(Damage::Keyspaces);
+            return Err(Damage::KEYSPACES);
         }
         if lengths.bounds > lengths.runs * 2 * crate::block::MAX_KEY_LEN as u64
             || lengths.metadata > MAX_METADATA_LEN as u64
         {
-            return Err(Damage::Order);
+            return Err(Damage::ORDER);
         }
         let expected = shortest
             + lengths.table
@@ -321,17 +321,14 @@ impl Manifest {
         if crc(&[&bytes[..body]]).to_le_bytes() != bytes[body..] {
             return Err(Damage::Checksum);
         }
-        if lengths.catalog == 0 {
-            return Err(Damage::MissingCatalog);
-        }
         let has_metadata = u32_at(12) & MANIFEST_METADATA != 0;
         let next_run_id = u64_at(40);
         let next_keyspace = u32_at(56);
         if next_run_id == 0 || u64_at(48) >= u64_at(16) {
-            return Err(Damage::Order);
+            return Err(Damage::ORDER);
         }
         if !has_metadata && lengths.metadata != 0 {
-            return Err(Damage::Order);
+            return Err(Damage::ORDER);
         }
         let count = lengths.runs as usize;
         let keyspaces = decode_keyspaces(
@@ -359,7 +356,7 @@ impl Manifest {
             let flags = u32_at(at + 24);
             let row = u64_at(at + 36);
             if u32_at(at + 20) != 0 || flags & !2 != 0 || u64_at(at + 28) != 0 {
-                return Err(Damage::Order);
+                return Err(Damage::ORDER);
             }
             let len = u64_at(at + 44);
             let run_len = u64_at(at + 52);
@@ -367,7 +364,9 @@ impl Manifest {
             let dictionary = u64_at(at + 72);
             let (min_len, max_len) = (u32_at(at + 64) as usize, u32_at(at + 68) as usize);
             let Ok(position) = keyspaces.binary_search_by_key(&keyspace, |entry| entry.id) else {
-                return Err(Damage::UnknownKeyspace { id: keyspace });
+                return Err(Damage::Inconsistent(
+                    "a run belongs to a keyspace that is not listed",
+                ));
             };
             if dictionary != 0
                 && !keyspaces[position]
@@ -375,14 +374,14 @@ impl Manifest {
                     .iter()
                     .any(|d| d.id == dictionary)
             {
-                return Err(Damage::Order);
+                return Err(Damage::ORDER);
             }
             if min_len > crate::block::MAX_KEY_LEN
                 || max_len > crate::block::MAX_KEY_LEN
                 || min_len + max_len > bounds_end - bounds_at
                 || (flags & 2 == 0 && min_len + max_len != 0)
             {
-                return Err(Damage::Order);
+                return Err(Damage::ORDER);
             }
             let bounds = if flags & 2 != 0 {
                 let min = bytes[bounds_at..bounds_at + min_len].to_vec();
@@ -390,7 +389,7 @@ impl Manifest {
                 let max = bytes[bounds_at..bounds_at + max_len].to_vec();
                 bounds_at += max_len;
                 if min > max {
-                    return Err(Damage::Order);
+                    return Err(Damage::ORDER);
                 }
                 Some((min, max))
             } else {
@@ -420,7 +419,7 @@ impl Manifest {
                 || len < RUN_TRAILER_LEN as u64
                 || run_len > len - RUN_TRAILER_LEN as u64
             {
-                return Err(Damage::Order);
+                return Err(Damage::ORDER);
             }
             if let Some(previous_views) = ids.get(&id) {
                 for &index in previous_views {
@@ -431,11 +430,11 @@ impl Manifest {
                         || previous.run_len != run_len
                         || previous.sum != sum
                     {
-                        return Err(Damage::Order);
+                        return Err(Damage::ORDER);
                     }
                     match (&previous.bounds, &bounds) {
                         (Some((a, b)), Some((c, d))) if b < c || d < a => {}
-                        _ => return Err(Damage::Order),
+                        _ => return Err(Damage::ORDER),
                     }
                 }
             }
@@ -453,18 +452,18 @@ impl Manifest {
             });
         }
         if bounds_at != bounds_end {
-            return Err(Damage::Order);
+            return Err(Damage::ORDER);
         }
         let mut waiting = Vec::new();
         let mut catalog = &bytes[bounds_end..body - lengths.metadata as usize];
         let mut seen = HashSet::new();
         let mut input = crate::persist::Decoder(catalog);
-        let count = input.count().ok_or(Damage::Order)?;
+        let count = input.count().ok_or(Damage::ORDER)?;
         for _ in 0..count {
-            let id = input.id().ok_or(Damage::Order)?;
-            let len = input.word().ok_or(Damage::Order)?;
-            let records = input.word().ok_or(Damage::Order)?;
-            let sum = u32::from_le_bytes(*input.0.first_chunk().ok_or(Damage::Order)?);
+            let id = input.id().ok_or(Damage::ORDER)?;
+            let len = input.word().ok_or(Damage::ORDER)?;
+            let records = input.word().ok_or(Damage::ORDER)?;
+            let sum = u32::from_le_bytes(*input.0.first_chunk().ok_or(Damage::ORDER)?);
             input.0 = &input.0[4..];
             if id as u64 == 0
                 || id as u64 >= next_run_id
@@ -474,7 +473,7 @@ impl Manifest {
                 || len > u32::MAX as u64 * 4
                 || records > len / 4
             {
-                return Err(Damage::Order);
+                return Err(Damage::ORDER);
             }
             waiting.push(WaitingEntry {
                 id,
@@ -485,7 +484,7 @@ impl Manifest {
         }
         catalog = input.0;
         if catalog.len() < 8 {
-            return Err(Damage::Order);
+            return Err(Damage::ORDER);
         }
         Ok(Self {
             generation: u64_at(16),
@@ -542,7 +541,7 @@ fn decode_tables(
             || (continues && tables.last().unwrap().to != table.from)
             || (!continues && !cohorts.insert(table.cohort))
         {
-            return Err(Damage::Order);
+            return Err(Damage::ORDER);
         }
         tables.push(table);
     }
@@ -557,7 +556,7 @@ fn decode_keyspaces(
     runs: usize,
 ) -> Result<Vec<KeyspaceEntry>, Damage> {
     if count > table.len() / KEYSPACE_ENTRY_LEN {
-        return Err(Damage::Keyspaces);
+        return Err(Damage::KEYSPACES);
     }
     let mut keyspaces: Vec<KeyspaceEntry> = Vec::with_capacity(count);
     let mut names = HashSet::with_capacity(count);
@@ -567,29 +566,29 @@ fn decode_keyspaces(
     for _ in 0..count {
         let fixed = table
             .get(at..at + KEYSPACE_ENTRY_LEN)
-            .ok_or(Damage::Keyspaces)?;
+            .ok_or(Damage::KEYSPACES)?;
         let id = u32::from_le_bytes(fixed[..4].try_into().unwrap());
         let marker = u32::from_le_bytes(fixed[4..8].try_into().unwrap());
         let active_dictionary = u64::from_le_bytes(fixed[8..16].try_into().unwrap());
         let prefix_tag = u64::from_le_bytes(fixed[16..24].try_into().unwrap());
         let Some(prefix_filter) = crate::PrefixFilter::from_tag(prefix_tag) else {
-            return Err(Damage::Keyspaces);
+            return Err(Damage::KEYSPACES);
         };
         let dictionary_count = u32::from_le_bytes(fixed[24..28].try_into().unwrap()) as usize;
         let len = usize::from(fixed[28]);
         if dictionary_count > runs.saturating_add(1) {
-            return Err(Damage::Order);
+            return Err(Damage::ORDER);
         }
         at += KEYSPACE_ENTRY_LEN;
-        let name = table.get(at..at + len).ok_or(Damage::Keyspaces)?;
+        let name = table.get(at..at + len).ok_or(Damage::KEYSPACES)?;
         at += len;
-        let name = std::str::from_utf8(name).map_err(|_| Damage::Keyspaces)?;
+        let name = std::str::from_utf8(name).map_err(|_| Damage::KEYSPACES)?;
         if dictionary_count > (table.len() - at) / 16 {
-            return Err(Damage::Order);
+            return Err(Damage::ORDER);
         }
         let mut dictionaries = Vec::with_capacity(dictionary_count);
         for _ in 0..dictionary_count {
-            let entry = table.get(at..at + 16).ok_or(Damage::Order)?;
+            let entry = table.get(at..at + 16).ok_or(Damage::ORDER)?;
             at += 16;
             let id = u64::from_le_bytes(entry[..8].try_into().unwrap());
             let len = u32::from_le_bytes(entry[8..12].try_into().unwrap());
@@ -602,26 +601,28 @@ fn decode_keyspaces(
                     .is_some_and(|d: &DictionaryEntry| d.id >= id)
                 || !dictionary_ids.insert(id)
             {
-                return Err(Damage::Order);
+                return Err(Damage::ORDER);
             }
             dictionaries.push(DictionaryEntry { id, len, sum });
         }
         if active_dictionary != 0 && !dictionaries.iter().any(|d| d.id == active_dictionary) {
-            return Err(Damage::Order);
+            return Err(Damage::ORDER);
         }
         if !super::super::handle::valid_name(name) || marker != 1 {
-            return Err(Damage::Keyspaces);
+            return Err(Damage::KEYSPACES);
         }
         if id >= next {
-            return Err(Damage::KeyspaceId { id, next });
+            return Err(Damage::Inconsistent(
+                "a keyspace ID is not below the next keyspace ID",
+            ));
         }
         match keyspaces.last() {
-            Some(last) if last.id == id => return Err(Damage::DuplicateKeyspace),
-            Some(last) if last.id > id => return Err(Damage::Keyspaces),
+            Some(last) if last.id == id => return Err(Damage::DUPLICATE_KEYSPACE),
+            Some(last) if last.id > id => return Err(Damage::KEYSPACES),
             _ => {}
         }
         if !names.insert(name) {
-            return Err(Damage::DuplicateKeyspace);
+            return Err(Damage::DUPLICATE_KEYSPACE);
         }
         keyspaces.push(KeyspaceEntry {
             active_dictionary,
@@ -632,7 +633,7 @@ fn decode_keyspaces(
         });
     }
     if at != table.len() {
-        return Err(Damage::Keyspaces);
+        return Err(Damage::KEYSPACES);
     }
     Ok(keyspaces)
 }

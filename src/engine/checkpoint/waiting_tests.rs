@@ -1,4 +1,4 @@
-use super::tests::{CRASHES, committed, crash_at, manifest, state};
+use super::tests::{CRASHES, committed, crash_at, manifest, refused, state};
 use super::*;
 use crate::engine::{CompactionError, Engine, planner::Kind};
 use crate::test_support::Scratch;
@@ -80,10 +80,9 @@ fn waiting_keys_and_values_are_checked_reused_and_reclaimed() {
                 Some(data) => fs::write(&file, data).unwrap(),
                 None => fs::remove_file(&file).unwrap(),
             }
-            assert!(matches!(
-                recover(&dir.0, &Options::default()),
-                Err(OpenError::Corrupt { path, .. }) if path == file
-            ));
+            let error = refused(&dir.0, &Options::default());
+            assert_eq!(error.kind(), ErrorKind::Corruption);
+            assert_eq!(error.path(), Some(file.as_path()));
         }
         fs::write(&file, bytes).unwrap();
         files.push(file);
@@ -116,10 +115,8 @@ fn a_resealed_catalog_cannot_claim_a_future_publication() {
     let (path, mut image) = committed(&dir.0);
     image.catalog[..8].copy_from_slice(&(image.last_seq + 1).to_le_bytes());
     fs::write(&path, image.encode().unwrap()).unwrap();
-    assert!(matches!(
-        recover(&dir.0, &Options::default()),
-        Err(OpenError::Corrupt { .. })
-    ));
+    let error = refused(&dir.0, &Options::default());
+    assert_eq!(error.kind(), ErrorKind::Corruption);
 }
 
 #[test]
@@ -146,10 +143,7 @@ fn reopening_with_too_little_room_for_a_table_or_stripe_leaves_the_commit_intact
             memory_limit: Some(2 << 20),
             ..options
         };
-        assert!(matches!(
-            recover(&dir.0, &tight),
-            Err(OpenError::MemoryLimit(_))
-        ));
+        assert_eq!(refused(&dir.0, &tight).kind(), ErrorKind::MemoryLimit);
         let (core, _) = recover(&dir.0, &options).unwrap().unwrap();
         let loaded = Engine::start(core, &options, None, None).unwrap();
         assert_eq!(state(&loaded), state(&e));
@@ -173,10 +167,7 @@ fn a_small_file_cannot_exceed_the_recovery_budget_when_decoded() {
         memory_limit: Some(2 << 20),
         ..options
     };
-    assert!(matches!(
-        recover(&dir.0, &tight),
-        Err(OpenError::MemoryLimit(_))
-    ));
+    assert_eq!(refused(&dir.0, &tight).kind(), ErrorKind::MemoryLimit);
 }
 
 #[test]
@@ -192,8 +183,7 @@ fn a_catalog_must_reference_every_waiting_key_file() {
     image.catalog.truncate(16);
     image.catalog.extend_from_slice(&[0; 24]);
     fs::write(&path, image.encode().unwrap()).unwrap();
-    assert!(matches!(
-        recover(&dir.0, &Options::default()),
-        Err(OpenError::Corrupt { path: found, damage: Damage::Order }) if found == path
-    ));
+    let error = refused(&dir.0, &Options::default());
+    assert_eq!(error.path(), Some(path.as_path()));
+    assert!(error.to_string().ends_with(&Damage::ORDER.to_string()));
 }

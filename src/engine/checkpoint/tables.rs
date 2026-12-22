@@ -114,7 +114,7 @@ pub(super) fn decode_table<'a>(
         });
     }
     if bytes[..8] != TABLE_MAGIC {
-        return Err(Damage::BadMagic);
+        return Err(Damage::MAGIC);
     }
     let body = bytes.len() - 4;
     let sum = crc(&[&bytes[..body]]);
@@ -129,31 +129,31 @@ pub(super) fn decode_table<'a>(
         || u64_at(48) != entry.to
         || u64_at(body - 8) != entry.records
     {
-        return Err(Damage::Table);
+        return Err(Damage::TABLE);
     }
     let end = body - 8;
     // Admission budgeted exactly this count. Neither a large claim nor
     // extra records beyond a small claim may grow the allocation.
-    let count = usize::try_from(entry.records).map_err(|_| Damage::Table)?;
+    let count = usize::try_from(entry.records).map_err(|_| Damage::TABLE)?;
     if count > (end - HEADER_LEN) / MIN_RECORD {
-        return Err(Damage::Table);
+        return Err(Damage::TABLE);
     }
     let mut records = Vec::with_capacity(count);
     let mut at = HEADER_LEN;
     for _ in 0..count {
-        let fixed = bytes[..end].get(at..at + MIN_RECORD).ok_or(Damage::Table)?;
+        let fixed = bytes[..end].get(at..at + MIN_RECORD).ok_or(Damage::TABLE)?;
         let key_word = u32::from_le_bytes(fixed[..4].try_into().unwrap());
         let next = u32::from_le_bytes(fixed[4..].try_into().unwrap());
         at += MIN_RECORD;
         let (key_len, value_len, seq) = if key_word & SHORT != 0 {
-            let seq = entry.to.checked_sub(u64::from(next)).ok_or(Damage::Table)?;
+            let seq = entry.to.checked_sub(u64::from(next)).ok_or(Damage::TABLE)?;
             (
                 (key_word & 0xffff) as usize,
                 ((key_word >> 16) & 0x3fff) as usize,
                 seq,
             )
         } else {
-            let seq = bytes[..end].get(at..at + 8).ok_or(Damage::Table)?;
+            let seq = bytes[..end].get(at..at + 8).ok_or(Damage::TABLE)?;
             at += 8;
             (
                 (key_word & !TOMBSTONE) as usize,
@@ -169,7 +169,7 @@ pub(super) fn decode_table<'a>(
             || seq > entry.to
             || key_len + value_len > end - at
         {
-            return Err(Damage::Table);
+            return Err(Damage::TABLE);
         }
         let key = &bytes[at..at + key_len];
         at += key_len;
@@ -182,12 +182,12 @@ pub(super) fn decode_table<'a>(
         records.push(Record { key, seq, value });
     }
     if at != end {
-        return Err(Damage::Table);
+        return Err(Damage::TABLE);
     }
     let mut seqs: Vec<u64> = records.iter().map(|record| record.seq).collect();
     seqs.sort_unstable();
     if seqs.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(Damage::Table);
+        return Err(Damage::TABLE);
     }
     Ok(records)
 }
@@ -211,7 +211,7 @@ pub(super) fn recover_tables(
     manifest: &Manifest,
     options: &Options,
     pool: &ChunkPool,
-) -> Result<Vec<RecoveredCohort>, OpenError> {
+) -> Result<Vec<RecoveredCohort>> {
     let (partitions, partition_key) = (options.partition_count(), options.partition_key);
     let path = |entry: &TableEntry| Folder::Tables.path(dir, entry.id);
     let mut cohorts = Vec::new();
@@ -237,7 +237,7 @@ pub(super) fn recover_tables(
         }
         let files = (entries.iter())
             .map(|entry| read_exactly(&path(entry), entry.len))
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>>>()?;
         let mut parts = vec![Vec::new(); partitions];
         let mut accepted = BTreeMap::new();
         for (entry, bytes) in entries.iter().zip(&files) {
@@ -247,18 +247,18 @@ pub(super) fn recover_tables(
                 (low.min(record.seq), high.max(record.seq))
             });
             if first <= last {
-                return Err(damaged(Damage::Order));
+                return Err(damaged(Damage::ORDER));
             }
             last = last.max(high);
             for record in records {
                 let Some((keyspace, key)) = KeyPrefix::split(record.key) else {
-                    return Err(damaged(Damage::Table));
+                    return Err(damaged(Damage::TABLE));
                 };
                 if key.len() > MAX_KEY_LEN {
-                    return Err(damaged(Damage::Table));
+                    return Err(damaged(Damage::TABLE));
                 }
                 if keyspace >= manifest.next_keyspace {
-                    return Err(damaged(Damage::UnknownKeyspace { id: keyspace }));
+                    return Err(damaged(Damage::TABLE));
                 }
                 let Ok(_) = (manifest.keyspaces).binary_search_by_key(&keyspace, |space| space.id)
                 else {

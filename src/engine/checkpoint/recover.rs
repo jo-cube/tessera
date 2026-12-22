@@ -12,10 +12,7 @@ pub(in crate::engine) type Recovered = (Core, Option<Vec<u8>>);
 /// Recovers the checkpoint in `dir`, which the caller has locked. Sequence
 /// numbers continue after its ceiling. Returns `None` if nothing has been
 /// committed there.
-pub(in crate::engine) fn recover(
-    dir: &Path,
-    options: &Options,
-) -> Result<Option<Recovered>, OpenError> {
+pub(in crate::engine) fn recover(dir: &Path, options: &Options) -> Result<Option<Recovered>> {
     let Some((path, manifest)) = committed_manifest(dir, options.memory_limit)? else {
         return Ok(None);
     };
@@ -61,12 +58,12 @@ struct Contents {
 }
 
 impl Generation<'_> {
-    fn damaged(&self, damage: Damage) -> OpenError {
+    fn damaged(&self, damage: Damage) -> Error {
         corrupt(&self.path, damage)
     }
 
     /// Refuses to go on if `extra` more bytes would exceed the memory limit.
-    fn room(&self, extra: usize) -> Result<(), OpenError> {
+    fn room(&self, extra: usize) -> Result<()> {
         room(&self.pool, self.options, extra)
     }
 
@@ -77,7 +74,7 @@ impl Generation<'_> {
         validation_threads(self.options, cpus)
     }
 
-    fn read(&self) -> Result<Contents, OpenError> {
+    fn read(&self) -> Result<Contents> {
         let manifest = &self.manifest;
         let _scratch = (self.options.memory_limit.is_some()).then(|| {
             let bytes = manifest.catalog.len()
@@ -96,8 +93,9 @@ impl Generation<'_> {
                 .map(|file| file.records)
                 .sum::<u64>();
         if found != manifest.records {
-            let expected = manifest.records;
-            return Err(self.damaged(Damage::Records { expected, found }));
+            return Err(self.damaged(Damage::Inconsistent(
+                "the runs hold another number of records than the manifest says",
+            )));
         }
         let tables = recover_tables(self.dir, manifest, self.options, &self.pool)?;
         Ok(Contents {
@@ -108,15 +106,19 @@ impl Generation<'_> {
         })
     }
 
-    fn dictionaries(&self) -> Result<Dictionaries, OpenError> {
+    fn dictionaries(&self) -> Result<Dictionaries> {
         let mut dictionaries = HashMap::new();
         for entry in (self.manifest.keyspaces.iter()).flat_map(|space| &space.dictionaries) {
             let path = Folder::Dictionaries.path(self.dir, entry.id.into());
             self.room(entry.len as usize * 2)?;
             let bytes = read_file(&path, (entry.len.into(), entry.sum))?;
             let ledger = Arc::clone(self.pool.ledger());
-            let dictionary = recover_dictionary(&bytes, entry.id, ledger)
-                .ok_or_else(|| corrupt(&path, Damage::Dictionary))?;
+            let dictionary = recover_dictionary(&bytes, entry.id, ledger).ok_or_else(|| {
+                corrupt(
+                    &path,
+                    Damage::Inconsistent("invalid trained dictionary file"),
+                )
+            })?;
             dictionaries.insert(entry.id, dictionary);
         }
         Ok(dictionaries)
@@ -124,7 +126,7 @@ impl Generation<'_> {
 
     /// The packed runs and how many records they hold. Views of parts of one
     /// run share its file, which is read once.
-    fn runs(&self, dictionaries: &Dictionaries) -> Result<(Vec<catalog::Runs>, u64), OpenError> {
+    fn runs(&self, dictionaries: &Dictionaries) -> Result<(Vec<catalog::Runs>, u64)> {
         let Manifest {
             keyspaces, runs, ..
         } = &self.manifest;
@@ -165,7 +167,7 @@ impl Generation<'_> {
         &self,
         entry: &RunEntry,
         dictionary: Option<&Arc<SharedDictionary>>,
-    ) -> Result<Run<Vec<u8>>, OpenError> {
+    ) -> Result<Run<Vec<u8>>> {
         let path = Folder::Runs.path(self.dir, entry.id);
         let damaged = |damage| corrupt(&path, damage);
         self.room((entry.len as usize).saturating_mul(2))?;
@@ -196,14 +198,14 @@ impl Generation<'_> {
             .map_err(|error| damaged(Damage::Run(error)))?;
         // The schedule is checked by the bounds of its files.
         if run.key_range().is_none() {
-            return Err(damaged(Damage::Order));
+            return Err(damaged(Damage::ORDER));
         }
         Ok(run)
     }
 
     /// The value pages and key files. Each file is read in turn, since a key
     /// file refers to pages. Every key and value is then checked in parallel.
-    fn waiting(&self, dictionaries: &Dictionaries) -> Result<Files, OpenError> {
+    fn waiting(&self, dictionaries: &Dictionaries) -> Result<Files> {
         let entries = &self.manifest.waiting;
         let path = |entry: &WaitingEntry| Folder::Runs.path(self.dir, entry.id);
         let mut waiting = Files::default();
@@ -220,7 +222,7 @@ impl Generation<'_> {
                     entry.sum,
                     bytes,
                 )
-                .ok_or_else(|| corrupt(&path(entry), Damage::Order))?;
+                .ok_or_else(|| corrupt(&path(entry), Damage::ORDER))?;
         }
         let (sources, scratch) = waiting.validation_space();
         self.room(scratch)?;
@@ -232,10 +234,8 @@ impl Generation<'_> {
         let streams: Vec<_> = entries.iter().filter(|entry| entry.records != 0).collect();
         let checked = read_in_order(&streams, self.threads(), |entry| {
             validate(&waiting.keys[&entry.id], available).map_err(|error| match error {
-                ValidationError::Memory => {
-                    OpenError::MemoryLimit(self.options.memory_limit.unwrap())
-                }
-                ValidationError::Data => corrupt(&path(entry), Damage::Order),
+                ValidationError::Memory => over_limit(self.options.memory_limit.unwrap()),
+                ValidationError::Data => corrupt(&path(entry), Damage::ORDER),
             })
         });
         let mut extents = Vec::with_capacity(sources);
@@ -243,14 +243,14 @@ impl Generation<'_> {
             extents.extend(pages?);
         }
         if !consistent(&mut extents) {
-            return Err(self.damaged(Damage::Order));
+            return Err(self.damaged(Damage::ORDER));
         }
         drop(extents);
         Ok(waiting)
     }
 
     /// The engine with these contents, before any worker starts.
-    fn core(&self, contents: Contents) -> Result<Core, OpenError> {
+    fn core(&self, contents: Contents) -> Result<Core> {
         let manifest = &self.manifest;
         let ceiling = manifest.last_seq;
         {
@@ -298,7 +298,7 @@ impl Generation<'_> {
         }
         core.waves
             .restore(&core, &manifest.catalog, stripes, contents.waiting)
-            .ok_or_else(|| self.damaged(Damage::Order))?;
+            .ok_or_else(|| self.damaged(Damage::ORDER))?;
         self.room(0)?;
         Ok(core)
     }
@@ -310,8 +310,8 @@ impl Generation<'_> {
 fn read_in_order<I: Sync, T: Send>(
     items: &[I],
     threads: usize,
-    read: impl Fn(&I) -> Result<T, OpenError> + Sync,
-) -> impl Iterator<Item = Result<T, OpenError>> {
+    read: impl Fn(&I) -> Result<T> + Sync,
+) -> impl Iterator<Item = Result<T>> {
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let work = || {
@@ -365,15 +365,12 @@ fn validation_threads(options: &Options, cpus: usize) -> usize {
 pub(super) fn committed_manifest(
     dir: &Path,
     limit: Option<usize>,
-) -> Result<Option<(PathBuf, Manifest)>, OpenError> {
+) -> Result<Option<(PathBuf, Manifest)>> {
     let current = dir.join(CURRENT);
-    let bytes = match read_exactly(&current, CURRENT_LEN as u64) {
-        Err(OpenError::Corrupt {
-            damage: Damage::Missing,
-            ..
-        }) => return Ok(None),
-        bytes => bytes?,
-    };
+    if !current.try_exists().map_err(read_error(&current))? {
+        return Ok(None);
+    }
+    let bytes = read_exactly(&current, CURRENT_LEN as u64)?;
     let generation = decode_current(&bytes).map_err(|damage| corrupt(&current, damage))?;
     let path = checkpoint_dir(dir, generation).join(MANIFEST);
     let file = File::open(&path).map_err(read_error(&path))?;
@@ -386,7 +383,7 @@ pub(super) fn committed_manifest(
     if let Some(limit) = limit
         && found.saturating_mul(3) > limit as u64
     {
-        return Err(OpenError::MemoryLimit(limit));
+        return Err(over_limit(limit));
     }
     let rest = found - bytes.len() as u64;
     bytes.reserve_exact(rest as usize);
@@ -395,42 +392,19 @@ pub(super) fn committed_manifest(
         .map_err(read_error(&path))?;
     let manifest = Manifest::decode(&bytes).map_err(|damage| corrupt(&path, damage))?;
     if manifest.generation != generation {
-        let damage = Damage::Generation {
-            expected: generation,
-            found: manifest.generation,
-        };
+        let damage = Damage::Inconsistent("CURRENT names another generation than the manifest");
         return Err(corrupt(&path, damage));
     }
     Ok(Some((path, manifest)))
 }
 
-pub(super) fn room(pool: &ChunkPool, options: &Options, extra: usize) -> Result<(), OpenError> {
+pub(super) fn room(pool: &ChunkPool, options: &Options, extra: usize) -> Result<()> {
     if let Some(limit) = options.memory_limit
         && pool.ledger().totals().used().saturating_add(extra) > limit
     {
-        return Err(OpenError::MemoryLimit(limit));
+        return Err(over_limit(limit));
     }
     Ok(())
-}
-
-pub(super) fn corrupt(path: &Path, damage: Damage) -> OpenError {
-    OpenError::Corrupt {
-        path: path.to_owned(),
-        damage,
-    }
-}
-
-pub(super) fn read_error(path: &Path) -> impl FnOnce(io::Error) -> OpenError + '_ {
-    move |error: io::Error| match error.kind() {
-        io::ErrorKind::NotFound => OpenError::Corrupt {
-            path: path.to_owned(),
-            damage: Damage::Missing,
-        },
-        _ => OpenError::Io {
-            path: path.to_owned(),
-            error,
-        },
-    }
 }
 
 #[cfg(test)]

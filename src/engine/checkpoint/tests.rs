@@ -633,6 +633,11 @@ fn an_error_between_run_files_cleans_up_and_the_next_checkpoint_reuses_them() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Why the checkpoint in `dir` does not open with `options`.
+pub(super) fn refused(dir: &Path, options: &Options) -> Error {
+    recover(dir, options).err().expect("the checkpoint opens")
+}
+
 /// The committed manifest and its path.
 pub(super) fn committed(dir: &Path) -> (PathBuf, Manifest) {
     committed_manifest(dir, None).unwrap().unwrap()

@@ -306,7 +306,7 @@ fn the_table_count_must_fit_the_records_before_allocation() {
     bytes[trailer..trailer + 8].copy_from_slice(&entry.records.to_le_bytes());
     entry.sum = crc(&[&bytes[..trailer + 8]]);
     bytes[trailer + 8..].copy_from_slice(&entry.sum.to_le_bytes());
-    assert!(matches!(decode_table(&bytes, &entry), Err(Damage::Table)));
+    assert!(matches!(decode_table(&bytes, &entry), Err(Damage::TABLE)));
 }
 
 #[test]
@@ -319,7 +319,7 @@ fn a_table_cannot_have_more_records_than_sequence_numbers() {
     image.tables[0].records = 2;
     assert!(matches!(
         Manifest::decode(&image.encode().unwrap()),
-        Err(Damage::Order)
+        Err(Damage::ORDER)
     ));
     fs::remove_dir_all(dir).unwrap();
 }

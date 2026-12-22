@@ -53,7 +53,6 @@ mod stress_tests;
 pub use batch::WriteBatch;
 #[cfg(feature = "diagnostics")]
 use checkpoint::CheckpointReport;
-use checkpoint::{CheckpointError, OpenError};
 use compaction::CompactionError;
 pub use error::{Error, ErrorKind, Result};
 use errors::{UpdateError, WriteError};

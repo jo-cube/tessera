@@ -1,4 +1,4 @@
-use super::super::tests::committed;
+use super::super::tests::{committed, refused};
 use super::*;
 use crate::engine::Engine;
 use crate::test_support::Scratch;
@@ -29,7 +29,7 @@ fn recovery_reads_files_in_parallel_and_reports_them_in_order() {
     let items: Vec<usize> = (0..40).collect();
     for threads in [0, 1, 4, 100] {
         let read = |&at: &usize| match at {
-            13 | 29 => Err(corrupt(path, Damage::Order)),
+            13 | 29 => Err(corrupt(path, Damage::ORDER)),
             _ => Ok(at * 2),
         };
         let results: Vec<_> = read_in_order(&items, threads, read).collect();
@@ -61,8 +61,5 @@ fn a_complete_stripe_cannot_hide_the_beginning_of_its_file() {
     assert_eq!(image.runs.len(), 1);
     image.runs[0].bounds = Some((b"b".to_vec(), b"c".to_vec()));
     fs::write(&path, image.encode().unwrap()).unwrap();
-    assert!(matches!(
-        recover(&dir.0, &options),
-        Err(OpenError::Corrupt { .. })
-    ));
+    assert_eq!(refused(&dir.0, &options).kind(), ErrorKind::Corruption);
 }

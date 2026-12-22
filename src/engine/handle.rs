@@ -177,7 +177,10 @@ impl Engine {
             .map_err(|error| Error::io(dir, error, format!("cannot create {}", dir.display())))?;
         let lock = match checkpoint::lock(dir) {
             Ok(Ok(file)) => DirectoryLock(file),
-            Ok(Err(())) => return Err(OpenError::Locked(dir.to_owned()).into()),
+            Ok(Err(())) => {
+                let message = format!("{} is locked by another engine or process", dir.display());
+                return Err(Error::new(ErrorKind::Locked, message).at(dir));
+            }
             Err(error) => {
                 return Err(Error::io(
                     dir,
@@ -230,9 +233,11 @@ impl Engine {
         // On failure, dropping `shared` stops what has started.
         let mut workers = shared.workers.lock().unwrap();
         for index in 0..core.background_threads {
-            workers
-                .pool
-                .push(waves::start(core.clone(), index).map_err(OpenError::Worker)?);
+            let worker = waves::start(core.clone(), index).map_err(|error| {
+                let message = format!("cannot start a background worker: {error}");
+                Error::new(ErrorKind::Io, message).caused_by(error)
+            })?;
+            workers.pool.push(worker);
         }
         drop(workers);
         Ok(Engine { core, shared })
@@ -519,8 +524,7 @@ impl Engine {
         let result = self.core.checkpoint_into(dir, request);
         let committed_report = match &result {
             Ok(report) => Some(*report),
-            Err(CheckpointError::Io { committed, .. }) => committed.as_deref().copied(),
-            Err(_) => None,
+            Err(error) => error.committed_report(),
         };
         if let Some(_report) = committed_report {
             *self
@@ -540,8 +544,7 @@ impl Engine {
                     .unwrap_or_else(PoisonError::into_inner) = Some(_report);
             }
         }
-        result?;
-        Ok(())
+        result.map(|_| ())
     }
 
     /// Metadata of the last checkpoint recovered or confirmed by this engine,
@@ -957,7 +960,7 @@ impl Engine {
             Some(metadata) => checkpoint::Metadata::New(metadata),
             None => checkpoint::Metadata::Carried(&mut carried),
         };
-        Ok(self.core.checkpoint_into(dir, request)?)
+        self.core.checkpoint_into(dir, request)
     }
 
     /// [`Engine::write`], returning the batch's last sequence number.

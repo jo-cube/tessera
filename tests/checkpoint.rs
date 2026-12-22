@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use crate::engine::checkpoint::{Damage, OpenError, recover};
 use crate::engine::{Compression, Engine, ErrorKind, Options};
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -49,20 +48,16 @@ fn get(engine: &Engine, key: &[u8]) -> Option<Vec<u8>> {
     engine.ks().get(key).unwrap()
 }
 
-/// The damage recovery finds in `dir`, which [`Engine::open`] refuses as
-/// corrupt at `path`.
-fn damage_at(dir: &Path, path: &Path) -> Damage {
+/// What [`Engine::open`] says is wrong with the file at `path`, for which it
+/// refuses `dir` as corrupt.
+fn damage_at(dir: &Path, path: &Path) -> String {
     let error = Engine::open(dir, Options::default()).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Corruption, "{error}");
     assert_eq!(error.path(), Some(path), "{error}");
-    match recover(dir, &Options::default()) {
-        Err(OpenError::Corrupt { path: at, damage }) => {
-            assert_eq!(at, path);
-            damage
-        }
-        Err(error) => panic!("{error:?}"),
-        Ok(_) => panic!("damage at {} was accepted", path.display()),
-    }
+    let message = error.to_string();
+    let (file, damage) = message.split_once(" is damaged: ").unwrap();
+    assert!(file.ends_with(path.to_str().unwrap()), "{message}");
+    damage.to_owned()
 }
 
 fn checkpoint_dirs(dir: &Path) -> Vec<String> {
@@ -657,7 +652,7 @@ fn damaged_or_missing_files_are_rejected_and_never_replaced_by_an_empty_engine()
     let middle = bytes.len() / 2;
     bytes[middle] ^= 0x10;
     fs::write(&run, &bytes).unwrap();
-    assert_eq!(damage(&run), Damage::Checksum);
+    assert_eq!(damage(&run), "checksum mismatch");
     restore();
 
     // The filters after the run are part of the file.
@@ -665,34 +660,37 @@ fn damaged_or_missing_files_are_rejected_and_never_replaced_by_an_empty_engine()
     let mut filter_damage = fs::read(&run).unwrap();
     filter_damage[filter_at] ^= 1;
     fs::write(&run, &filter_damage).unwrap();
-    assert_eq!(damage(&run), Damage::Checksum);
+    assert_eq!(damage(&run), "checksum mismatch");
     restore();
 
     fs::write(&run, &bytes[..middle]).unwrap();
-    assert!(matches!(damage(&run), Damage::Length { .. }));
+    assert!(damage(&run).starts_with("length "));
     restore();
 
     fs::remove_file(&run).unwrap();
-    assert_eq!(damage(&run), Damage::Missing);
+    assert_eq!(damage(&run), "the file is missing");
     restore();
 
     let bytes = fs::read(&manifest).unwrap();
     fs::write(&manifest, &bytes[..bytes.len() - 3]).unwrap();
-    assert!(matches!(damage(&manifest), Damage::Length { .. }));
+    assert!(damage(&manifest).starts_with("length "));
     let mut flipped = bytes.clone();
     flipped[30] ^= 1;
     fs::write(&manifest, &flipped).unwrap();
-    assert_eq!(damage(&manifest), Damage::Checksum);
+    assert_eq!(damage(&manifest), "checksum mismatch");
     fs::remove_file(&manifest).unwrap();
-    assert_eq!(damage(&manifest), Damage::Missing);
+    assert_eq!(damage(&manifest), "the file is missing");
     restore();
 
     fs::write(&current, b"not a checkpoint").unwrap();
-    assert!(matches!(damage(&current), Damage::Length { .. }));
+    assert!(damage(&current).starts_with("length "));
     let mut bytes = pristine.last().unwrap().1.clone();
     bytes[0] ^= 1;
     fs::write(&current, &bytes).unwrap();
-    assert_eq!(damage(&current), Damage::BadMagic);
+    assert_eq!(
+        damage(&current),
+        "the file does not start with its magic number"
+    );
     restore();
 
     // Recovery changed nothing, and the restored checkpoint recovers.
@@ -759,14 +757,8 @@ fn oversized_files_are_refused_before_they_are_read() {
             .unwrap();
         let damage = damage_at(&scratch.0, &path);
         assert!(
-            matches!(
-                damage,
-                Damage::Length {
-                    found: 68_719_476_736,
-                    ..
-                }
-            ),
-            "{}: {damage:?}",
+            damage.starts_with("length 68719476736 bytes"),
+            "{}: {damage}",
             path.display()
         );
         fs::write(&path, original).unwrap();

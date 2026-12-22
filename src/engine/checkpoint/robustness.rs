@@ -573,7 +573,7 @@ fn rejected(scratch: &Scratch, bytes: &[u8], message: &str) {
     rejected_files(scratch, &[(path, bytes.to_vec())], message);
 }
 
-/// The message of [`Damage::Order`].
+/// The message of [`Damage::ORDER`].
 const ORDER: &str = "inconsistent file IDs, row order or catalog contents";
 
 /// Checkpoint files whose checksums match but whose fields disagree, one
@@ -605,16 +605,12 @@ fn recovery_names_each_resealed_inconsistency() {
     bytes.drain(end - lengths.catalog as usize..end);
     bytes[92..96].fill(0);
     reseal(&mut bytes);
-    rejected(
-        &scratch,
-        &bytes,
-        "unsupported checkpoint layout: missing catalog",
-    );
+    rejected(&scratch, &bytes, ORDER);
     // A run whose keyspace is not listed.
     rejected(
         &scratch,
         &damaged(&|m| m.keyspaces.retain(|k| k.name != "c")),
-        "a run belongs to keyspace ID 2, which is not listed",
+        "a run belongs to a keyspace that is not listed",
     );
     // Two keyspaces with one name, and two with one ID.
     rejected(
@@ -634,7 +630,7 @@ fn recovery_names_each_resealed_inconsistency() {
     rejected(
         &scratch,
         &damaged(&|m| m.next_keyspace = 3),
-        "keyspace ID 3 is not below the next keyspace ID 3",
+        "a keyspace ID is not below the next keyspace ID",
     );
     // A malformed table: an invalid name, a bad marker, IDs out of order.
     rejected(
@@ -731,7 +727,7 @@ fn recovery_names_each_resealed_inconsistency() {
             keyspace.dictionaries = vec![shared.clone()];
         }
     });
-    assert_eq!(Manifest::decode(&twice).unwrap_err(), Damage::Order);
+    assert_eq!(Manifest::decode(&twice).unwrap_err(), Damage::ORDER);
     rejected(&scratch, &twice, ORDER);
     // A run naming a dictionary its keyspace does not list.
     rejected(&scratch, &damaged(&|m| m.runs[0].dictionary = 7), ORDER);
@@ -770,20 +766,12 @@ fn recovery_names_each_resealed_inconsistency() {
     rejected(
         &scratch,
         &damaged(&|m| m.generation += 1),
-        &format!(
-            "the manifest is of generation {}, CURRENT names {}",
-            manifest.generation + 1,
-            manifest.generation
-        ),
+        "CURRENT names another generation than the manifest",
     );
     rejected(
         &scratch,
         &damaged(&|m| m.records += 1),
-        &format!(
-            "the runs hold {} records where the manifest says {}",
-            manifest.records,
-            manifest.records + 1
-        ),
+        "the runs hold another number of records than the manifest says",
     );
     // CURRENT with a changed generation and its old checksum.
     let current = scratch.0.join(CURRENT);

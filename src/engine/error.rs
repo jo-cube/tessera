@@ -4,10 +4,8 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::{
-    BackgroundError, CheckpointError, CompactionError, ConfigError, OpenError, ReadError,
-    UpdateError,
-};
+use super::checkpoint::CheckpointReport;
+use super::{BackgroundError, CompactionError, ConfigError, ReadError, UpdateError};
 
 /// `Result` with Tessera's [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -55,7 +53,8 @@ struct Inner {
     message: String,
     path: Option<PathBuf>,
     source: Option<Box<dyn std::error::Error + Send + Sync>>,
-    committed: bool,
+    /// What a failed checkpoint committed, if it did.
+    committed: Option<CheckpointReport>,
     /// The positions of a batch that a failed `write_each` did not apply.
     unapplied: Vec<usize>,
 }
@@ -68,18 +67,21 @@ impl Error {
                 message: message.into(),
                 path: None,
                 source: None,
-                committed: false,
+                committed: None,
                 unapplied: Vec::new(),
             }),
         }
     }
 
-    fn at(mut self, path: impl Into<PathBuf>) -> Self {
+    pub(crate) fn at(mut self, path: impl Into<PathBuf>) -> Self {
         self.inner.path = Some(path.into());
         self
     }
 
-    fn caused_by(mut self, source: impl std::error::Error + Send + Sync + 'static) -> Self {
+    pub(crate) fn caused_by(
+        mut self,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
         self.inner.source = Some(Box::new(source));
         self
     }
@@ -97,6 +99,13 @@ impl Error {
             ErrorKind::KeyspaceDropped,
             format!("keyspace {name:?} was dropped"),
         )
+    }
+
+    /// Records that a checkpoint is committed although it failed.
+    pub(super) fn with_committed(mut self, report: CheckpointReport) -> Self {
+        self.inner.committed = Some(report);
+        self.inner.message += ", after CURRENT was replaced";
+        self
     }
 
     /// Records which positions of a `write_each` batch were not applied.
@@ -127,6 +136,10 @@ impl Error {
     /// uncertain. If the rename reports an error and `CURRENT` cannot be read
     /// back, this returns `false` even though the rename may have succeeded.
     pub fn checkpoint_committed(&self) -> bool {
+        self.inner.committed.is_some()
+    }
+
+    pub(super) fn committed_report(&self) -> Option<CheckpointReport> {
         self.inner.committed
     }
 
@@ -235,40 +248,6 @@ impl From<BackgroundError> for Error {
         match error {
             BackgroundError::Panicked(_) => Self::new(ErrorKind::Background, error.to_string()),
             BackgroundError::Failed(failure) => Self::from(failure),
-        }
-    }
-}
-
-impl From<OpenError> for Error {
-    fn from(error: OpenError) -> Self {
-        let message = error.to_string();
-        match error {
-            OpenError::MemoryLimit(_) => Self::new(ErrorKind::MemoryLimit, message),
-            OpenError::Locked(path) => Self::new(ErrorKind::Locked, message).at(path),
-            OpenError::Io { path, error } => {
-                Self::new(ErrorKind::Io, message).at(path).caused_by(error)
-            }
-            OpenError::Corrupt { path, .. } => Self::new(ErrorKind::Corruption, message).at(path),
-            OpenError::Worker(error) => Self::new(ErrorKind::Io, message).caused_by(error),
-        }
-    }
-}
-
-impl From<CheckpointError> for Error {
-    fn from(error: CheckpointError) -> Self {
-        let message = error.to_string();
-        match error {
-            CheckpointError::MetadataLimit => Self::new(ErrorKind::InvalidInput, message),
-            CheckpointError::Io {
-                path,
-                error,
-                committed,
-            } => {
-                let mut error = Self::new(ErrorKind::Io, message).at(path).caused_by(error);
-                error.inner.committed = committed.is_some();
-                error
-            }
-            CheckpointError::Previous(error) => Self::from(error),
         }
     }
 }

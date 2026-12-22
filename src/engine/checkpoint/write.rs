@@ -65,19 +65,11 @@ fn discard(dir: &Path, generation: u64) {
     }
 }
 
-fn io_error(path: &Path) -> impl FnOnce(io::Error) -> CheckpointError + '_ {
-    move |error| CheckpointError::Io {
-        path: path.to_owned(),
-        error,
-        committed: None,
-    }
-}
-
 /// Generations of the `ckpt-*` directories present.
-fn generations(dir: &Path) -> Result<Vec<u64>, CheckpointError> {
+fn generations(dir: &Path) -> Result<Vec<u64>> {
     let mut found = Vec::new();
-    for entry in fs::read_dir(dir).map_err(io_error(dir))? {
-        let entry = entry.map_err(io_error(dir))?;
+    for entry in fs::read_dir(dir).map_err(write_error(dir))? {
+        let entry = entry.map_err(write_error(dir))?;
         let name = entry.file_name();
         let Some(digits) = name.to_str().and_then(|name| name.strip_prefix(PREFIX)) else {
             continue;
@@ -254,18 +246,14 @@ impl<'a> Commit<'a> {
     /// Writes everything the generation consists of, each folder synced
     /// before the next, so that nothing on disk refers to a file that a crash
     /// can lose. The manifest comes last.
-    fn write(
-        &mut self,
-        image: &mut Image,
-        previous: Option<&Manifest>,
-    ) -> Result<(), CheckpointError> {
+    fn write(&mut self, image: &mut Image, previous: Option<&Manifest>) -> Result<()> {
         self.manifest.catalog = image.catalog().ok_or_else(|| {
             let error = io::Error::other("inconsistent checkpoint catalog");
-            io_error(self.dir)(error)
+            write_error(self.dir)(error)
         })?;
         for folder in Folder::ALL {
             let path = folder.at(self.dir);
-            fs::create_dir_all(&path).map_err(io_error(&path))?;
+            fs::create_dir_all(&path).map_err(write_error(&path))?;
             match folder {
                 Folder::Dictionaries => self.dictionaries(image)?,
                 Folder::Runs => {
@@ -274,7 +262,7 @@ impl<'a> Commit<'a> {
                 }
                 Folder::Tables => self.tables(image, previous)?,
             }
-            sync_dir(&path).map_err(io_error(&path))?;
+            sync_dir(&path).map_err(write_error(&path))?;
         }
         self.manifest()
     }
@@ -288,15 +276,15 @@ impl<'a> Commit<'a> {
         id: u128,
         known: Option<Stamp>,
         fill: impl FnOnce(&File) -> io::Result<Stamp>,
-    ) -> Result<Stamp, CheckpointError> {
+    ) -> Result<Stamp> {
         let path = folder.path(self.dir, id);
         let stored = match known {
-            Some((len, _)) => is_stored(&path, len).map_err(io_error(&path))?,
+            Some((len, _)) => is_stored(&path, len).map_err(write_error(&path))?,
             None => false,
         };
         let stamp = match known {
             Some(stamp) if stored => stamp,
-            _ => write_file(&path, fill).map_err(io_error(&path))?,
+            _ => write_file(&path, fill).map_err(write_error(&path))?,
         };
         let report = &mut self.report;
         let (bytes, runs) = if stored {
@@ -314,7 +302,7 @@ impl<'a> Commit<'a> {
     }
 
     /// The dictionaries each keyspace's files and its next flush use.
-    fn dictionaries(&mut self, image: &Image) -> Result<(), CheckpointError> {
+    fn dictionaries(&mut self, image: &Image) -> Result<()> {
         for (at, space) in image.keyspaces.iter().enumerate() {
             let packed = space.runs.iter().filter_map(|(_, run)| run.dictionary());
             let waiting = space.waiting.values().filter_map(|object| match object {
@@ -343,7 +331,7 @@ impl<'a> Commit<'a> {
     }
 
     /// The packed runs. Views of parts of one run share its file.
-    fn runs(&mut self, image: &Image) -> Result<(), CheckpointError> {
+    fn runs(&mut self, image: &Image) -> Result<()> {
         let mut stamps = HashMap::new();
         for space in &image.keyspaces {
             for (row, run) in &space.runs {
@@ -377,7 +365,7 @@ impl<'a> Commit<'a> {
 
     /// The value pages, then the key files, which name pages listed before
     /// them.
-    fn waiting(&mut self, image: &Image) -> Result<(), CheckpointError> {
+    fn waiting(&mut self, image: &Image) -> Result<()> {
         let objects = || image.keyspaces.iter().flat_map(|s| s.waiting.values());
         let pages = objects().filter(|object| object.records() == 0);
         for object in pages.chain(objects().filter(|object| object.records() != 0)) {
@@ -406,11 +394,7 @@ impl<'a> Commit<'a> {
     /// Each unflushed cohort's records: the files the previous commit lists
     /// for it if all are stored, then a new one with what was written since,
     /// if anything was. Otherwise one new file with everything.
-    fn tables(
-        &mut self,
-        image: &Image,
-        previous: Option<&Manifest>,
-    ) -> Result<(), CheckpointError> {
+    fn tables(&mut self, image: &Image, previous: Option<&Manifest>) -> Result<()> {
         let live: HashSet<u32> = image.keyspaces.iter().map(|space| space.id).collect();
         for cohort in &image.cohorts {
             let mut carried: Vec<&TableEntry> = previous
@@ -420,7 +404,7 @@ impl<'a> Commit<'a> {
                 .collect();
             for entry in &carried {
                 let path = Folder::Tables.path(self.dir, entry.id);
-                if !is_stored(&path, entry.len).map_err(io_error(&path))? {
+                if !is_stored(&path, entry.len).map_err(write_error(&path))? {
                     carried.clear();
                     break;
                 }
@@ -460,7 +444,7 @@ impl<'a> Commit<'a> {
             let entry = write_file(&path, |out| {
                 encode_table(out, id, cohort.id, range, records)
             })
-            .map_err(io_error(&path))?;
+            .map_err(write_error(&path))?;
             self.report.bytes_written += entry.len;
             self.report.records += entry.records;
             self.manifest.tables.push(entry);
@@ -469,7 +453,7 @@ impl<'a> Commit<'a> {
     }
 
     /// The manifest, once it passes the checks that opening will make.
-    fn manifest(&mut self) -> Result<(), CheckpointError> {
+    fn manifest(&mut self) -> Result<()> {
         // The counter is above every ID it gave, unless it started a fresh
         // namespace since. Recovery takes it from here.
         let counter = RUN_IDS.lock().unwrap_or_else(PoisonError::into_inner).1;
@@ -479,15 +463,15 @@ impl<'a> Commit<'a> {
             .fold(counter, u64::max);
         let folder = checkpoint_dir(self.dir, self.manifest.generation);
         let path = folder.join(MANIFEST);
-        let bytes = self.manifest.encode().map_err(io_error(&path))?;
+        let bytes = self.manifest.encode().map_err(write_error(&path))?;
         Manifest::decode(&bytes)
-            .map_err(|damage| io_error(&path)(io::Error::other(corrupt(&path, damage))))?;
-        write_synced(&path, |mut out| out.write_all(&bytes)).map_err(io_error(&path))?;
+            .map_err(|damage| write_error(&path)(io::Error::other(damage.to_string())))?;
+        write_synced(&path, |mut out| out.write_all(&bytes)).map_err(write_error(&path))?;
         self.report.bytes_written += bytes.len() as u64;
         self.report.records += self.manifest.records;
-        reached(Step::Manifest).map_err(io_error(&path))?;
-        sync_dir(&folder).map_err(io_error(&folder))?;
-        sync_dir(self.dir).map_err(io_error(self.dir))
+        reached(Step::Manifest).map_err(write_error(&path))?;
+        sync_dir(&folder).map_err(write_error(&folder))?;
+        sync_dir(self.dir).map_err(write_error(self.dir))
     }
 
     /// Removes what neither this generation nor the one before it needs, once
@@ -528,13 +512,14 @@ impl Core {
         &self,
         dir: &Path,
         metadata: Metadata<'_>,
-    ) -> Result<CheckpointReport, CheckpointError> {
+    ) -> Result<CheckpointReport> {
         if matches!(metadata, Metadata::New(bytes) if bytes.len() > MAX_METADATA_LEN) {
-            return Err(CheckpointError::MetadataLimit);
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("checkpoint metadata exceeds the limit of {MAX_METADATA_LEN} bytes"),
+            ));
         }
-        let previous = committed_manifest(dir, None)
-            .map_err(CheckpointError::Previous)?
-            .map(|(_, manifest)| manifest);
+        let previous = committed_manifest(dir, None)?.map(|(_, manifest)| manifest);
         let metadata = match metadata {
             Metadata::New(bytes) => Some(bytes),
             Metadata::Carried(carried) => {
@@ -546,16 +531,16 @@ impl Core {
         let found = generations(dir)?;
         let generation = found
             .iter()
-            .copied()
-            .chain(previous.iter().map(|m| m.generation))
             .max()
-            .unwrap_or(0)
+            .unwrap_or(&0)
             .checked_add(1)
-            .ok_or_else(|| io_error(dir)(io::Error::other("checkpoint generations exhausted")))?;
+            .ok_or_else(|| {
+                write_error(dir)(io::Error::other("checkpoint generations exhausted"))
+            })?;
         let folder = checkpoint_dir(dir, generation);
-        fs::create_dir(&folder).map_err(io_error(&folder))?;
+        fs::create_dir(&folder).map_err(write_error(&folder))?;
         let mut image = self.checkpoint_image();
-        reached(Step::Pinned).map_err(io_error(dir))?;
+        reached(Step::Pinned).map_err(write_error(dir))?;
         let tmp = dir.join(CURRENT_TMP);
         let mut commit = Commit::new(dir, generation, previous.as_ref(), &image, metadata);
         commit
@@ -563,36 +548,32 @@ impl Core {
             .and_then(|()| {
                 write_synced(&tmp, |mut out| out.write_all(&encode_current(generation)))
                     .and_then(|()| reached(Step::Rename))
-                    .map_err(io_error(&tmp))
+                    .map_err(write_error(&tmp))
             })
             .inspect_err(|_| discard(dir, generation))?;
-        let ended = |error, committed| CheckpointError::Io {
-            path: dir.to_owned(),
-            error,
-            committed,
-        };
         if let Err(error) = fs::rename(&tmp, dir.join(CURRENT)) {
             // A rename can report an error after it took effect, so CURRENT
             // decides. If it names the new generation, the commit is done.
             // If it cannot be read, the outcome is unknown: the generation
             // stays and is reported as not committed, and the next commit
             // removes it unless CURRENT names it.
+            let failed = write_error(dir)(error);
             return Err(match current_generation(dir) {
                 Some(named) if named == generation => {
                     let _ = sync_dir(dir);
-                    ended(error, Some(Box::new(commit.report)))
+                    failed.with_committed(commit.report)
                 }
                 Some(_) => {
                     discard(dir, generation);
-                    ended(error, None)
+                    failed
                 }
-                None => ended(error, None),
+                None => failed,
             });
         }
         reached(Step::Renamed)
             .and_then(|()| sync_dir(dir))
             .and_then(|()| reached(Step::Reclaim))
-            .map_err(|error| ended(error, Some(Box::new(commit.report))))?;
+            .map_err(|error| write_error(dir)(error).with_committed(commit.report))?;
         commit.reclaim(&found, previous.as_ref());
         Ok(commit.report)
     }

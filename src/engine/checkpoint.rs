@@ -85,7 +85,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 
 use super::keyspaces::{KeyspaceState, MAX_KEYSPACES};
-use super::{Core, MAX_KEYSPACE_NAME_LEN, MAX_METADATA_LEN, Options, catalog};
+use super::{
+    Core, Error, ErrorKind, MAX_KEYSPACE_NAME_LEN, MAX_METADATA_LEN, Options, Result, catalog,
+};
 
 mod errors;
 mod files;
@@ -94,7 +96,7 @@ mod recover;
 mod tables;
 mod write;
 
-pub(super) use errors::{CheckpointError, Damage, OpenError};
+use errors::*;
 use files::*;
 use manifest::*;
 pub(super) use recover::recover;
