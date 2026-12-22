@@ -893,7 +893,7 @@ impl Core {
             }
             // Leave the failure for the caller's next admission or cohort
             // wait. Restarting here would discard the writer's error.
-            if self.is_closing() || self.waves.failed() {
+            if self.is_closing() || self.cohorts.failed() {
                 return;
             }
             let mut parts = self.write_all_partitions();
@@ -1169,7 +1169,7 @@ impl Core {
     fn flush(&self) -> Result<FlushReport, BackgroundError> {
         let before = self.read_shared().flush_totals;
         let target = loop {
-            if let Some(error) = self.cohorts.failure() {
+            if let Some(error) = self.waves.failure() {
                 return Err(error);
             }
             let mut parts = self.write_all_partitions();
@@ -1188,11 +1188,11 @@ impl Core {
             };
         };
         while !self.cohorts.wait_released(target) {
-            if let Some(error) = self.cohorts.failure() {
+            if let Some(error) = self.waves.failure() {
                 return Err(error);
             }
         }
-        if let Some(error) = self.cohorts.failure() {
+        if let Some(error) = self.waves.failure() {
             return Err(error);
         }
         Ok(self.read_shared().flush_totals.since(before))

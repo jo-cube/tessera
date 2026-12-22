@@ -1407,7 +1407,7 @@ mod tests {
         *core.before_queue_write.lock().unwrap() = Some(Arc::new(move || {
             let core = weak.upgrade().unwrap();
             if fail.send(()).is_ok() {
-                crate::test_support::wait_until(|| core.cohorts.failure().is_some());
+                crate::test_support::wait_until(|| core.cohorts.failed());
             }
         }));
         std::thread::scope(|scope| {

@@ -157,7 +157,6 @@ fn concurrent_batches_and_deletes_match_maps_across_drops_and_failures() {
     e.wait_for_compaction().unwrap();
     let s = pool.state.lock().unwrap();
     assert!(s.deadlines.is_empty() && s.planner.idle());
-    assert_eq!(s.violations, 0);
     drop(s);
     let snap = e.snapshot();
     e.close().unwrap();
@@ -1197,7 +1196,7 @@ fn a_pinned_budget_parks_rewrites_but_releases_the_frozen_queue() {
     engine.flush().unwrap();
     engine.wait_for_compaction().unwrap();
     let pool = engine.core.waves.as_ref();
-    assert!(pool.state.lock().unwrap().parked);
+    assert!(pool.state.lock().unwrap().parked());
     assert!(pool.status().busy);
     assert!(!pool.eager(&engine.core).unwrap());
     let scratch = crate::test_support::Scratch::new("parked-wave");
@@ -1206,7 +1205,7 @@ fn a_pinned_budget_parks_rewrites_but_releases_the_frozen_queue() {
         core.waves.as_ref().picture(ks.id()).unwrap().waiting_rows(),
         1
     );
-    assert!(pool.state.lock().unwrap().parked);
+    assert!(pool.state.lock().unwrap().parked());
     let recovered = Engine::start(core, &options, None, None).unwrap();
     assert_eq!(
         recovered.ks().get(&0u32.to_be_bytes()).unwrap(),
@@ -1216,7 +1215,7 @@ fn a_pinned_budget_parks_rewrites_but_releases_the_frozen_queue() {
     assert_eq!(ks.get(&0u32.to_be_bytes()).unwrap(), Some(vec![1; 256]));
     drop(pin);
     engine.wait_for_compaction().unwrap();
-    assert!(!pool.state.lock().unwrap().parked);
+    assert!(!pool.state.lock().unwrap().parked());
     assert_eq!(pool.picture(ks.id()).unwrap().waiting_rows(), 0);
 }
 

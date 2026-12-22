@@ -109,7 +109,6 @@ impl Pool {
                 large: Mutex::new(()),
                 work: Condvar::new(),
                 done: Condvar::new(),
-                failed: AtomicBool::new(false),
                 published: AtomicU64::new(0),
                 pictures: Mutex::default(),
                 tail_period: TAIL_PERIOD,
@@ -131,16 +130,11 @@ impl Pool {
                     train_check: std::collections::BTreeSet::new(),
                     training: false,
                     reserved: 0,
-                    parked: false,
-                    tail: None,
-                    tail_busy: false,
+                    mode: Mode::Working,
+                    tail: Tail::Off,
                     timer: false,
                     stop: false,
-                    failure: None,
-                    repeated_panic: false,
                     status: worker::BackgroundStatus::default(),
-                    #[cfg(any(test, feature = "diagnostics"))]
-                    violations: 0,
                 }),
             }),
             tables,
@@ -171,12 +165,11 @@ pub(super) struct Pool {
     pictures: Mutex<Pictures>,
     work: Condvar,
     done: Condvar,
-    failed: AtomicBool,
     /// Sequence through the last whole cohort installed in the catalogs.
     published: AtomicU64,
     tail_period: Duration,
-    /// Mirrors whether a tail watch is currently armed or running, so writers
-    /// above the quiet-tail floor avoid taking the pool mutex.
+    /// Mirrors whether `tail` is on, so that writers above the quiet-tail
+    /// floor need not lock the state.
     tail_armed: AtomicBool,
 }
 
@@ -246,17 +239,43 @@ struct State {
     training: bool,
     /// Kept until retired pictures and the worker's scratch have dropped.
     reserved: usize,
-    /// Even one rewrite would crowd out the remaining memory.
-    parked: bool,
-    tail: Option<TailWatch>,
-    tail_busy: bool,
+    mode: Mode,
+    tail: Tail,
+    /// A sleeping worker wakes up for the next deadline.
     timer: bool,
+    /// The engine closes. Workers finish their piece and end, whatever the
+    /// mode: a failure still has to reach whoever closes.
     stop: bool,
-    failure: Option<BackgroundError>,
-    repeated_panic: bool,
     status: worker::BackgroundStatus,
-    #[cfg(any(test, feature = "diagnostics"))]
-    violations: u64,
+}
+
+/// What the pool as a whole does.
+///
+/// Workers never wait for writers or readers, only for each other. So a pool
+/// that works comes to rest or parks, and tells `done` either way.
+enum Mode {
+    /// Workers begin what the planner offers, and sleep while it has nothing.
+    Working,
+    /// Memory lacks room for a single rewrite and nothing is under way that
+    /// could free some. Workers look again when a writer or a dropped
+    /// keyspace wakes them.
+    Parked,
+    /// A task failed. None is begun until a writer or [`Pool::settle`] resumes
+    /// the pool. That writer gets the error, unless it is the first panic,
+    /// which is kept for whoever waits or closes.
+    Failed {
+        error: BackgroundError,
+        first_panic: bool,
+    },
+}
+
+/// The watch over an active table that writers may leave unflushed.
+enum Tail {
+    /// The table is too small to matter, or a frozen one comes first.
+    Off,
+    Armed(TailWatch),
+    /// A worker looks at the table without the lock. It decides what is next.
+    Checking,
 }
 
 pub(super) struct Space {
@@ -422,15 +441,55 @@ impl State {
 
     fn is_idle(&self) -> bool {
         self.reserved == 0
-            && !self.tail_busy
-            && (self.parked || self.planner.idle() && !self.training && self.train_check.is_empty())
+            && !matches!(self.tail, Tail::Checking)
+            && (self.parked()
+                || self.planner.idle() && !self.training && self.train_check.is_empty())
+    }
+
+    /// Whether a worker could begin something, memory permitting.
+    fn has_work(&self) -> bool {
+        self.planner.ready() || !self.training && !self.train_check.is_empty()
+    }
+
+    fn parked(&self) -> bool {
+        matches!(self.mode, Mode::Parked)
+    }
+
+    /// Something changed that may have made room.
+    fn unpark(&mut self) {
+        if self.parked() {
+            self.mode = Mode::Working;
+        }
+    }
+
+    fn failed(&self) -> bool {
+        matches!(self.mode, Mode::Failed { .. })
+    }
+
+    fn failure(&self) -> Option<BackgroundError> {
+        match &self.mode {
+            Mode::Failed { error, .. } => Some(error.clone()),
+            _ => None,
+        }
+    }
+
+    /// What to tell whoever waits for the pool or closes it: any panic so
+    /// far, or a failure that no writer has been told.
+    fn verdict(&self) -> Result<(), BackgroundError> {
+        if let Some(message) = &self.status.panic {
+            return Err(BackgroundError::Panicked(message.clone()));
+        }
+        self.failure().map_or(Ok(()), Err)
     }
 
     fn earliest_deadline(&self) -> Option<Instant> {
         [
             self.deadlines.first().map(|&(at, _)| at),
             self.tidies.first().map(|&(at, _)| at),
-            self.tail.as_ref().map(|w| w.next_check),
+            match &self.tail {
+                Tail::Armed(watch) => Some(watch.next_check),
+                _ => None,
+            },
         ]
         .into_iter()
         .flatten()
@@ -460,20 +519,18 @@ impl Pool {
         let _turn = self.relief.lock().unwrap_or_else(PoisonError::into_inner);
         let used = || core.chunks.ledger().totals().used();
         let drain = |seal, reclaim| {
-            let mut s = self.state.lock().unwrap();
-            s.parked = false;
-            if seal {
-                s.planner.seal_wave();
+            let mut s = self.lock();
+            if !s.failed() {
+                s.unpark();
+                if seal {
+                    s.planner.seal_wave();
+                }
+                if reclaim {
+                    s.planner.reclaim();
+                }
+                self.work.notify_all();
             }
-            if reclaim {
-                s.planner.reclaim();
-            }
-            self.work.notify_all();
-            while !s.is_idle()
-                && !s.stop
-                && !core.is_closing()
-                && s.failure.is_none()
-                && used() >= ceiling
+            while !s.is_idle() && !s.stop && !core.is_closing() && !s.failed() && used() >= ceiling
             {
                 #[cfg(test)]
                 {
@@ -510,43 +567,57 @@ impl Pool {
     }
 
     pub(super) fn wake_writers(&self) {
-        drop(self.state.lock().unwrap());
+        drop(self.lock());
         self.done.notify_all();
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
     }
 
     /// Retry on demand. A permanently bad input must not spin the pool,
     /// and the requesting writer gets the reason for the failed attempt.
-    fn resume(&self, core: &Core, s: &mut State) -> Option<BackgroundError> {
-        let error = s.failure.take()?;
+    fn resume(&self, core: &Core, s: &mut State) {
+        s.mode = Mode::Working;
         s.status.last_failure = None;
-        s.parked = false;
-        core.cohorts.resume();
-        self.failed.store(false, Ordering::Release);
+        core.cohorts.set_failed(false);
         self.work.notify_all();
-        Some(error)
-    }
-
-    pub(super) fn failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
     }
 
     pub(super) fn check_writing(&self, core: &Core) -> Result<(), UpdateError> {
-        if !self.failed() {
+        if !core.cohorts.failed() {
             return Ok(());
         }
-        let mut s = self.state.lock().unwrap();
-        match self.resume(core, &mut s) {
-            Some(BackgroundError::Failed(CompactionError::Stale)) => Err(UpdateError::Worker),
-            Some(BackgroundError::Failed(e)) => Err(UpdateError::Compaction(e)),
-            // The first panic is reported by waits and close. Let a writer
-            // finish its drain, but bound retries if the job keeps panicking.
-            Some(BackgroundError::Panicked(_)) if s.repeated_panic => Err(UpdateError::Worker),
-            _ => Ok(()),
-        }
+        let mut s = self.lock();
+        let answer = match &s.mode {
+            // Another writer has taken the answer.
+            Mode::Working | Mode::Parked => return Ok(()),
+            Mode::Failed { first_panic, .. } if *first_panic => Ok(()),
+            Mode::Failed { error, .. } => Err(match error {
+                BackgroundError::Failed(CompactionError::Stale) | BackgroundError::Panicked(_) => {
+                    UpdateError::Worker
+                }
+                BackgroundError::Failed(error) => UpdateError::Compaction(error.clone()),
+            }),
+        };
+        self.resume(core, &mut s);
+        answer
     }
 
-    pub(super) fn panic_message(&self) -> Option<String> {
-        self.state.lock().unwrap().status.panic.clone()
+    /// Why the pool stands still, if it failed and nobody has resumed it.
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    pub(super) fn failure(&self) -> Option<BackgroundError> {
+        self.lock().failure()
+    }
+
+    pub(super) fn verdict(&self) -> Result<(), BackgroundError> {
+        self.lock().verdict()
+    }
+
+    fn set_tail(&self, s: &mut State, tail: Tail) {
+        let on = !matches!(tail, Tail::Off);
+        self.tail_armed.store(on, Ordering::Release);
+        s.tail = tail;
     }
 
     pub(super) fn tail_armed(&self) -> bool {
@@ -556,10 +627,10 @@ impl Pool {
     /// Arms the active-tail watch when active memtable memory crosses the
     /// quiet-tail floor and no watch is already pending.
     pub(super) fn arm_tail(&self, seq: u64, bytes: usize) {
-        let mut s = self.state.lock().unwrap();
-        if !s.stop && s.tail.is_none() && !s.tail_busy {
-            s.tail = Some(TailWatch::new(Instant::now(), self.tail_period, seq, bytes));
-            self.tail_armed.store(true, Ordering::Release);
+        let mut s = self.lock();
+        if !s.stop && matches!(s.tail, Tail::Off) {
+            let watch = TailWatch::new(Instant::now(), self.tail_period, seq, bytes);
+            self.set_tail(&mut s, Tail::Armed(watch));
             self.work.notify_all();
         }
     }
@@ -570,11 +641,10 @@ impl Pool {
 
     fn enqueue_through(&self, core: &Core, cohort: Arc<Cohort>, through: u64) {
         let shared = core.read_shared();
-        let mut s = self.state.lock().unwrap();
-        s.parked = false;
-        s.tail = None;
-        if !s.tail_busy {
-            self.tail_armed.store(false, Ordering::Release);
+        let mut s = self.lock();
+        s.unpark();
+        if let Tail::Armed(_) = s.tail {
+            self.set_tail(&mut s, Tail::Off);
         }
         let now = Instant::now();
         let size = cohort
@@ -619,7 +689,7 @@ impl Pool {
         batches: Vec<(u32, catalog::Batch)>,
         commit: impl FnOnce(),
     ) -> Vec<Arc<Picture>> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.lock();
         let mut retired = Vec::with_capacity(batches.len());
         let mut next = Vec::with_capacity(batches.len());
         let now = Instant::now();
@@ -655,7 +725,7 @@ impl Pool {
         commit();
         core.gates.dir_version.fetch_add(1, Ordering::Release);
         drop(pictures);
-        s.parked = false;
+        s.unpark();
         self.work.notify_all();
         retired
     }
@@ -710,14 +780,14 @@ impl Pool {
 
     #[cfg(test)]
     pub(super) fn damage_largest_run(&self, id: u32) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.lock();
         let catalog = &mut s.spaces.get_mut(&id).unwrap().catalog;
         catalog.damage_largest_run();
         self.show(id, catalog);
     }
 
     pub(super) fn remove(&self, id: u32) -> Option<Space> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.lock();
         let space = s.spaces.remove(&id)?;
         let mut pictures = self.pictures.lock().unwrap();
         let old = pictures.live.remove(&id);
@@ -739,10 +809,9 @@ impl Pool {
     }
 
     pub(super) fn stop(&self) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.lock();
         s.stop = true;
-        s.tail = None;
-        self.tail_armed.store(false, Ordering::Release);
+        self.set_tail(&mut s, Tail::Off);
         drop(s);
         self.work.notify_all();
         self.done.notify_all();
@@ -750,42 +819,39 @@ impl Pool {
 
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn status(&self) -> worker::BackgroundStatus {
-        let s = self.state.lock().unwrap();
+        let s = self.lock();
         worker::BackgroundStatus {
-            running: !s.stop && s.failure.is_none(),
-            busy: !s.stop
-                && s.failure.is_none()
-                && (!s.is_idle() || s.parked || s.planner.has_waiting()),
+            running: !s.stop && !s.failed(),
+            busy: !s.stop && !s.failed() && (!s.is_idle() || s.parked() || s.planner.has_waiting()),
             ..s.status.clone()
         }
     }
 
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn pending_folds(&self) -> u64 {
-        self.state.lock().unwrap().planner.pending_folds()
+        self.lock().planner.pending_folds()
     }
 
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn settle(&self, core: &Core) -> Result<(), BackgroundError> {
-        let mut s = self.state.lock().unwrap();
-        if matches!(s.failure, Some(BackgroundError::Failed(_))) {
+        let mut s = self.lock();
+        if matches!(s.failure(), Some(BackgroundError::Failed(_))) {
             self.resume(core, &mut s);
         }
-        s.parked = false;
-        s.quiet(None, None);
-        self.work.notify_all();
-        while !s.is_idle() && s.failure.is_none() && !s.stop {
+        if !s.failed() {
+            s.unpark();
+            s.quiet(None, None);
+            self.work.notify_all();
+        }
+        while !s.is_idle() && !s.failed() && !s.stop {
             s = self.done.wait(s).unwrap();
         }
-        if let Some(message) = &s.status.panic {
-            return Err(BackgroundError::Panicked(message.clone()));
-        }
-        s.failure.clone().map_or(Ok(()), Err)
+        s.verdict()
     }
 
     #[cfg(test)]
     pub(super) fn quiet_now(&self) {
-        self.state.lock().unwrap().quiet(None, None);
+        self.lock().quiet(None, None);
         self.work.notify_all();
     }
 
@@ -794,18 +860,18 @@ impl Pool {
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn eager(&self, core: &Core) -> Result<bool, BackgroundError> {
         self.settle(core)?;
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.lock();
         let Some(&(at, _)) = s.tidies.last() else {
             return Ok(false);
         };
-        if s.parked || s.stop {
+        if s.parked() || s.stop {
             return Ok(false);
         }
         let before = s.status.compactions;
         s.quiet(Some(at), None);
         drop(s);
         self.settle(core)?;
-        Ok(self.state.lock().unwrap().status.compactions > before)
+        Ok(self.lock().status.compactions > before)
     }
 
     #[cfg(test)]
@@ -814,41 +880,38 @@ impl Pool {
     }
 
     fn next(&self, core: &Core, scratch: &mut catalog::Scratch) -> Option<Task> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.lock();
         loop {
             if s.stop {
                 return None;
             }
-            if s.failure.is_some() {
+            if s.failed() {
                 drop(s);
                 scratch.release();
-                s = self.state.lock().unwrap();
+                s = self.lock();
                 if s.stop {
                     return None;
                 }
-                if s.failure.is_some() {
+                if s.failed() {
                     s = self.work.wait(s).unwrap();
                     continue;
                 }
             }
             if !s.deadlines.is_empty() || !s.tidies.is_empty() {
-                let growing = (s.tail.is_some() || s.tail_busy).then(|| core.current_seq());
+                let growing = (!matches!(s.tail, Tail::Off)).then(|| core.current_seq());
                 s.quiet(Some(Instant::now()), growing);
             }
-            if !s.tail_busy
-                && s.tail
-                    .as_ref()
-                    .is_some_and(|w| Instant::now() >= w.next_check)
+            if let Tail::Armed(watch) = s.tail
+                && Instant::now() >= watch.next_check
             {
-                let watch = s.tail.take().unwrap();
-                s.tail_busy = true;
+                self.set_tail(&mut s, Tail::Checking);
                 return Some(Task::Tail(watch));
             }
             let mut drain = false;
             if let Some(b) = self.budget {
                 let used = core.chunks.ledger().totals().used();
                 let left = b.usable.saturating_sub(used).saturating_sub(s.reserved);
-                if left < b.slot && (s.planner.ready() || !s.train_check.is_empty()) {
+                if left < b.slot && s.has_work() {
                     // Only wait for work already in flight, never for
                     // writers or for a reader to release a picture.
                     if s.reserved != 0 {
@@ -861,7 +924,7 @@ impl Pool {
                     let fixed = b.piece.max(crate::chunk::CHUNK_BYTES)
                         + scratch_bytes(core.target_block_compressed, core.memory_limit);
                     if s.tables.is_empty() && left < fixed {
-                        s.parked = true;
+                        s.mode = Mode::Parked;
                         self.done.notify_all();
                         s = self.work.wait(s).unwrap();
                         continue;
@@ -871,7 +934,7 @@ impl Pool {
                 } else {
                     scratch.limit_gather(b.cache);
                 }
-                s.parked = false;
+                s.unpark();
             }
             // At most one worker runs dictionary training asynchronously while
             // other workers remain free for flushes and merges.
@@ -915,35 +978,22 @@ impl Pool {
                 }
                 return Some(Task::Train(id));
             }
-            #[cfg(any(test, feature = "diagnostics"))]
-            if s.planner.ready() {
-                s.violations += 1;
-            }
             drop(s);
             scratch.release();
             let active_for_tail =
                 (!core.cohorts.has_frozen()).then(|| core.active_charged_approx());
-            s = self.state.lock().unwrap();
-            if s.stop
-                || s.failure.is_some()
-                || s.planner.ready()
-                || (!s.training && !s.train_check.is_empty())
-            {
+            s = self.lock();
+            if s.stop || s.failed() || s.has_work() {
                 continue;
             }
-            if s.tail.is_none()
-                && !s.tail_busy
+            if matches!(s.tail, Tail::Off)
                 && !core.cohorts.has_frozen()
                 && let Some((active, slack)) = active_for_tail
                 && active.saturating_add(slack) >= core.quiet_tail_min()
             {
-                s.tail = Some(TailWatch::new(
-                    Instant::now(),
-                    self.tail_period,
-                    core.current_seq(),
-                    active,
-                ));
-                self.tail_armed.store(true, Ordering::Release);
+                let now = Instant::now();
+                let watch = TailWatch::new(now, self.tail_period, core.current_seq(), active);
+                self.set_tail(&mut s, Tail::Armed(watch));
             }
             // One sleeper owns the next transition to Still or tail check.
             // There is no periodic wakeup once idle below the tail floor.
@@ -951,10 +1001,8 @@ impl Pool {
                 && let Some(at) = s.earliest_deadline()
             {
                 s.timer = true;
-                (s, _) = self
-                    .work
-                    .wait_timeout(s, at.saturating_duration_since(Instant::now()))
-                    .unwrap();
+                let delay = at.saturating_duration_since(Instant::now());
+                (s, _) = self.work.wait_timeout(s, delay).unwrap();
                 s.timer = false;
             } else {
                 s = self.work.wait(s).unwrap();
@@ -965,52 +1013,11 @@ impl Pool {
     fn run(&self, core: &Core) {
         let mut scratch = catalog::Scratch::default();
         while let Some(task) = self.next(core, &mut scratch) {
-            let workspace = |piece: Piece| {
-                let bytes = match piece.kind {
-                    Kind::Merge => 128 << 10,
-                    _ => scratch_bytes(core.target_block_compressed, core.memory_limit),
-                };
-                core.chunks.ledger().charge(Account::BuildWorkspace, bytes)
-            };
             let mut charge = None;
             #[cfg(feature = "diagnostics")]
             let start = Instant::now();
-            let outcome = catch_unwind(AssertUnwindSafe(|| match task {
-                Task::Piece(piece) => {
-                    #[cfg(test)]
-                    {
-                        if piece.kind == Kind::Flush && piece.index == 0 {
-                            let select = core.before_flush_select.lock().unwrap().clone();
-                            if let Some(select) = select {
-                                select();
-                            }
-                            let build = core.before_flush_build.lock().unwrap().take();
-                            if let Some(build) = build {
-                                build();
-                            }
-                        }
-                        let hook = self.before.lock().unwrap().clone();
-                        if let Some(hook) = hook {
-                            hook(piece)?;
-                        }
-                    }
-                    charge = Some(workspace(piece));
-                    if piece.kind == Kind::Flush {
-                        scratch.release_gather();
-                        self.flush(core, piece)
-                    } else {
-                        self.compact(core, piece, &mut scratch)
-                    }
-                }
-                Task::Train(id) => {
-                    scratch.release_gather();
-                    self.train_space(core, id)
-                }
-                Task::Tail(watch) => {
-                    scratch.release_gather();
-                    self.check_tail(core, watch);
-                    Ok(())
-                }
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                self.perform(core, task, &mut scratch, &mut charge)
             }));
             #[cfg(feature = "diagnostics")]
             if let Task::Piece(piece) = task {
@@ -1030,59 +1037,111 @@ impl Pool {
             {
                 scratch.release();
                 drop(charge);
-                let mut s = self.state.lock().unwrap();
+                let mut s = self.lock();
                 s.reserved -= b.slot;
                 self.done.notify_all();
                 self.work.notify_all();
                 self.changed(&mut s);
             }
-            let error = match outcome {
-                Ok(Ok(())) => continue,
-                Ok(Err(e)) => BackgroundError::Failed(e),
-                Err(e) => BackgroundError::Panicked(worker::message(&*e)),
-            };
-            let mut s = self.state.lock().unwrap();
-            match task {
-                Task::Piece(piece) => {
-                    s.planner.preparing(piece, false);
-                    s.planner.give_back(piece);
-                }
-                Task::Train(id) => {
-                    s.training = false;
-                    s.planner.set_hold_gather(id, false);
-                }
-                Task::Tail(_) => {
-                    s.tail_busy = false;
-                    if s.tail.is_none() {
-                        self.tail_armed.store(false, Ordering::Release);
-                    }
-                }
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => self.fail(core, task, BackgroundError::Failed(e)),
+                Err(e) => self.fail(core, task, BackgroundError::Panicked(worker::message(&*e))),
             }
-            s.status.busy = false;
-            s.status.passes += 1;
-            s.status.failures += 1;
-            match &error {
-                BackgroundError::Panicked(message) => {
-                    s.repeated_panic = s.status.panic.replace(message.clone()).is_some();
-                    s.failure = Some(error.clone());
-                }
-                BackgroundError::Failed(failure) => {
-                    s.status.last_failure = Some(failure.clone());
-                }
-            }
-            let error = s.failure.get_or_insert(error).clone();
-            self.failed.store(true, Ordering::Release);
-            core.cohorts.mark_failed(error);
-            self.done.notify_all();
-            self.work.notify_all();
         }
+    }
+
+    fn perform(
+        &self,
+        core: &Core,
+        task: Task,
+        scratch: &mut catalog::Scratch,
+        charge: &mut Option<crate::ledger::Charge>,
+    ) -> Result<(), CompactionError> {
+        let piece = match task {
+            Task::Piece(piece) => piece,
+            Task::Train(id) => {
+                scratch.release_gather();
+                return self.train_space(core, id);
+            }
+            Task::Tail(watch) => {
+                scratch.release_gather();
+                self.check_tail(core, watch);
+                return Ok(());
+            }
+        };
+        #[cfg(test)]
+        {
+            if piece.kind == Kind::Flush && piece.index == 0 {
+                let select = core.before_flush_select.lock().unwrap().clone();
+                if let Some(select) = select {
+                    select();
+                }
+                let build = core.before_flush_build.lock().unwrap().take();
+                if let Some(build) = build {
+                    build();
+                }
+            }
+            let hook = self.before.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook(piece)?;
+            }
+        }
+        let workspace = match piece.kind {
+            Kind::Merge => 128 << 10,
+            _ => scratch_bytes(core.target_block_compressed, core.memory_limit),
+        };
+        *charge = Some((core.chunks.ledger()).charge(Account::BuildWorkspace, workspace));
+        if piece.kind == Kind::Flush {
+            scratch.release_gather();
+            self.flush(core, piece)
+        } else {
+            self.compact(core, piece, scratch)
+        }
+    }
+
+    /// Puts a task back and stops the pool until [`resume`](Self::resume).
+    fn fail(&self, core: &Core, task: Task, error: BackgroundError) {
+        let mut s = self.lock();
+        s.status.busy = false;
+        s.status.passes += 1;
+        s.status.failures += 1;
+        let mut first_panic = false;
+        // Of several failures a writer gets the first, or else the last panic.
+        let telling = match &error {
+            BackgroundError::Panicked(message) => {
+                first_panic = s.status.panic.replace(message.clone()).is_none();
+                true
+            }
+            BackgroundError::Failed(failure) => {
+                s.status.last_failure = Some(failure.clone());
+                !s.failed()
+            }
+        };
+        match task {
+            Task::Piece(piece) => {
+                s.planner.preparing(piece, false);
+                s.planner.give_back(piece);
+            }
+            Task::Train(id) => {
+                s.training = false;
+                s.planner.set_hold_gather(id, false);
+            }
+            Task::Tail(_) => self.set_tail(&mut s, Tail::Off),
+        }
+        if telling {
+            s.mode = Mode::Failed { error, first_panic };
+        }
+        core.cohorts.set_failed(true);
+        self.done.notify_all();
+        self.work.notify_all();
     }
 
     fn train_space(&self, core: &Core, id: u32) -> Result<(), CompactionError> {
         // Claim against one publication. A later flush must count towards
         // the next training even if this worker has yet to start sampling.
         let job = {
-            let s = self.state.lock().unwrap();
+            let s = self.lock();
             s.spaces.get(&id).and_then(|space| {
                 core.claim_training(
                     space.catalog.pin(),
@@ -1094,7 +1153,7 @@ impl Pool {
         };
         let claimed = job.is_some();
         let changed = job.map_or(Ok(false), |job| core.train(job))?;
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.lock();
         s.training = false;
         // Much can arrive during a training. Gathers then wait for the next.
         let again = s.spaces.get(&id).is_some_and(|space| {
@@ -1113,11 +1172,24 @@ impl Pool {
         Ok(())
     }
 
+    fn check_tail(&self, core: &Core, watch: TailWatch) {
+        let next = self.freeze_quiet_tail(core, watch);
+        let mut s = self.lock();
+        let next = next.filter(|_| !s.stop);
+        if next.is_some() {
+            // For the sleeper that keeps the time.
+            self.work.notify_all();
+        }
+        self.set_tail(&mut s, next.map_or(Tail::Off, Tail::Armed));
+        self.changed(&mut s);
+    }
+
     /// Freezes the active memtable when it exceeds the quiet-tail floor and
     /// writers have either been silent for `tail_period` or trickled below a
-    /// quarter of the floor over `tail_period`. Re-arms without taking
-    /// partition locks while writes continue at a normal rate.
-    fn check_tail(&self, core: &Core, mut watch: TailWatch) {
+    /// quarter of the floor over `tail_period`. Otherwise returns the watch
+    /// to go on with, if any, without taking partition locks while writes
+    /// continue at a normal rate.
+    fn freeze_quiet_tail(&self, core: &Core, mut watch: TailWatch) -> Option<TailWatch> {
         let now = Instant::now();
         let period = self.tail_period;
         let step = (period / 5).max(Duration::from_millis(1));
@@ -1125,13 +1197,7 @@ impl Pool {
         let (active_est, slack) = core.active_charged_approx();
         if core.is_closing() || core.cohorts.has_frozen() || active_est.saturating_add(slack) < min
         {
-            let mut s = self.state.lock().unwrap();
-            s.tail_busy = false;
-            if s.tail.is_none() {
-                self.tail_armed.store(false, Ordering::Release);
-            }
-            self.changed(&mut s);
-            return;
+            return None;
         }
         let seq_now = core.current_seq();
         if seq_now != watch.last_seq {
@@ -1147,53 +1213,31 @@ impl Pool {
                 watch.rate_bytes = active_est;
             }
             watch.next_check = now + step;
-            let mut s = self.state.lock().unwrap();
-            s.tail_busy = false;
-            if !s.stop && s.tail.is_none() {
-                s.tail = Some(watch);
-            }
-            self.work.notify_all();
-            self.changed(&mut s);
-            return;
+            return Some(watch);
         }
         // Acquire partition locks first to respect lock order:
         // partitions -> shared metadata -> pool -> cohort queue.
         let mut parts = core.write_all_partitions();
         let total = core.sync_all_active_charged(&mut parts);
         let seq_locked = core.current_seq();
+        if core.cohorts.has_frozen() || total < min {
+            return None;
+        }
         let still_silent = silent && seq_locked == watch.last_seq;
         let still_trickle = trickle && total.saturating_sub(watch.rate_bytes) < min.div_ceil(4);
-        let should_freeze = !core.is_closing()
-            && !core.cohorts.has_frozen()
-            && total >= min
-            && (still_silent || still_trickle)
+        let ready = || {
+            let s = self.lock();
+            !s.stop && !s.failed() && s.planner.stop().is_none()
+        };
+        if (still_silent || still_trickle)
+            && !core.is_closing()
             && core.cohorts.has_room()
-            && {
-                let s = self.state.lock().unwrap();
-                !s.stop && s.failure.is_none() && s.planner.stop().is_none()
-            };
-        if should_freeze {
+            && ready()
+        {
             core.freeze_cohort(&mut parts, false);
-            drop(parts);
-            let mut s = self.state.lock().unwrap();
-            s.tail_busy = false;
-            if s.tail.is_none() {
-                self.tail_armed.store(false, Ordering::Release);
-            }
-            self.changed(&mut s);
-            return;
+            return None;
         }
-        drop(parts);
-        let mut s = self.state.lock().unwrap();
-        s.tail_busy = false;
-        if !s.stop && !core.cohorts.has_frozen() && total >= min && s.tail.is_none() {
-            s.tail = Some(TailWatch::new(Instant::now(), period, seq_locked, total));
-            self.tail_armed.store(true, Ordering::Release);
-            self.work.notify_all();
-        } else if s.tail.is_none() {
-            self.tail_armed.store(false, Ordering::Release);
-        }
-        self.changed(&mut s);
+        Some(TailWatch::new(Instant::now(), period, seq_locked, total))
     }
 
     fn compact(
@@ -1202,7 +1246,7 @@ impl Pool {
         mut piece: Piece,
         scratch: &mut catalog::Scratch,
     ) -> Result<(), CompactionError> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.lock();
         let Some(plan) = s.planner.plan(piece.job) else {
             s.planner.give_back(piece);
             self.changed(&mut s);
@@ -1217,7 +1261,7 @@ impl Pool {
                 .prepare(&core.chunks, piece, plan)
                 .map_err(catalog_error)?;
             drop(picture);
-            s = self.state.lock().unwrap();
+            s = self.lock();
             let State {
                 planner, spaces, ..
             } = &mut *s;
@@ -1260,7 +1304,7 @@ impl Pool {
                 hook();
             }
         }
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.lock();
         let State {
             planner, spaces, ..
         } = &mut *s;
@@ -1332,7 +1376,7 @@ impl Pool {
             if s.timer && !s.tidies.is_empty() {
                 self.work.notify_all();
             }
-        } else if s.planner.ready() || (!s.training && !s.train_check.is_empty()) {
+        } else if s.has_work() {
             self.work.notify_all();
         }
     }
@@ -1345,7 +1389,7 @@ impl Pool {
             .build(core, &cohort, piece.index as usize)
             .map_err(data_error)?;
         drop(cohort);
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.lock();
         let State {
             planner, tables, ..
         } = &mut *s;
@@ -1377,7 +1421,7 @@ impl Pool {
     /// The table of a slice and the plan to build it by, which the first
     /// worker makes while the other slices are held back.
     fn cut_table(&self, piece: Piece) -> (Arc<Cohort>, Arc<flush::Plan>) {
-        let s = self.state.lock().unwrap();
+        let s = self.lock();
         let table = &s.tables[&piece.job];
         let cohort = table.cohort.clone();
         if let Built::Slices(plan, _) = &table.built {
@@ -1385,7 +1429,7 @@ impl Pool {
         }
         drop(s);
         let bounds = flush::Bounds::choose(&cohort, piece.of);
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.lock();
         let plan = Arc::new(bounds.install(&mut s));
         let table = s.tables.get_mut(&piece.job).unwrap();
         table.built = Built::Slices(plan.clone(), BTreeMap::new());
@@ -1399,7 +1443,7 @@ impl Pool {
     /// published ones before it.
     fn publish(&self, core: &Core, id: Id, held: Vec<Flushed>, batches: flush::Batches) {
         let mut shared = core.write_shared();
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.lock();
         let table = s.tables.get_mut(&id).unwrap();
         let Built::Slices(plan, _) = &table.built else {
             unreachable!("a table is assembled once");

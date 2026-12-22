@@ -45,7 +45,7 @@ fn header(
 
 impl Pool {
     pub(in crate::engine) fn checkpoint(&self) -> Snapshot {
-        let state = self.state.lock().unwrap();
+        let state = self.lock();
         let mut spaces = Vec::with_capacity(state.spaces.len());
         let mut schedule = Encoder::default();
         for (&id, s) in &state.spaces {
@@ -81,7 +81,7 @@ impl Pool {
         let parts = core.write_all_partitions();
         core.show_actives(&parts);
         let shared = core.read_shared();
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         let now = Instant::now();
         let mut input = Decoder(bytes);
         let (through, tables, bytes) = header(&mut input, &mut state.planner, core.current_seq())?;

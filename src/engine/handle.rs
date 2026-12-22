@@ -110,10 +110,7 @@ impl Shared {
         }
         #[cfg(test)]
         self.core.cohorts.stop();
-        if let Some(message) = self.core.waves.panic_message() {
-            return Err(BackgroundError::Panicked(message));
-        }
-        self.core.cohorts.failure().map_or(Ok(()), Err)
+        self.core.waves.verdict()
     }
 }
 

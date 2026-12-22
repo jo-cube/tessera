@@ -51,7 +51,6 @@ struct QueueState {
     active_id: u128,
     #[cfg(test)]
     stop: bool,
-    failure: Option<BackgroundError>,
     #[cfg(test)]
     worker_paused: bool,
 }
@@ -76,6 +75,8 @@ struct PaddedState(Mutex<QueueState>);
 #[repr(align(128))]
 pub(super) struct CohortQueue {
     has_frozen: AtomicBool,
+    /// The pool failed. Changes only with the queue locked, for its waits.
+    failed: AtomicBool,
     max_frozen: usize,
     state: PaddedState,
     #[cfg(test)]
@@ -106,6 +107,7 @@ impl CohortQueue {
     pub(super) fn new(max_frozen: usize) -> Self {
         Self {
             has_frozen: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             max_frozen,
             state: PaddedState(Mutex::new(QueueState {
                 active_id: super::checkpoint::new_run_id(),
@@ -194,8 +196,8 @@ impl CohortQueue {
         let s = self.lock();
         s.draining == 0 && s.visible.len() < self.max_frozen
     }
-    pub(super) fn failure(&self) -> Option<BackgroundError> {
-        self.lock().failure.clone()
+    pub(super) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
     }
     #[cfg(feature = "diagnostics")]
     pub(super) fn counts(&self) -> (u64, u64) {
@@ -254,7 +256,7 @@ impl CohortQueue {
             if cancelled() || seen.is_some_and(|e| s.frozen_epoch != e) || room {
                 Some(true)
             } else {
-                (s.failure.is_some() && !s.visible.is_empty()).then_some(false)
+                (self.failed() && !s.visible.is_empty()).then_some(false)
             }
         })
     }
@@ -271,7 +273,7 @@ impl CohortQueue {
             if cancelled() || s.released_epoch() >= target {
                 Some(true)
             } else {
-                (s.published_epoch() < target && s.failure.is_some()).then_some(false)
+                (s.published_epoch() < target && self.failed()).then_some(false)
             }
         })
     }
@@ -287,13 +289,14 @@ impl CohortQueue {
         self.room_cv.notify_all();
         self.released_cv.notify_all();
     }
-    pub(super) fn resume(&self) {
-        self.lock().failure = None;
-    }
-    pub(super) fn mark_failed(&self, error: BackgroundError) {
-        self.lock().failure = Some(error);
-        self.room_cv.notify_all();
-        self.released_cv.notify_all();
+    pub(super) fn set_failed(&self, failed: bool) {
+        let s = self.lock();
+        self.failed.store(failed, Ordering::Release);
+        drop(s);
+        if failed {
+            self.room_cv.notify_all();
+            self.released_cv.notify_all();
+        }
     }
     #[cfg(test)]
     pub(super) fn wait_unpaused(&self) {
@@ -363,7 +366,7 @@ mod tests {
         let q = CohortQueue::new(2);
         let e1 = empty_cohort(&q);
         let release = publish(&q);
-        q.mark_failed(BackgroundError::Panicked("boom".into()));
+        q.set_failed(true);
         std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel();
             let q_ref = &q;
