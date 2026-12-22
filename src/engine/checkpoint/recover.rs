@@ -418,9 +418,6 @@ pub(super) fn load(dir: &Path, options: &Options) -> Result<Loaded, OpenError> {
     });
     let mut dictionaries = HashMap::new();
     for entry in manifest.keyspaces.iter().flat_map(|s| &s.dictionaries) {
-        if dictionaries.contains_key(&entry.id) {
-            return Err(corrupt(&manifest_path, Damage::Order));
-        }
         let path = dir.join(DICTS).join(format!("{:016x}", entry.id));
         room(&pool, options, entry.len as usize * 2)?;
         let bytes = read_bounded(&path, entry.len as u64)?;

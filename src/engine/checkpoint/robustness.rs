@@ -718,6 +718,20 @@ fn recovery_names_each_resealed_inconsistency() {
         &damaged(&|m| m.keyspaces[0].active_dictionary = 7),
         ORDER,
     );
+    // One dictionary in two keyspaces: the writer's own check of a manifest
+    // refuses it, not only recovery.
+    let shared = DictionaryEntry {
+        id: 7,
+        len: 24,
+        sum: 0,
+    };
+    let twice = damaged(&|m| {
+        for keyspace in &mut m.keyspaces[..2] {
+            keyspace.dictionaries = vec![shared.clone()];
+        }
+    });
+    assert_eq!(Manifest::decode(&twice).unwrap_err(), Damage::Order);
+    rejected(&scratch, &twice, ORDER);
     // A run naming a dictionary its keyspace does not list.
     rejected(&scratch, &damaged(&|m| m.runs[0].dictionary = 7), ORDER);
     // Bound lengths past the bounds the file holds, resealed.

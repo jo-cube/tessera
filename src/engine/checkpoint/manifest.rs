@@ -560,6 +560,8 @@ fn decode_keyspaces(
     }
     let mut keyspaces: Vec<KeyspaceEntry> = Vec::with_capacity(count);
     let mut names = HashSet::with_capacity(count);
+    // Recovery finds a dictionary by its ID alone.
+    let mut dictionary_ids = HashSet::new();
     let mut at = 0;
     for _ in 0..count {
         let fixed = table
@@ -597,6 +599,7 @@ fn decode_keyspaces(
                 || dictionaries
                     .last()
                     .is_some_and(|d: &DictionaryEntry| d.id >= id)
+                || !dictionary_ids.insert(id)
             {
                 return Err(Damage::Order);
             }
