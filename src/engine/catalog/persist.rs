@@ -158,8 +158,8 @@ impl Catalog {
             let expected = if let Some(&size) = output {
                 size
             } else {
-                let (name, waiting, size) = logical.next()?;
-                if name != id || waiting != (form == Form::Waiting) {
+                let (name, expected_form, size) = logical.next()?;
+                if name != id || expected_form != form {
                     return None;
                 }
                 size
@@ -239,7 +239,7 @@ impl Catalog {
             let out = current.rows.get(end)?;
             if out.id != job.id
                 || job.bottom && at != 0 && job.kind != Kind::Gather
-                || (out.form == Form::Waiting) != (job.kind == Kind::Merge)
+                || out.form != Form::output(job.kind)
             {
                 return None;
             }

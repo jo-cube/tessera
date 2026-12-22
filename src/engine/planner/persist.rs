@@ -1,6 +1,7 @@
 //! Preserve logical weights and wave boundaries. Only jobs with installed
 //! cuts survive. Reservations, worker claims and queue entries are rebuilt.
 use super::*;
+use crate::engine::catalog::Form;
 use crate::persist::{Decoder, Encoder};
 
 fn stripe(out: &mut Encoder, s: Stripe) {
@@ -119,7 +120,7 @@ impl Planner {
         &mut self,
         id: SpaceId,
         input: &mut Decoder<'_>,
-    ) -> Option<Vec<(Id, bool, u64)>> {
+    ) -> Option<Vec<(Id, Form, u64)>> {
         let mut space = Space {
             writers: Writers::Light,
             credit: input.word()?,
@@ -130,7 +131,7 @@ impl Planner {
         for _ in 0..input.count()? {
             let s = read_stripe(input)?;
             self.packed = self.packed.checked_add(s.size)?;
-            rows.push((s.id, false, s.size));
+            rows.push((s.id, Form::Stripe, s.size));
             space.stripes.push(s);
         }
         let parts = input.count()?;
@@ -144,7 +145,7 @@ impl Planner {
                 1 if !open && i != 0 => {
                     let stripe = read_stripe(input)?;
                     if stripe.size > 0 {
-                        rows.push((stripe.id, false, stripe.size));
+                        rows.push((stripe.id, Form::Gathered, stripe.size));
                     }
                     part.stage = Stage::Gathered {
                         stripe,
@@ -165,7 +166,7 @@ impl Planner {
                         if run.level > MERGE_LEVELS || run.size == 0 {
                             return None;
                         }
-                        rows.push((run.id, true, run.size));
+                        rows.push((run.id, Form::Waiting, run.size));
                         part.size = part.size.checked_add(run.size)?;
                         part.runs.push(run);
                     }

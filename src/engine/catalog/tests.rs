@@ -919,3 +919,25 @@ fn recovery_lets_an_input_cross_a_finished_interval_only_if_it_is_empty() {
     catalog.jobs[0].done = vec![false, true, true, false];
     assert!(!opens(&planner, &catalog));
 }
+
+#[test]
+fn recovery_refuses_a_fold_output_that_breaks_the_stripe_prefix() {
+    let pool = ChunkPool::new(0);
+    let limits = Limits::new(4096, 1);
+    let mut catalog = Catalog::new(&pool, 1);
+    let mut planner = Planner::new(limits);
+    let run = packed(&pool, &data(0..128, 1));
+    let ids = planner.add_space(1, &[run.logical_len() as u64; 2]);
+    for &id in &ids {
+        catalog
+            .flush(1, id, None, Batch::packed(&pool, vec![run.clone()]))
+            .unwrap();
+    }
+    planner.set_writers(1, Writers::Still);
+    let p = planner.claim().unwrap();
+    start(&mut catalog, &pool, p, &ids, true);
+    let opens = |c: &Catalog| reload(&pool, limits, &planner, c, Some(&[255])).is_some();
+    assert!(opens(&catalog));
+    Arc::get_mut(&mut catalog.current).unwrap().rows[2].form = Form::Gathered;
+    assert!(!opens(&catalog));
+}

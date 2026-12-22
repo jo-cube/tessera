@@ -226,12 +226,23 @@ impl Batch {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Form {
+pub(super) enum Form {
     Waiting,
     // A gather may finish ahead of an older part. It becomes eligible
     // for extensions and folds only when the older part is packed too.
     Gathered,
     Stripe,
+}
+
+impl Form {
+    fn output(kind: Kind) -> Self {
+        match kind {
+            Kind::Merge => Self::Waiting,
+            Kind::Gather => Self::Gathered,
+            Kind::Fold => Self::Stripe,
+            Kind::Flush => unreachable!("flush has no job output"),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1052,12 +1063,7 @@ impl Catalog {
             }
             r.owner = Some(job.id);
         }
-        let form = match job.kind {
-            Kind::Merge => Form::Waiting,
-            Kind::Gather => Form::Gathered,
-            Kind::Fold => Form::Stripe,
-            Kind::Flush => unreachable!(),
-        };
+        let form = Form::output(job.kind);
         rows.insert(
             end,
             Row {
