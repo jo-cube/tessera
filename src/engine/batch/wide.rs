@@ -652,26 +652,6 @@ impl Core {
                 }
                 return Err(UpdateError::KeyspaceDropped);
             }
-            if self.memory_limit.is_some()
-                && !(if batches.len() > 1 {
-                    self.admits_group(&guards, need)
-                } else {
-                    self.memory_admits(
-                        &guards,
-                        resources::WriteKind::for_batch(batches[0]),
-                        ceiling,
-                        need,
-                    )
-                })
-            {
-                if !wait {
-                    return Ok(None);
-                }
-                drop(guards);
-                ceiling =
-                    Some(self.admit_sized(resources::WriteKind::for_batch(batches[0]), need)?);
-                continue;
-            }
             if parts.iter().zip(&guards).any(|(&p, part)| {
                 !part.ingest_gates.is_empty()
                     && order.rows(p).iter().any(|row| {
@@ -682,7 +662,27 @@ impl Core {
                 if !wait {
                     return Ok(None);
                 }
-                self.wait_for_ingest_gate(guards)?;
+                let gate = self.ingest_gate.generation();
+                drop(guards);
+                self.wait_for_ingest_gate_since(gate)?;
+                continue;
+            }
+            let admitted = match batches {
+                [batch] => self.memory_admits(
+                    &guards,
+                    resources::WriteKind::for_batch(batch),
+                    ceiling,
+                    need,
+                ),
+                _ => self.admits_group(&guards, need),
+            };
+            if !admitted {
+                if !wait {
+                    return Ok(None);
+                }
+                drop(guards);
+                ceiling =
+                    Some(self.admit_sized(resources::WriteKind::for_batch(batches[0]), need)?);
                 continue;
             }
             let est = self.est_active_charged_multi(&guards);

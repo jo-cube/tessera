@@ -23,11 +23,6 @@ impl GateSignal {
     pub(super) fn generation(&self) -> u64 {
         *self.lock()
     }
-    pub(super) fn wait(&self, guard: MutexGuard<'_, u64>, closing: &AtomicBool) {
-        if !closing.load(Ordering::Acquire) {
-            drop(self.1.wait(guard).unwrap_or_else(PoisonError::into_inner));
-        }
-    }
     pub(super) fn wait_since(&self, seen: u64, closing: &AtomicBool, on_wait: impl FnOnce()) {
         let mut generation = self.lock();
         let mut on_wait = Some(on_wait);
@@ -142,7 +137,7 @@ struct Ingested {
 
 /// Holds back writes of an ingest's keys, from when its drain has once
 /// failed to clear them until it publishes or fails. Writes of other keys
-/// proceed; held writers wait in [`Core::wait_for_ingest_gate`].
+/// proceed; held writers wait in [`Core::wait_for_ingest_gate_since`].
 struct IngestGate<'a> {
     core: &'a Core,
     touched: &'a [usize],

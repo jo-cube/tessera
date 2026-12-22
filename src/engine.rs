@@ -205,7 +205,7 @@ struct PartState {
     reported_active: usize,
     accepted: BTreeMap<u32, usize>,
     /// Keys of bulk ingests that hold their writers in this partition back
-    /// until they publish; see [`Core::wait_for_ingest_gate`]. Nearly always
+    /// until they publish; see [`Core::wait_for_ingest_gate_since`]. Nearly always
     /// empty.
     ingest_gates: Vec<Arc<ingest::BatchKeys>>,
 }
@@ -954,21 +954,6 @@ impl Core {
             self.freeze_cohort(&mut parts, true);
         }
         Some(room)
-    }
-
-    /// Releases `guards`, among them a partition whose ingest gate holds one
-    /// of the caller's keys, and waits until an ingest opens its gate or a
-    /// keyspace is dropped, returning `Stopped` on shutdown. The caller checks
-    /// the gate again before it takes a sequence number.
-    fn wait_for_ingest_gate<G>(&self, guards: G) -> Result<(), UpdateError> {
-        // Taken before the partition locks are released so that the ingest's
-        // release cannot slip in before the wait.
-        let gate = self.ingest_gate.lock();
-        drop(guards);
-        #[cfg(test)]
-        self.ingest_gate_waits.fetch_add(1, Ordering::SeqCst);
-        self.ingest_gate.wait(gate, &self.closing);
-        self.check_writing()
     }
 
     /// Waits until an ingest opens its gate or a keyspace is dropped after
