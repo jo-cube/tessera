@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+After a pure bulk load, reads skip empty tables. Short scans avoid
+unnecessary prefix checks and multi-gets use the reader's private lock.
+
+A snapshot taken during a keyspace drop no longer keeps files it cannot
+read. Returning a snapshot reader to the pool releases oversized point
+result buffers.
+
 Small writes can now share a turn even with a memory limit. Writers
 contending for one partition spend less time handing it back and forth.
 The engine checks requests separately when a group cannot fit.

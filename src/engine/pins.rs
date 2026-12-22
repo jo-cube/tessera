@@ -51,7 +51,7 @@ pub(super) struct Pins {
 
 impl Pins {
     /// Resume a scan's pins directly, or take the idle set. Only the
-    /// reader's own gate is held while pinning, never the slot lock.
+    /// reader's own gate stays locked while collecting sources.
     #[inline]
     pub(super) fn take(
         core: &Core,

@@ -13,8 +13,7 @@ use crate::ledger::{Account, Charge, Ledger};
 #[path = "read_tests.rs"]
 mod tests;
 
-/// The engine's state at one moment: what a [`Snapshot`] holds, and what a
-/// latest-state scan pins for its life.
+/// The state of all keyspaces held by a [`Snapshot`].
 pub(super) struct View {
     /// Newest first within each partition.
     pub(super) tables: Vec<TableView>,
@@ -241,7 +240,7 @@ impl Core {
         live
     }
 
-    /// The latest value of `key` in keyspace `keyspace`, copied into `value`.
+    /// The latest value of `key` in `space`, copied into the reader's buffer.
     fn get<'w>(
         &self,
         shared: &handle::Shared,
@@ -639,8 +638,8 @@ enum Source<'a> {
     Snapshot(&'a Snapshot),
 }
 
-/// Zero-copy reads of the latest state, from [`Engine::reader`], or of a
-/// snapshot, from [`Snapshot::reader`].
+/// Reads of the latest state, from [`Engine::reader`], or of a snapshot,
+/// from [`Snapshot::reader`]. Point and batch results borrow reader buffers.
 ///
 /// A reader owns buffers reused from the calling thread and engine. Dropping
 /// it returns one idle set to that thread. Memory pressure, engine drop or
@@ -697,8 +696,7 @@ pub struct Reader<'a> {
     source: Source<'a>,
     pool: &'a Pool,
     pub(super) buffers: Buffers,
-    /// What the current latest-state scan reads instead, if readers take no
-    /// partition lock.
+    /// Sources kept from the last latest-state scan until the next call.
     pins: Option<pins::Pins>,
     /// The pooled buffers' cumulative counters when this reader took them.
     #[cfg(any(test, feature = "diagnostics"))]

@@ -141,7 +141,7 @@ pub(super) struct Pool {
     work: Condvar,
     /// Wakes writers that wait for memory, and whoever waits for the pool.
     done: Condvar,
-    /// Sequence through the last whole cohort installed in the catalogs.
+    /// All writes through this sequence are in the catalogs.
     published: AtomicU64,
     tail_period: Duration,
     /// Mirrors whether `tail` is on, so that writers above the quiet-tail

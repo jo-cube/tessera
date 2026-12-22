@@ -306,41 +306,36 @@ progress.
 
 ## Reads and caches
 
-A snapshot pins all catalogs and tables the same way a scan does.
-For latest reads, each cohort carries the sequence reached under all partition
-locks at freeze. After publication, equality with the write counter means
-there are no newer tables to consult. This check and the choice of picture
-must fall within one publication version. Otherwise a disjoint bulk write
-could appear without an earlier put still in an active table. When tables
-are needed a point checks them first.
+A latest get, nonempty multi-get or scan registers its reader once, then
+takes that reader's private lock and checks the closed flag on each call.
+Key conversion and custom routing run before entry. Close sets the flag
+before draining registered readers, so a reader missed by that walk sees
+the flag. A scan releases the lock as soon as it has its sources. It keeps
+them until the reader's next call or drop.
 
-[Pinning the latest state](src/engine/pins.rs) takes no partition lock. A reader keeps the list of all tables, active and
-frozen, and pictures of the keyspaces it touched, for as long as the
-publication version stays the same. A read then only finds out how far each
-table is committed, which is its cut. Each partition has a small log of its
-last commits (`src/engine/commits.rs`), each a commit number and the sequence
-number reached. A write group closes the logs of its partitions, draws one
-number from the engine's commit counter, enters it in each log and opens
-them, before it answers its callers. A point read takes the newest entry of
-its partition's log. A scan reads the counter and takes from each log the
-newest entry up to that number, waiting for a log only while it is closed, so
-that its cut holds whole groups. It tries again with a newer number if a log
-no longer remembers one so old. When the version counter rolls over,
-the writer preserves the next position in the circular log.
+The [five pinning steps](src/engine/pins.rs) explain which changes require
+a retry. Readers take no partition lock. Each caches pictures of the
+keyspaces it has read and, when needed, the active and frozen tables of
+every partition. A read borrows these pins and puts them back only if the
+directory version still matches. Publishers clear older idle pins outside
+the scheduler lock. A snapshot takes all live keyspace IDs and pictures
+once, including tables only when the files do not cover every write.
+A flush covers the sequence reached at freeze. A bulk load extends coverage
+only if every earlier sequence was already covered.
 
-Freezing shows the new tables and advances the publication version before
-anything is written to them. Publishing changed files advances the version
-between installing their pictures and removing the cohort they came from. A
-reader looks at the version again after its cut, so it never misses a table
-it needs. Reserving job inputs leaves cached pictures valid. A reader moves
-its pins out during use and returns them only if the version still matches;
-publications evict idle ones outside the scheduler lock. A scan keeps its
-pins until the next reader call or drop. Multi-gets take one cut spanning
-the routed partitions. They look up each distinct key once, walking files
-newest row first in key order and decoding each admitted packed block once
-per file. Catalog lookups and scans over published data take a private
-admission lock and check the closed flag. Close sets that flag before
-draining registered readers, so it also excludes readers registered later.
+A read of one partition takes its latest commit. A multi-get spans the
+lowest through highest routed partition. A scan uses one partition when
+the bounds and routing rule identify it, otherwise all partitions. For
+several partitions, a reader samples the commit counter once and takes
+the newest entry up to that number from each [log](src/engine/commits.rs).
+If a log has forgotten that cut, the reader starts again. Neither this
+retry nor a directory version retry has a fixed limit.
+
+Point and batch reads take the newest table match, including a deletion.
+For remaining keys a latest reader can consult the record cache. A batch
+visits each distinct key once in sorted order and decodes each candidate
+packed block once per file. The point path keeps its two decoded blocks
+between calls. Both copy results into reader buffers before releasing pins.
 
 A non-bottom gather counts the raw bytes of retained deletion markers.
 It samples one row in 1,024, including deletes, to estimate the size of
@@ -357,7 +352,8 @@ pages. A scan compares waiting and packed heap heads
 before requesting the winner's value. Waiting files and packed runs build
 the [keyspace prefix filter](docs/options.md#keyspaceoptionsprefix_filter)
 as keys pass the encoder, including deletions. A matching rule may reject
-the first file reaching the lower bound before either cursor seeks. A rule
+the first file reaching the lower bound. For a waiting file the reader
+first checks whether an endpoint already proves a match or a miss. A rule
 change leaves older files readable and their mismatched filters unused.
 Both cursors stop at the scan bound even when the remaining keys are
 deletions. Snapshots keep their original picture.

@@ -186,17 +186,19 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   first part that fails, for example because a keyspace was dropped
   meanwhile, and `Error::unapplied_indices` lists the positions it did not
   apply.
-- **Latest-state reads:** `Keyspace::get` copies the latest value. `Engine::reader`
-  returns a `Reader` whose `get` and `multi_get` each see the state of their
-  moment (`multi_get` is consistent across its keys; separate calls may see
-  different states). A scan pins the state at start until the reader's next
-  call or drop; a scan that fails to start pins nothing.
-- **Snapshots:** `Engine::snapshot` captures every keyspace atomically without
-  holding a lock. All calls through `Snapshot::reader` see that moment and
-  borrow values in place.
-- **Scans:** `Reader::prefix` matches raw key bytes; `Reader::range` accepts
-  any `RangeBounds` over byte slices or `Vec<u8>`. Scans yield live keys once
-  in ascending order and omit tombstones.
+- **Latest reads.** `Keyspace::get` returns an owned copy. Each `Reader::get`
+  or `Reader::multi_get` sees one consistent state. Separate calls may see
+  different states. A batch looks up duplicate keys once and returns the
+  results in input order. Sorted input saves a sort.
+- **Snapshots.** `Engine::snapshot` captures all keyspaces at one moment and
+  keeps no lock. Reads through it keep seeing that state, even after
+  `Engine::close`. Values from point and batch lookups borrow the reader's
+  buffers until its next call.
+- **Scans.** `Reader::prefix` matches raw key bytes. `Reader::range` accepts
+  the ranges described by `KeyRange`. Both lend each live key once in
+  ascending order. A latest scan pins its sources at the start until the
+  reader's next call or drop. Reuse one reader for successive short scans
+  so it can reuse its buffers and any unchanged pins.
 
 ### Keyspaces and partitioning
 
@@ -275,6 +277,9 @@ concurrent writes can cause temporary overshoot. Process memory also
 includes allocator overhead, free chunks, stacks, caller buffers and active
 readers. Measure peak resident memory separately.
 
+Each thread can keep one idle set of buffers per engine. Latest and
+snapshot lookups share its point result buffer. On return to the pool a
+reader releases a point result buffer larger than 1 MiB.
 With a memory limit, idle reader slots together can keep up to one
 sixteenth of the writer ceiling. A returning buffer set that would
 exceed that budget is freed. Its next lookup may allocate again.
@@ -328,7 +333,7 @@ proportion to what each holds, before anything else.
 | --- | --- |
 | The same exact keys, read again and again | Record cache |
 | Multiple threads looking up individual keys in the same blocks | Block cache |
-| Hot keys scattered over the key space | Record cache, not the block cache |
+| Hot keys scattered over the key space | Record cache |
 | Point lookups through snapshots | Block cache (the record cache skips snapshots) |
 
 For a latest-state get, the record cache can answer first. A miss may
@@ -349,9 +354,9 @@ miss.
 - **When to use it:** enable when readers repeatedly query keys that writers
   rarely update (for example, a materialized view). Recently written keys are
   already answered by memtables, so read-modify-write traffic seldom benefits.
-  Start at 4–16 MiB and measure: a keyspace publishing many times per second
-  refills the cache constantly, and closed-loop readers can increase partition
-  lock contention. At a fixed read demand, hits reduce reader CPU.
+  Start at 4–16 MiB and measure. Frequent publications can keep a keyspace's
+  entries cold. Even a hit takes a cache shard lock, but it skips file
+  searches and filter probes.
 - **Accounting:** each entry charges power-of-two allocator-rounded sizes for
   the key (with `Arc` header + 4 words) and value (if present, + 4 words), plus
   128 bytes for map/queue slots. Each shard's filter of first misses (one 8-byte word
