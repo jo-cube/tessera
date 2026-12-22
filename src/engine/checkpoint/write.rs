@@ -84,7 +84,7 @@ struct ImageCohort {
 }
 
 struct Image {
-    waves: crate::engine::waves::Checkpoint,
+    waves: Option<crate::engine::waves::Checkpoint>,
     /// The keyspaces live at the ceiling, by ID.
     keyspaces: Vec<ImageKeyspace>,
     /// The cohorts not yet flushed at the ceiling, oldest first, the active
@@ -101,7 +101,7 @@ impl Image {
     fn catalog(&mut self) -> Option<Vec<u8>> {
         let files = (self.keyspaces.iter_mut())
             .map(|space| (space.id, &mut space.runs, &mut space.waiting));
-        self.waves.encode(self.ceiling, files)
+        self.waves.as_ref()?.encode(self.ceiling, files)
     }
 }
 

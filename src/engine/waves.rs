@@ -7,8 +7,8 @@ use crate::run::{DictionaryContext, RunBuilder, SharedDictionary, waiting};
 use catalog::{Catalog, Picture};
 use cohorts::Cohort;
 use planner::{Flushed, Id, Kind, Limits, Piece, Planner, Writers};
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Condvar;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::{Condvar, LockResult};
 use std::time::{Duration, Instant};
 
 mod flush;
@@ -116,6 +116,8 @@ impl Pool {
                 #[cfg(test)]
                 before: Mutex::new(None),
                 #[cfg(test)]
+                under_lock: Mutex::new(None),
+                #[cfg(test)]
                 before_flush_publish: Mutex::new(None),
                 #[cfg(test)]
                 after_fold_publish: Mutex::new(None),
@@ -151,6 +153,10 @@ pub(super) struct Pool {
     large: Mutex<()>,
     #[cfg(test)]
     pub(super) before: Mutex<Option<Hook>>,
+    /// Runs once with the scheduler locked, as a table or an interval is
+    /// about to be published.
+    #[cfg(test)]
+    pub(super) under_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Runs once a whole table is built, before it is published.
     #[cfg(test)]
     pub(super) before_flush_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -267,6 +273,10 @@ enum Mode {
         error: BackgroundError,
         first_panic: bool,
     },
+    /// A thread panicked with the state locked, and may have left the planner
+    /// and a catalog at odds. The pool never builds again, and refuses all
+    /// writers. Published pictures and frozen tables stay readable.
+    Broken,
 }
 
 /// The watch over an active table that writers may leave unflushed.
@@ -326,6 +336,37 @@ enum Built {
     Slices(Arc<flush::Plan>, BTreeMap<u32, flush::Slice>),
     /// Waits for older tables to be published, or for nothing.
     Whole(Arc<flush::Plan>, flush::Batches),
+}
+
+/// What a publication replaced. Dropping it can take long, so it outlives
+/// the locks. The guards go last: they tell that the tables are gone.
+struct Replaced<'a> {
+    _slices: Built,
+    _pictures: Vec<Arc<Picture>>,
+    _discarded: Vec<catalog::Batch>,
+    released: Vec<(Arc<Cohort>, cohorts::ReleaseGuard<'a>)>,
+}
+
+/// Goes on with a poisoned state, but never builds from it.
+fn usable(lock: LockResult<MutexGuard<'_, State>>) -> MutexGuard<'_, State> {
+    lock.unwrap_or_else(|poisoned| {
+        let mut s = poisoned.into_inner();
+        s.mode = Mode::Broken;
+        s
+    })
+}
+
+/// Declare before locking the state to change the schedule. If this thread
+/// panics with the lock held, those who wait for the pool learn about it.
+struct Witness<'a>(&'a Pool, &'a Core);
+
+impl Drop for Witness<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() && self.0.state.is_poisoned() {
+            drop(self.0.lock());
+            self.0.tell_failure(self.1);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -463,13 +504,20 @@ impl State {
     }
 
     fn failed(&self) -> bool {
-        matches!(self.mode, Mode::Failed { .. })
+        matches!(self.mode, Mode::Failed { .. } | Mode::Broken)
     }
 
     fn failure(&self) -> Option<BackgroundError> {
         match &self.mode {
+            Mode::Working | Mode::Parked => None,
             Mode::Failed { error, .. } => Some(error.clone()),
-            _ => None,
+            Mode::Broken => {
+                // Only a worker's own panic leaves its message.
+                let message = self.status.panic.clone();
+                Some(BackgroundError::Panicked(message.unwrap_or_else(|| {
+                    "a thread panicked while it changed the schedule".into()
+                })))
+            }
         }
     }
 
@@ -516,6 +564,7 @@ impl Pool {
         ceiling: usize,
         delete: bool,
     ) -> Result<Option<usize>, UpdateError> {
+        let _witness = Witness(self, core);
         let _turn = self.relief.lock().unwrap_or_else(PoisonError::into_inner);
         let used = || core.chunks.ledger().totals().used();
         let drain = |seal, reclaim| {
@@ -539,7 +588,7 @@ impl Pool {
                         tx.send(()).unwrap();
                     }
                 }
-                s = self.done.wait(s).unwrap();
+                s = usable(self.done.wait(s));
             }
             // Sample while the scheduler still excludes new claims. A
             // later sample could include a build we never waited for.
@@ -572,7 +621,7 @@ impl Pool {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap()
+        usable(self.state.lock())
     }
 
     /// Retry on demand. A permanently bad input must not spin the pool,
@@ -592,6 +641,7 @@ impl Pool {
         let answer = match &s.mode {
             // Another writer has taken the answer.
             Mode::Working | Mode::Parked => return Ok(()),
+            Mode::Broken => return Err(UpdateError::Worker),
             Mode::Failed { first_panic, .. } if *first_panic => Ok(()),
             Mode::Failed { error, .. } => Err(match error {
                 BackgroundError::Failed(CompactionError::Stale) | BackgroundError::Panicked(_) => {
@@ -640,8 +690,12 @@ impl Pool {
     }
 
     fn enqueue_through(&self, core: &Core, cohort: Arc<Cohort>, through: u64) {
+        let _witness = Witness(self, core);
         let shared = core.read_shared();
         let mut s = self.lock();
+        if matches!(s.mode, Mode::Broken) {
+            return;
+        }
         s.unpark();
         if let Tail::Armed(_) = s.tail {
             self.set_tail(&mut s, Tail::Off);
@@ -689,7 +743,10 @@ impl Pool {
         batches: Vec<(u32, catalog::Batch)>,
         commit: impl FnOnce(),
     ) -> Vec<Arc<Picture>> {
-        let mut s = self.lock();
+        let _witness = Witness(self, core);
+        // The caller has just asked `check_writing`. It holds a sequence and
+        // cannot turn back if the pool broke since.
+        let mut s = self.state.lock().expect(LOCK);
         let mut retired = Vec::with_capacity(batches.len());
         let mut next = Vec::with_capacity(batches.len());
         let now = Instant::now();
@@ -795,6 +852,9 @@ impl Pool {
         diagnostics::observe_catalog(id, old.as_deref(), None);
         pictures.remember(old);
         drop(pictures);
+        if matches!(s.mode, Mode::Broken) {
+            return Some(space);
+        }
         s.planner.drop_space(id);
         s.train_check.remove(&id);
         if let Some((at, _)) = space.tidy {
@@ -844,7 +904,7 @@ impl Pool {
             self.work.notify_all();
         }
         while !s.is_idle() && !s.failed() && !s.stop {
-            s = self.done.wait(s).unwrap();
+            s = usable(self.done.wait(s));
         }
         s.verdict()
     }
@@ -893,7 +953,7 @@ impl Pool {
                     return None;
                 }
                 if s.failed() {
-                    s = self.work.wait(s).unwrap();
+                    s = usable(self.work.wait(s));
                     continue;
                 }
             }
@@ -915,7 +975,7 @@ impl Pool {
                     // Only wait for work already in flight, never for
                     // writers or for a reader to release a picture.
                     if s.reserved != 0 {
-                        s = self.work.wait(s).unwrap();
+                        s = usable(self.work.wait(s));
                         continue;
                     }
                     // With no sibling, let the output occupy the open
@@ -926,7 +986,7 @@ impl Pool {
                     if s.tables.is_empty() && left < fixed {
                         s.mode = Mode::Parked;
                         self.done.notify_all();
-                        s = self.work.wait(s).unwrap();
+                        s = usable(self.work.wait(s));
                         continue;
                     }
                     drain = !s.tables.is_empty();
@@ -1002,15 +1062,20 @@ impl Pool {
             {
                 s.timer = true;
                 let delay = at.saturating_duration_since(Instant::now());
-                (s, _) = self.work.wait_timeout(s, delay).unwrap();
+                let woken = self.work.wait_timeout(s, delay);
+                s = usable(woken.map(|(s, _)| s).map_err(|poisoned| {
+                    let (s, _) = poisoned.into_inner();
+                    PoisonError::new(s)
+                }));
                 s.timer = false;
             } else {
-                s = self.work.wait(s).unwrap();
+                s = usable(self.work.wait(s));
             }
         }
     }
 
     fn run(&self, core: &Core) {
+        let _witness = Witness(self, core);
         let mut scratch = catalog::Scratch::default();
         while let Some(task) = self.next(core, &mut scratch) {
             let mut charge = None;
@@ -1118,20 +1183,27 @@ impl Pool {
                 !s.failed()
             }
         };
-        match task {
-            Task::Piece(piece) => {
-                s.planner.preparing(piece, false);
-                s.planner.give_back(piece);
+        if !matches!(s.mode, Mode::Broken) {
+            match task {
+                Task::Piece(piece) => {
+                    s.planner.preparing(piece, false);
+                    s.planner.give_back(piece);
+                }
+                Task::Train(id) => {
+                    s.training = false;
+                    s.planner.set_hold_gather(id, false);
+                }
+                Task::Tail(_) => self.set_tail(&mut s, Tail::Off),
             }
-            Task::Train(id) => {
-                s.training = false;
-                s.planner.set_hold_gather(id, false);
+            if telling {
+                s.mode = Mode::Failed { error, first_panic };
             }
-            Task::Tail(_) => self.set_tail(&mut s, Tail::Off),
         }
-        if telling {
-            s.mode = Mode::Failed { error, first_panic };
-        }
+        self.tell_failure(core);
+    }
+
+    /// Wakes all who wait for the pool, once its mode says that it failed.
+    fn tell_failure(&self, core: &Core) {
         core.cohorts.set_failed(true);
         self.done.notify_all();
         self.work.notify_all();
@@ -1305,6 +1377,8 @@ impl Pool {
             }
         }
         let mut s = self.lock();
+        #[cfg(test)]
+        self.run_under_lock();
         let State {
             planner, spaces, ..
         } = &mut *s;
@@ -1361,6 +1435,14 @@ impl Pool {
         }
         drop(retired);
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn run_under_lock(&self) {
+        let hook = self.under_lock.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     fn changed(&self, s: &mut State) {
@@ -1443,7 +1525,35 @@ impl Pool {
     /// published ones before it.
     fn publish(&self, core: &Core, id: Id, held: Vec<Flushed>, batches: flush::Batches) {
         let mut shared = core.write_shared();
+        // Only totals change in the shared metadata. A panic must not poison
+        // it as well: readers need it.
+        let exchange = || self.exchange(core, &mut shared, id, held, batches);
+        let outcome = catch_unwind(AssertUnwindSafe(exchange));
+        drop(shared);
+        let replaced = outcome.unwrap_or_else(|panic| resume_unwind(panic));
+        if !replaced.released.is_empty() {
+            core.evict_reader_caches();
+            #[cfg(test)]
+            {
+                let hook = core.after_flush_publish.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+        }
+    }
+
+    fn exchange<'a>(
+        &self,
+        core: &'a Core,
+        shared: &mut SharedState,
+        id: Id,
+        held: Vec<Flushed>,
+        batches: flush::Batches,
+    ) -> Replaced<'a> {
         let mut s = self.lock();
+        #[cfg(test)]
+        self.run_under_lock();
         let table = s.tables.get_mut(&id).unwrap();
         let Built::Slices(plan, _) = &table.built else {
             unreachable!("a table is assembled once");
@@ -1521,20 +1631,12 @@ impl Pool {
             s.schedule_tidy(id);
         }
         self.changed(&mut s);
-        drop(s);
-        drop(shared);
-        if !released.is_empty() {
-            core.evict_reader_caches();
-            #[cfg(test)]
-            {
-                let hook = core.after_flush_publish.lock().unwrap().take();
-                if let Some(hook) = hook {
-                    hook();
-                }
-            }
+        Replaced {
+            _slices: slices,
+            _pictures: retired,
+            _discarded: discarded,
+            released,
         }
-        drop((slices, retired, discarded));
-        drop(released);
     }
 }
 

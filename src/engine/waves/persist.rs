@@ -44,8 +44,12 @@ fn header(
 }
 
 impl Pool {
-    pub(in crate::engine) fn checkpoint(&self) -> Snapshot {
+    /// `None` once the schedule may be at odds with the files.
+    pub(in crate::engine) fn checkpoint(&self) -> Option<Snapshot> {
         let state = self.lock();
+        if matches!(state.mode, Mode::Broken) {
+            return None;
+        }
         let mut spaces = Vec::with_capacity(state.spaces.len());
         let mut schedule = Encoder::default();
         for (&id, s) in &state.spaces {
@@ -61,14 +65,14 @@ impl Pool {
                 end: schedule.0.len(),
             });
         }
-        Snapshot {
+        Some(Snapshot {
             limits: state.planner.limits(),
             through: self.published.load(Ordering::Acquire),
             watermark: state.planner.watermark(),
             progress: state.planner.wave_progress(),
             spaces,
             schedules: schedule.0,
-        }
+        })
     }
 
     pub(in crate::engine) fn restore(

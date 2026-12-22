@@ -260,6 +260,78 @@ fn a_table_whose_publication_panicked_is_published_by_the_next_attempt() {
     }
 }
 
+/// The scheduler may be left half changed, so the pool builds nothing more.
+#[test]
+fn a_panic_with_the_scheduler_locked_answers_every_caller() {
+    use crate::test_support::{HANG_GUARD, wait_until};
+    use std::sync::mpsc;
+    for kind in [Kind::Flush, Kind::Merge] {
+        let e = engine(1);
+        let ks = e.ks();
+        let core = e.core.clone();
+        let pool = core.waves.as_ref();
+        let (resume, go) = mpsc::channel::<()>();
+        let go = Mutex::new(go);
+        *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+            if piece.kind == kind {
+                let _ = go.lock().unwrap().recv();
+            }
+            Ok(())
+        }));
+        for n in 0..if kind == Kind::Merge { 8 } else { 2 } {
+            for i in (0..4).rev() {
+                ks.put(&[i], &[n]).unwrap();
+            }
+            if kind == Kind::Merge {
+                e.flush().unwrap();
+            } else {
+                assert_eq!(core.freeze_if(|_| true), Some(true));
+            }
+        }
+        let expected = ks.get(&[1]).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let waiting = {
+            let (e, ks) = (e.clone(), ks.clone());
+            std::thread::spawn(move || {
+                tx.send(match kind {
+                    Kind::Merge => Error::from(e.wait_for_compaction().unwrap_err()).kind(),
+                    _ => loop {
+                        // Until the active table is full and no room is left.
+                        if let Err(e) = ks.put(b"waiting", &[7; 1000]) {
+                            break e.kind();
+                        }
+                    },
+                })
+                .unwrap();
+            })
+        };
+        if kind == Kind::Flush {
+            wait_until(|| core.cohorts.waits.load(Ordering::SeqCst) > 0);
+        }
+        *pool.under_lock.lock().unwrap() = Some(Box::new(|| panic!("injected under the lock")));
+        drop(resume);
+        assert_eq!(rx.recv_timeout(HANG_GUARD), Ok(ErrorKind::Background));
+        waiting.join().unwrap();
+        for _ in 0..2 {
+            let refused = ks.put(b"later", b"x").unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::Background);
+        }
+        // A new reader has nothing cached to fall back on.
+        let get = |key: &[u8]| {
+            e.snapshot()
+                .reader()
+                .get(&ks, key)
+                .unwrap()
+                .map(<[_]>::to_vec)
+        };
+        assert_eq!((get(&[1]), get(b"later")), (expected, None));
+        let scratch = crate::test_support::Scratch::new("broken-pool");
+        assert!(e.checkpoint_to(&scratch.0).is_err());
+        assert!(e.drop_keyspace("test").unwrap());
+        assert_eq!(e.close().unwrap_err().kind(), ErrorKind::Background);
+    }
+}
+
 #[test]
 fn a_panicking_large_write_leaves_its_turn_to_the_next() {
     let e = limited_engine(32 << 20);
