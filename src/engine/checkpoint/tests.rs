@@ -2,7 +2,7 @@
 //! each step.
 use super::*;
 use crate::engine::{Engine, ErrorKind};
-use crate::test_support::HANG_GUARD;
+use crate::test_support::{HANG_GUARD, Rng, Scratch};
 
 #[test]
 fn recovery_gives_the_same_engine_at_any_thread_count() {
@@ -1176,6 +1176,37 @@ fn a_drop_during_the_checkpoint_writes_keeps_the_keyspace_at_the_cut() {
     drop(recovered.core.cohorts.pause_worker());
     recovered.close().unwrap();
     fs::remove_dir_all(dir).unwrap();
+}
+
+/// Recovery reads each file beside what it has already loaded. An engine
+/// that writers filled to its memory limit still opens under that limit.
+#[test]
+fn an_engine_full_to_its_memory_limit_reopens_under_the_same_limit() {
+    for len in [8, 1000] {
+        let dir = Scratch::new(&format!("full-{len}"));
+        let options = Options {
+            memory_limit: Some(4 << 20),
+            ..Options::default()
+        };
+        let engine = Engine::open(&dir.0, options).unwrap();
+        let mut rng = Rng(5);
+        let mut value = vec![0; len];
+        let mut written = 0u64;
+        let error = loop {
+            value.fill_with(|| rng.below(256) as u8);
+            let key = written.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes();
+            match engine.ks().put(&key, &value) {
+                Ok(()) => written += 1,
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(error.kind(), ErrorKind::MemoryLimit);
+        engine.checkpoint().unwrap();
+        engine.close().unwrap();
+        let engine = Engine::open(&dir.0, options).unwrap();
+        assert_eq!(state(&engine).len() as u64, written);
+        engine.close().unwrap();
+    }
 }
 
 #[cfg(all(test, feature = "diagnostics"))]
