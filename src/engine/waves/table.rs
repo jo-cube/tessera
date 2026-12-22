@@ -132,11 +132,11 @@ impl Pool {
                 unreachable!("the planner publishes assembled tables");
             };
             plan.publish_bounds(&mut s);
-            let mut report = FlushReport {
-                tables: table.cohort.tables().count(),
-                records: table.cohort.tables().map(|t| t.len()).sum(),
-                ..Default::default()
-            };
+            let mut report = FlushReport::default();
+            if crate::COUNT_WORK {
+                report.tables = table.cohort.tables().count();
+                report.records = table.cohort.tables().map(|t| t.len()).sum();
+            }
             for (id, size, part, batch) in batches {
                 let Some(space) = s.spaces.get_mut(&id) else {
                     replaced.discarded.push(batch);
@@ -147,7 +147,9 @@ impl Pool {
                     .binary_search_by_key(&id, |e| e.0)
                     .ok()
                     .map(|i| published.extended[i].1);
-                report.add(part);
+                if crate::COUNT_WORK {
+                    report.add(part);
+                }
                 if core.encoding.codec == Codec::Zstd {
                     space.context.arrive(size);
                 }
@@ -170,9 +172,11 @@ impl Pool {
                     refresh.push(id);
                 }
             }
-            shared.flushed_bytes = shared.flushed_bytes.wrapping_add(report.run_bytes as u64);
-            shared.flushes = shared.flushes.wrapping_add(1);
-            shared.flush_totals.add(report);
+            if crate::COUNT_WORK {
+                shared.flushed_bytes = shared.flushed_bytes.wrapping_add(report.run_bytes as u64);
+                shared.flushes = shared.flushes.wrapping_add(1);
+                shared.flush_totals.add(report);
+            }
             // Invalidate before removing the frozen table. Readers that
             // miss it must already see the new picture generation.
             // Pin steps 3 and 5. Invalidate between showing and retiring.

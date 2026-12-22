@@ -214,7 +214,9 @@ impl CohortQueue {
         timing: bool,
     ) -> u64 {
         let mut s = self.lock();
-        s.timing_rotations += u64::from(timing);
+        if cfg!(feature = "diagnostics") {
+            s.timing_rotations += u64::from(timing);
+        }
         let id = std::mem::replace(&mut s.active_id, super::checkpoint::new_run_id());
         self.push(&mut s, id, tables, accepted);
         let epoch = s.frozen_epoch;

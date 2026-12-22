@@ -770,9 +770,9 @@ impl Decoder {
                 }
             }
             self.raw_len = f.decoded_len;
-            self.loads += 1;
             #[cfg(any(test, feature = "diagnostics"))]
             {
+                self.loads += 1;
                 self.work.loads += 1;
                 self.work.decoded += f.decoded_len as u64;
                 if f.codec != Codec::None {

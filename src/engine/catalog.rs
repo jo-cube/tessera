@@ -175,27 +175,33 @@ impl Batch {
         let mut records = 0;
         let above = matches!(self.0.first().unwrap().data, Data::Packed(_));
         let mut report = super::FlushReport::default();
-        let mut waiting = waiting::Memory::default();
+        let mut waiting = crate::COUNT_WORK.then(waiting::Memory::default);
         for file in self.0.iter() {
-            report.runs += 1;
             match &file.data {
                 Data::Waiting(keys) => {
                     size += keys.weight;
                     waiting_cost += keys.waiting_cost();
                     records += keys.n as u64;
-                    keys.measure(&mut waiting);
+                    if let Some(memory) = &mut waiting {
+                        keys.measure(memory);
+                    }
                 }
                 Data::Packed(run) => {
                     size += run.logical_len() as u64;
-                    report.run_bytes += run.stored_len();
-                    report.held_bytes += run.held_bytes();
-                    report.filter_build_bytes =
-                        report.filter_build_bytes.max(run.filter_build_bytes());
+                    if crate::COUNT_WORK {
+                        report.run_bytes += run.stored_len();
+                        report.held_bytes += run.held_bytes();
+                        report.filter_build_bytes =
+                            report.filter_build_bytes.max(run.filter_build_bytes());
+                    }
                 }
             }
         }
-        report.run_bytes += waiting.index + waiting.encoded + waiting.frames;
-        report.held_bytes += waiting.held;
+        if let Some(memory) = waiting {
+            report.runs = self.0.len();
+            report.run_bytes += memory.index + memory.encoded + memory.frames;
+            report.held_bytes += memory.held;
+        }
         (
             super::planner::Flushed {
                 space,

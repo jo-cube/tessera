@@ -110,6 +110,9 @@
 #![warn(missing_docs)]
 #![warn(unnameable_types)]
 
+// Keep work counters out of normal operations, including debug builds.
+const COUNT_WORK: bool = cfg!(any(test, feature = "diagnostics"));
+
 mod block;
 mod chunk;
 #[cfg(test)]

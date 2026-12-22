@@ -1183,7 +1183,9 @@ impl ReadWorkspace {
 
     /// Returns a frame's block, decoding and verifying it if it is compressed.
     pub(super) fn load<'r>(&'r mut self, frame: &Frame<'r>) -> Result<&'r [u8], CorruptRun> {
-        self.blocks_loaded += 1;
+        if crate::COUNT_WORK {
+            self.blocks_loaded += 1;
+        }
         self.decode(frame, false, false)?;
         Ok(loaded_bytes(&self.scratch, frame))
     }
@@ -1196,7 +1198,9 @@ impl ReadWorkspace {
         frame: &Frame<'r>,
         keys_only: bool,
     ) -> Result<BlockView<'r>, CorruptRun> {
-        self.blocks_loaded += 1;
+        if crate::COUNT_WORK {
+            self.blocks_loaded += 1;
+        }
         let decoded = self.decode(frame, keys_only, false)?;
         open_decoded(frame, loaded_bytes(&self.scratch, frame), decoded)
     }
@@ -1223,8 +1227,10 @@ impl ReadWorkspace {
             frame.verify_checksum()?;
         }
         let decoded = decode(frame, keys_only, &mut self.scratch, &mut self.decompressor)?;
-        self.decoded_bytes += decoded as u64;
-        self.values_loaded += u64::from(!keys_only);
+        if crate::COUNT_WORK {
+            self.decoded_bytes += decoded as u64;
+            self.values_loaded += u64::from(!keys_only);
+        }
         Ok(decoded)
     }
 
@@ -2516,7 +2522,7 @@ impl<'a> RunView<'a> {
                 });
             }
         });
-        if held.is_none() {
+        if crate::COUNT_WORK && held.is_none() {
             *blocks_loaded += 1;
             #[cfg(feature = "diagnostics")]
             observer::record(
@@ -2527,8 +2533,10 @@ impl<'a> RunView<'a> {
             );
         }
         if frame.codec == Codec::None {
-            *decoded_bytes += frame.decoded_len as u64;
-            *values_loaded += 1;
+            if crate::COUNT_WORK {
+                *decoded_bytes += frame.decoded_len as u64;
+                *values_loaded += 1;
+            }
             let view = BlockView::open(frame.stored).map_err(|error| frame.block_error(error))?;
             let found = view
                 .locate(target)
@@ -2556,8 +2564,10 @@ impl<'a> RunView<'a> {
                 frame.verify_checksum()?;
             }
             let decoded = decode(&frame, keys_only, bytes, decompressor)?;
-            *decoded_bytes += decoded as u64;
-            *values_loaded += u64::from(!keys_only);
+            if crate::COUNT_WORK {
+                *decoded_bytes += decoded as u64;
+                *values_loaded += u64::from(!keys_only);
+            }
             Ok::<_, CorruptRun>(decoded)
         };
         let retained = self.cache_id != 0 && frame.decoded_len <= super::RETAINED_BUFFER_BYTES;

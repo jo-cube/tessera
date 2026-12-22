@@ -1059,9 +1059,11 @@ impl Pool {
     /// [`resume`](Self::resume).
     fn fail(&self, core: &Core, claimed: Option<Task>, error: BackgroundError) {
         let mut s = self.lock();
-        s.status.busy = false;
-        s.status.passes += 1;
-        s.status.failures += 1;
+        if crate::COUNT_WORK {
+            s.status.busy = false;
+            s.status.passes += 1;
+            s.status.failures += 1;
+        }
         let mut first_panic = false;
         // Of several failures a writer gets the first, or else the last panic.
         let telling = match &error {
@@ -1225,8 +1227,8 @@ impl Pool {
                 }
                 s.status.input_bytes += input_bytes;
                 s.status.output_bytes += output_bytes;
+                s.status.compactions += 1;
             }
-            s.status.compactions += 1;
             if job.is_some() && piece.kind != Kind::Merge && core.encoding.codec == Codec::Zstd {
                 s.train_check.insert(id);
                 // Only the last piece exposes the stripe. An earlier piece
@@ -1236,7 +1238,9 @@ impl Pool {
                 }
             }
             s.schedule_tidy(id);
-            s.status.busy = true;
+            if crate::COUNT_WORK {
+                s.status.busy = true;
+            }
             Some(Replaced {
                 pictures: vec![picture],
                 _job: job,
@@ -1278,7 +1282,7 @@ impl Pool {
         if s.is_idle() {
             // The last piece can leave a reservation or training behind.
             // Count the pass once at the actual transition to idle.
-            if std::mem::take(&mut s.status.busy) {
+            if crate::COUNT_WORK && std::mem::take(&mut s.status.busy) {
                 s.status.passes += 1;
             }
             self.done.notify_all();

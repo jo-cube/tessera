@@ -119,14 +119,18 @@ impl RecordCache {
         let entries = &mut *entries;
         match entries.map.get_mut(&buffer[start..]) {
             Some(entry) if entry.generation == generation => {
-                entries.hits += 1;
+                if crate::COUNT_WORK {
+                    entries.hits += 1;
+                }
                 entry.marked = true;
                 buffer.truncate(start);
                 buffer.extend_from_slice(entry.value.as_deref().unwrap_or_default());
                 Some(entry.value.is_some())
             }
             _ => {
-                entries.misses += 1;
+                if crate::COUNT_WORK {
+                    entries.misses += 1;
+                }
                 None
             }
         }
