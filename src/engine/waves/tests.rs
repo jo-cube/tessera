@@ -260,6 +260,47 @@ fn a_table_whose_publication_panicked_is_published_by_the_next_attempt() {
     }
 }
 
+/// What is published stays published, whatever dropping the old files does.
+#[test]
+fn a_panic_after_a_publication_gives_nothing_back() {
+    for fold in [false, true] {
+        let e = engine(2);
+        let ks = e.ks();
+        let pool = e.core.waves.as_ref();
+        let write = |n: u8| {
+            for i in (0..64).rev() {
+                ks.put(&[i], &[n]).unwrap();
+            }
+        };
+        let panic = || panic!("injected after a publication");
+        if fold {
+            write(1);
+            e.flush().unwrap();
+            pool.tidy(&e.core);
+            write(2);
+            e.flush().unwrap();
+            *pool.after_fold_publish.lock().unwrap() = Some(Box::new(panic));
+            while pool.eager(&e.core).is_ok_and(|more| more) {}
+        } else {
+            write(2);
+            *e.core.after_flush_publish.lock().unwrap() = Some(Arc::new(panic));
+            // The tables are gone. The failure may come too late for this call.
+            let _ = e.flush();
+        }
+        crate::test_support::wait_until(|| pool.lock().failed());
+        assert!(matches!(pool.lock().mode, Mode::Failed { .. }));
+        write(3);
+        e.flush().unwrap();
+        let s = pool.lock();
+        assert!(matches!(s.mode, Mode::Working));
+        assert_eq!(s.planner.running(), 0);
+        drop(s);
+        for i in 0..64 {
+            assert_eq!(ks.get(&[i]).unwrap(), Some(vec![3]));
+        }
+    }
+}
+
 /// The scheduler may be left half changed, so the pool builds nothing more.
 #[test]
 fn a_panic_with_the_scheduler_locked_answers_every_caller() {

@@ -25,17 +25,13 @@ pub(super) enum Built {
     Whole(Arc<flush::Plan>, flush::Batches),
 }
 
-/// What a publication replaced. Dropping it can take long, so it outlives
-/// the locks. The guards go last: they tell that the tables are gone.
-struct Replaced<'a> {
-    _slices: Built,
-    _pictures: Vec<Arc<Picture>>,
-    _discarded: Vec<catalog::Batch>,
-    released: Vec<(Arc<Cohort>, cohorts::ReleaseGuard<'a>)>,
-}
-
 impl Pool {
-    pub(super) fn flush(&self, core: &Core, piece: Piece) -> Result<(), CompactionError> {
+    /// Builds a slice. The last one of a table also publishes it.
+    pub(super) fn flush<'a>(
+        &self,
+        core: &'a Core,
+        piece: Piece,
+    ) -> Result<Option<Replaced<'a>>, CompactionError> {
         #[cfg(test)]
         core.cohorts.wait_unpaused();
         let (cohort, plan) = self.cut_table(piece);
@@ -54,7 +50,7 @@ impl Pool {
         if !planner.finish_slice(piece) {
             // No cohort can publish yet. At most one additional worker
             // may now work ahead, and this worker asks again immediately.
-            return Ok(());
+            return Ok(None);
         }
         let slices: Vec<_> = slices.values().cloned().collect();
         drop(s);
@@ -68,8 +64,7 @@ impl Pool {
                 hook();
             }
         }
-        self.publish(core, piece.job, held, batches);
-        Ok(())
+        Ok(Some(self.publish(core, piece.job, held, batches)))
     }
 
     /// The table of a slice and the plan to build it by, which the first
@@ -95,24 +90,20 @@ impl Pool {
 
     /// Hands over an assembled table, and publishes every table that has only
     /// published ones before it.
-    fn publish(&self, core: &Core, id: Id, held: Vec<Flushed>, batches: flush::Batches) {
+    fn publish<'a>(
+        &self,
+        core: &'a Core,
+        id: Id,
+        held: Vec<Flushed>,
+        batches: flush::Batches,
+    ) -> Replaced<'a> {
         let mut shared = core.write_shared();
         // Only totals change in the shared metadata. A panic must not poison
         // it as well: readers need it.
         let exchange = || self.exchange(core, &mut shared, id, held, batches);
         let outcome = catch_unwind(AssertUnwindSafe(exchange));
         drop(shared);
-        let replaced = outcome.unwrap_or_else(|panic| resume_unwind(panic));
-        if !replaced.released.is_empty() {
-            core.evict_reader_caches();
-            #[cfg(test)]
-            {
-                let hook = core.after_flush_publish.lock().unwrap().take();
-                if let Some(hook) = hook {
-                    hook();
-                }
-            }
-        }
+        outcome.unwrap_or_else(|panic| resume_unwind(panic))
     }
 
     fn exchange<'a>(
@@ -132,9 +123,7 @@ impl Pool {
         };
         let whole = Built::Whole(plan.clone(), batches);
         let slices = std::mem::replace(&mut table.built, whole);
-        let mut retired = vec![];
-        let mut released = vec![];
-        let mut discarded = vec![];
+        let mut replaced = Replaced::default();
         let mut refresh = vec![];
         let mut hold = vec![];
         for published in s.planner.flushed(id, held) {
@@ -150,7 +139,7 @@ impl Pool {
             };
             for (id, size, part, batch) in batches {
                 let Some(space) = s.spaces.get_mut(&id) else {
-                    discarded.push(batch);
+                    replaced.discarded.push(batch);
                     continue;
                 };
                 let stripe = published
@@ -162,7 +151,7 @@ impl Pool {
                 if core.encoding.codec == Codec::Zstd {
                     space.context.arrive(size);
                 }
-                retired.push(
+                replaced.pictures.push(
                     space
                         .catalog
                         .flush(id, published.table, stripe, batch)
@@ -193,7 +182,7 @@ impl Pool {
                 t.retire();
                 shared.retire(t.retained_credit());
             }
-            released.push((table.cohort, release));
+            replaced.tables.push((table.cohort, release));
         }
         for id in hold {
             s.planner.set_hold_gather(id, true);
@@ -203,11 +192,7 @@ impl Pool {
             s.schedule_tidy(id);
         }
         self.changed(&mut s);
-        Replaced {
-            _slices: slices,
-            _pictures: retired,
-            _discarded: discarded,
-            released,
-        }
+        replaced.slices = Some(slices);
+        replaced
     }
 }

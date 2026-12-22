@@ -261,6 +261,17 @@ impl Space {
     }
 }
 
+/// What a publication replaced. Dropping it can take long, so it outlives
+/// the locks. The guards go last: they tell that the tables are gone.
+#[derive(Default)]
+struct Replaced<'a> {
+    pictures: Vec<Arc<Picture>>,
+    _job: Option<catalog::Active>,
+    slices: Option<Built>,
+    discarded: Vec<catalog::Batch>,
+    tables: Vec<(Arc<Cohort>, cohorts::ReleaseGuard<'a>)>,
+}
+
 /// Goes on with a poisoned state, but never builds from it.
 fn usable(lock: LockResult<MutexGuard<'_, State>>) -> MutexGuard<'_, State> {
     lock.unwrap_or_else(|poisoned| {
@@ -906,10 +917,20 @@ impl Pool {
         let mut scratch = catalog::Scratch::default();
         while let Some(task) = self.next(core, &mut scratch) {
             let mut charge = None;
+            let mut claimed = Some(task);
             #[cfg(feature = "diagnostics")]
             let start = Instant::now();
             let outcome = catch_unwind(AssertUnwindSafe(|| {
-                self.perform(core, task, &mut scratch, &mut charge)
+                let replaced = self.perform(core, task, &mut scratch, &mut charge)?;
+                // The task is done, whatever dropping the old files does.
+                claimed = None;
+                if let Some(replaced) = replaced {
+                    core.evict_reader_caches();
+                    #[cfg(test)]
+                    self.run_after_publication(core, task, &replaced);
+                    drop(replaced);
+                }
+                Ok(())
             }));
             #[cfg(feature = "diagnostics")]
             if let Task::Piece(piece) = task {
@@ -936,29 +957,34 @@ impl Pool {
             }
             match outcome {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => self.fail(core, task, BackgroundError::Failed(e)),
-                Err(e) => self.fail(core, task, BackgroundError::Panicked(worker::message(&*e))),
+                Ok(Err(e)) => self.fail(core, claimed, BackgroundError::Failed(e)),
+                Err(e) => {
+                    let message = worker::message(&*e);
+                    self.fail(core, claimed, BackgroundError::Panicked(message));
+                }
             }
         }
     }
 
-    fn perform(
+    /// Returns what a publication replaced.
+    fn perform<'a>(
         &self,
-        core: &Core,
+        core: &'a Core,
         task: Task,
         scratch: &mut catalog::Scratch,
         charge: &mut Option<crate::ledger::Charge>,
-    ) -> Result<(), CompactionError> {
+    ) -> Result<Option<Replaced<'a>>, CompactionError> {
         let piece = match task {
             Task::Piece(piece) => piece,
             Task::Train(id) => {
                 scratch.release_gather();
-                return self.train_space(core, id);
+                self.train_space(core, id)?;
+                return Ok(None);
             }
             Task::Tail(watch) => {
                 scratch.release_gather();
                 self.check_tail(core, watch);
-                return Ok(());
+                return Ok(None);
             }
         };
         #[cfg(test)]
@@ -991,8 +1017,9 @@ impl Pool {
         }
     }
 
-    /// Puts a task back and stops the pool until [`resume`](Self::resume).
-    fn fail(&self, core: &Core, task: Task, error: BackgroundError) {
+    /// Puts a task back that is still claimed, and stops the pool until
+    /// [`resume`](Self::resume).
+    fn fail(&self, core: &Core, claimed: Option<Task>, error: BackgroundError) {
         let mut s = self.lock();
         s.status.busy = false;
         s.status.passes += 1;
@@ -1010,16 +1037,17 @@ impl Pool {
             }
         };
         if !matches!(s.mode, Mode::Broken) {
-            match task {
-                Task::Piece(piece) => {
+            match claimed {
+                Some(Task::Piece(piece)) => {
                     s.planner.preparing(piece, false);
                     s.planner.give_back(piece);
                 }
-                Task::Train(id) => {
+                Some(Task::Train(id)) => {
                     s.training = false;
                     s.planner.set_hold_gather(id, false);
                 }
-                Task::Tail(_) => self.set_tail(&mut s, Tail::Off),
+                Some(Task::Tail(_)) => self.set_tail(&mut s, Tail::Off),
+                None => {}
             }
             if telling {
                 s.mode = Mode::Failed { error, first_panic };
@@ -1074,12 +1102,12 @@ impl Pool {
         core: &Core,
         mut piece: Piece,
         scratch: &mut catalog::Scratch,
-    ) -> Result<(), CompactionError> {
+    ) -> Result<Option<Replaced<'static>>, CompactionError> {
         let mut s = self.lock();
         let Some(plan) = s.planner.plan(piece.job) else {
             s.planner.give_back(piece);
             self.changed(&mut s);
-            return Ok(());
+            return Ok(None);
         };
         let id = plan.space;
         let old = if !s.spaces[&id].catalog.active(piece.job) {
@@ -1097,7 +1125,7 @@ impl Pool {
             let Some(space) = spaces.get_mut(&id) else {
                 planner.give_back(piece);
                 self.changed(&mut s);
-                return Ok(());
+                return Ok(None);
             };
             // Reserving the rows changes no key or file. Readers can
             // keep their pins until an interval is actually replaced.
@@ -1139,8 +1167,8 @@ impl Pool {
         let State {
             planner, spaces, ..
         } = &mut *s;
-        let retired = if let Some(space) = spaces.get_mut(&id) {
-            let replaced = space
+        let replaced = if let Some(space) = spaces.get_mut(&id) {
+            let (picture, job) = space
                 .catalog
                 .finish(planner, piece, output)
                 .map_err(catalog_error)?;
@@ -1151,7 +1179,7 @@ impl Pool {
             #[cfg(any(test, feature = "diagnostics"))]
             {
                 #[cfg(feature = "diagnostics")]
-                if let Some(job) = &replaced.1 {
+                if let Some(job) = &job {
                     core.resources
                         .merge_busy_ns
                         .fetch_add(job.elapsed_ns(), Ordering::Relaxed);
@@ -1160,10 +1188,7 @@ impl Pool {
                 s.status.output_bytes += output_bytes;
             }
             s.status.compactions += 1;
-            if replaced.1.is_some()
-                && piece.kind != Kind::Merge
-                && core.encoding.codec == Codec::Zstd
-            {
+            if job.is_some() && piece.kind != Kind::Merge && core.encoding.codec == Codec::Zstd {
                 s.train_check.insert(id);
                 // Only the last piece exposes the stripe. An earlier piece
                 // may have used a different dictionary even if this one did not.
@@ -1173,25 +1198,33 @@ impl Pool {
             }
             s.schedule_tidy(id);
             s.status.busy = true;
-            Some(replaced)
+            Some(Replaced {
+                pictures: vec![picture],
+                _job: job,
+                ..Replaced::default()
+            })
         } else {
             planner.give_back(piece);
             None
         };
         self.changed(&mut s);
-        drop(s);
-        if retired.is_some() {
-            core.evict_reader_caches();
-            #[cfg(test)]
-            if piece.kind == Kind::Fold {
-                let hook = self.after_fold_publish.lock().unwrap().take();
-                if let Some(hook) = hook {
-                    hook();
-                }
+        Ok(replaced)
+    }
+
+    #[cfg(test)]
+    fn run_after_publication(&self, core: &Core, task: Task, replaced: &Replaced<'_>) {
+        let Task::Piece(piece) = task else { return };
+        if !replaced.tables.is_empty() {
+            let hook = core.after_flush_publish.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        } else if piece.kind == Kind::Fold {
+            let hook = self.after_fold_publish.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
             }
         }
-        drop(retired);
-        Ok(())
     }
 
     #[cfg(test)]
