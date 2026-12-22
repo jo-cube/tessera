@@ -360,13 +360,16 @@ impl Manifest {
     }
 
     /// Every file is listed once and has an ID that the counter has given.
-    /// Views of parts of one run follow each other and agree on its file.
+    /// Only a run can come more than once, as views of its parts, which agree
+    /// on its file.
     fn files_agree(&self) -> bool {
-        let shared = || self.runs.windows(2).filter(|pair| pair[0].id == pair[1].id);
+        let mut runs = HashMap::new();
+        let views_agree = (self.runs.iter())
+            .all(|run| *runs.entry(run.id).or_insert_with(|| run.file()) == run.file());
         let files: HashSet<_> = self.files().collect();
-        files.len() + shared().count() == self.files().count()
-            && shared().all(|pair| pair[0].file() == pair[1].file())
-            && self.files().all(|(folder, id)| {
+        views_agree
+            && files.len() - runs.len() == self.files().count() - self.runs.len()
+            && files.iter().all(|&(folder, id)| {
                 folder == Folder::Dictionaries || (1..self.next_run_id).contains(&(id as u64))
             })
     }
@@ -407,18 +410,14 @@ impl KeyspaceEntry {
 
 impl RunEntry {
     /// What the views of one run share.
-    fn file(&self) -> impl PartialEq {
-        let Self {
-            dictionary,
-            id,
-            keyspace,
-            row,
-            len,
-            run_len,
-            sum,
-            bounds: _,
-        } = *self;
-        (dictionary, id, keyspace, row, len, run_len, sum)
+    fn file(&self) -> impl PartialEq + use<> {
+        (
+            self.dictionary,
+            self.keyspace,
+            self.len,
+            self.run_len,
+            self.sum,
+        )
     }
 }
 
