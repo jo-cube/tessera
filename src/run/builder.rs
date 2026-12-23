@@ -5,8 +5,7 @@
 
 use super::codec::{Codec, Compressor, Encoding, KeysPart, Layout, SPLIT_SHARE};
 use super::dictionary::{SAMPLE_CHUNK, SharedDictionary};
-use super::filter::{KeyHashes, PrefixEntry, PrefixHashes};
-use super::frame::Frame;
+use super::filter::{KeyHashes, PrefixHashes};
 use super::settled::SettledCounts;
 use super::storage::{Packing, RunData};
 use super::{
@@ -415,11 +414,6 @@ impl<'d> RunBuilder<'d> {
     pub(crate) fn dictionary_id(&self) -> Option<u64> {
         self.compressor.dictionary.map(|d| d.id)
     }
-    pub(super) fn copy_compatible(&self, frame: &Frame<'_>) -> bool {
-        self.compressor.codec() == Codec::Zstd
-            && self.key_hashes.disabled()
-            && self.compressor.dictionary.map(|d| d.id) == frame.dictionary.map(|d| d.id)
-    }
 
     /// After the fold has resolved age and deletions, an oversized
     /// singleton would form a block of its own again. Keep its frame.
@@ -429,59 +423,27 @@ impl<'d> RunBuilder<'d> {
         original: u64,
         room: usize,
     ) -> Result<Option<usize>, CorruptRun> {
-        if self.prefix_hashes.is_some() {
+        if self.compressor.codec() != Codec::Zstd
+            || !self.key_hashes.disabled()
+            || self.prefix_hashes.is_some()
+        {
             return Ok(None);
         }
         let Some((frame, payload)) = merge.current_run().oversized_singleton(self.raw_cap) else {
             return Ok(None);
         };
         let weight = payload + super::RECORD_INPUT_OVERHEAD;
-        let (key, _, _) = merge.current_key().unwrap();
-        if weight > room || !self.copy_frame(&frame, key, 1, payload, Some(key), &[])? {
-            return Ok(None);
-        }
-        #[cfg(test)]
-        self.originals.insert(key.to_vec(), original);
-        let _ = original;
-        Ok(Some(weight))
-    }
-
-    /// Builds a prefix filter over the key prefixes `rule` finds, as
-    /// [`PrefixHashes`] does. Set before the first record.
-    pub(crate) fn prefix_filter(&mut self, rule: crate::PrefixFilter, bottom: bool) {
-        assert!(
-            !self.has_records(),
-            "prefix filter rule fixed before the first record"
-        );
-        self.prefix_hashes = PrefixHashes::new(rule, bottom);
-    }
-
-    /// Appends a compatible settled frame after draining the raw buffer.
-    /// `first_key`, the frame's first key, is needed only if the run holds
-    /// no record yet; `prefixes` are the hashes of its records' prefixes
-    /// under the rule set by [`prefix_filter`](Self::prefix_filter). A full run or a
-    /// required key filter declines copying. A frame whose
-    /// stored bytes do not match its checksum is an error.
-    pub(super) fn copy_frame(
-        &mut self,
-        frame: &Frame<'_>,
-        last_key: &[u8],
-        records: usize,
-        payload_bytes: usize,
-        first_key: Option<&[u8]>,
-        prefixes: &[PrefixEntry],
-    ) -> Result<bool, CorruptRun> {
-        if !self.copy_compatible(frame)
+        if weight > room
             || frame.codec != Codec::Zstd
-            || records == 0
-            || (self.record_count == 0 && first_key.is_none())
+            || self.dictionary_id() != frame.dictionary.map(|d| d.id)
             || (self.raw_target.is_none()
                 && !self.block.is_empty()
                 && frame.decoded_len >= self.target.saturating_mul(4)
                 && self.block.encoded_len() < frame.decoded_len / 2)
         {
-            return Ok(false);
+            return Ok(None);
         }
+        let (key, _, _) = merge.current_key().unwrap();
         // Repeated copies can interrupt every block before it reaches the
         // initial raw cap. Calibrate and re-cut the first substantial prefix.
         // Short tails compress poorly and must not shrink an established target.
@@ -496,54 +458,55 @@ impl<'d> RunBuilder<'d> {
             .saturating_add(self.table.len())
             .saturating_add(self.keys.len())
             .saturating_add(frame::HEADER_LEN + frame.stored.len());
-        let key_bytes = last_key.len() + first_key.map_or(0, <[u8]>::len);
+        let key_bytes = 2 * key.len();
         if !index_has_room(
             self.table.len() / TABLE_ENTRY_LEN,
             self.keys.len().saturating_add(key_bytes),
         ) || !run_has_room(stored, 0, 1, key_bytes)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let header = frame.verified_header()?;
         let offset = u32::try_from(self.storage.frames_len).expect("bounded run offset");
         self.storage.reused(frame::HEADER_LEN + frame.stored.len());
         self.storage.frame_parts(&header, frame.stored);
         if self.record_count == 0 {
-            let first = first_key.expect("checked above");
-            self.keys.extend_from_slice(first);
-            self.min_key_len = first.len();
-            self.min_seq = 0;
+            self.keys.extend_from_slice(key);
+            self.min_key_len = key.len();
         }
-        if let Some(first) = first_key {
-            self.shorten_index(first);
-        }
+        self.shorten_index(key);
         push_index(
             &mut self.keys,
             &mut self.table,
             &mut self.index_last_key,
-            last_key,
+            key,
             offset,
         );
-        self.settled.push((
-            u32::try_from(records).expect("bounded block"),
-            payload_bytes,
-        ));
-        if let Some(hashes) = &mut self.prefix_hashes {
-            prefixes.iter().for_each(|&entry| hashes.add_entry(entry));
-        }
-        self.record_count += records;
+        self.settled.push((1, payload));
+        self.record_count += 1;
         self.min_seq = 0;
-        self.block.set_last_key(last_key);
+        self.block.set_last_key(key);
         self.last_seq = 0;
         self.largest_block = self.largest_block.max(frame.decoded_len);
         self.sample_weight += frame.decoded_len.min(SAMPLE_CHUNK) as u64;
         self.raw_block_bytes += frame.decoded_len as u64;
-        self.payload_bytes = self.payload_bytes.saturating_add(payload_bytes);
-        self.logical_len = self.logical_len.saturating_add(
-            payload_bytes.saturating_add(records.saturating_mul(super::RECORD_INPUT_OVERHEAD)),
-        );
+        self.payload_bytes = self.payload_bytes.saturating_add(payload);
+        self.logical_len = self.logical_len.saturating_add(weight);
         self.charge_output();
-        Ok(true)
+        #[cfg(test)]
+        self.originals.insert(key.to_vec(), original);
+        let _ = original;
+        Ok(Some(weight))
+    }
+
+    /// Builds a prefix filter over the key prefixes `rule` finds, as
+    /// [`PrefixHashes`] does. Set before the first record.
+    pub(crate) fn prefix_filter(&mut self, rule: crate::PrefixFilter, bottom: bool) {
+        assert!(
+            !self.has_records(),
+            "prefix filter rule fixed before the first record"
+        );
+        self.prefix_hashes = PrefixHashes::new(rule, bottom);
     }
 
     pub(crate) fn limit_filter_build_bytes(&mut self, bytes: usize) {

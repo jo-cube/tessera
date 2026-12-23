@@ -644,15 +644,8 @@ impl PrefixHashes {
         }
     }
 
-    pub(crate) fn add_entry(&mut self, entry: PrefixEntry) {
-        match &mut self.kind {
-            PrefixHashesKind::Single(hashes) => hashes.add_hash(entry.hash),
-            PrefixHashesKind::Multi(multi) => multi.add_entry(entry),
-        }
-    }
-
-    /// any kept level, too many distinct prefixes were seen, or (on a bottom
-    /// run) fewer than [`BOTTOM_RECORDS_PER_PREFIX`] records share each prefix.
+    /// Returns no filter if no prefixes survive the hash limit or the
+    /// bottom run's density requirement.
     pub(crate) fn finish(self, records: usize) -> Option<RunPrefixFilter> {
         let tag = self.changes.rule.tag();
         match self.kind {
