@@ -26,35 +26,52 @@ scripts/validate.sh exec 300 cargo run --locked --release --features diagnostics
   --example counters -- --scale 9 --settle A
 ```
 
-Without arguments the counters example runs grouped JSON (`A`) and
-weak locality (`B`), each 2,097,152 keys with 600-byte values; `A-large`,
-4,194,304 keys with 48-byte values; and `small`, 16,777,216 keys (20-byte
-structured keys, ~52-byte compact JSON values). Each loads keys in random order
-with automatic flushes, updates half of them at random, flushes the active
-tail, waits for runnable work and checks sampled gets, multi-get and a full
-scan against an independent value oracle.
+Start with a named scenario and a small input. `--scale SHIFT` shifts the
+record count right by `SHIFT` bits. Leave at least 100 records in the first
+keyspace for the scan checks. `--keyspaces N` assigns record `i` to
+keyspace `i % N`. `--variant LABEL` labels the rows.
 
-CSV rows report work by destination, stored bytes by component, blocks
-and records by stripe, decoded bytes per get, blocks per scan, write
-amplification and writer waits. Divide the `build` row’s encoded blocks and raw
-bytes compressed by its live keys for work per key before settling. Reused
-blocks are separate. [wave_state](../docs/guide.md#checking-a-wave-catalog)
-reports drain and tidy flags, frozen tables, waiting files, maximum packed
-depth, pending folds and cumulative cache hits and misses. The `stripe`
-rows label waiting data `waiting`. Packed positions start at 1 with the
-oldest stripe aligned to the last slot (`-bottom`) across keyspaces.
-`packed_slots` includes at least one slot even with no packed files.
-See [catalog accounting](../ARCHITECTURE.md#catalog).
-`--settle` advances folds and measures again. Check `tidy` for work still parked.
-`--variant LABEL` labels the rows and `--scale SHIFT` runs smaller scenarios;
-name scenarios to run only those. `clustered` (time-ordered load of grouped
-JSON, then updates to the newest 10% of entities) and `grouped-random`
-(1,048,576 keys with the comparison harness's dataset A values, ~1 KiB JSON
-whose 360-, 260- and 60-byte random strings are shared by each group of 64
-members) run only when named, as does `B-limit`: `B` under a tight
-`memory_limit` of 1 KiB per record, which makes writers wait for memory while
-live data still fits; its `limit` row reports the limit, `memory_used` at the
-end and the writers' memory wait.
+| Scenario | Input |
+| --- | --- |
+| `A`, `B` | Grouped JSON or weak locality, 600-byte values |
+| `A-large`, `small` | More keys with short grouped values or compact JSON |
+| `clustered` | Ordered load and updates to the newest groups |
+| `grouped-random` | JSON with random strings shared within a group |
+| `B-limit` | `B` with a memory limit proportional to record count |
+
+With no names the tool runs the first two rows. See
+[the scenario definitions](counters.rs) for sizes. Except for `clustered`,
+the tool shuffles the load and updates half the keys. It flushes the active
+tail, waits for runnable work and checks sampled gets, multi-gets and full
+scans against generated values. `--write-only` stops after the drain.
+
+### Checking a wave catalog
+
+Stop writers before comparing the `wave_state` rows. The tool takes several
+samples, so a concurrent change can affect part of a row.
+
+- `drained` requires a running, idle pool, no frozen tables and no waiting
+  files. An active table alone would not prevent this flag.
+- `tidy` also requires at most one packed stripe per keyspace and no
+  pending final folds, including dictionary rewrites.
+- `--settle` requests early folds and measures again. Check both flags.
+  A memory limit can leave work parked even after the wait returns.
+
+For a diagnostic harness follow [the example](counters.rs). Call `flush`,
+then `wait_for_compaction`. To advance future fold deadlines, call
+`diagnostics::advance_folds` until it returns `false` and wait again.
+The hidden `diagnostics` feature is outside the stable API.
+
+### Comparing work
+
+Compare the same scenario, options and drain state. Divide `blocks_encoded`
+and `raw_bytes_compressed` in `build` by `live_keys` before settling. Reused
+blocks are separate. `work` breaks down the cost by destination. `stripe`
+labels waiting data `waiting` and aligns the oldest packed stripe to the
+last slot (`-bottom`). `reads` includes decode and scan work. For `B-limit`
+check `limit` for final charges and writer wait time.
+
+### Other probes
 
 `--tree` runs alone and counts node visits, comparisons and arena reads
 during loads, lookups, overwrites and item prefix scans.
@@ -62,34 +79,27 @@ during loads, lookups, overwrites and item prefix scans.
 probes, false positives, decoded bytes per miss and per-stripe block decodes),
 absent-prefix scans, and short scans of 1, 5 and 10 records with per-stripe
 block and decoded-byte breakdowns.
-`--shared-writes` runs alone: on one thread of an idle engine it prints, per
-put, 8-key batch, memtable get, run get and 10-record scan, the mean writes to
-memory other threads share (engine-wide atomics, lock words and reference
-counts; per-partition ones; striped ones), as `diagnostics::shared_writes`
-counts them. Each lock acquisition counts once. Fewer engine-wide writes per
-operation is what lets an operation scale across cores.
+`--shared-writes` runs alone and counts selected shared writes on the
+calling thread for puts, batches, gets and scans. See
+[what the counters include](../src/engine/shared_writes.rs).
+`--worst` samples reads and memory during a burst of updates. The probe
+rows, `--read-shapes` and `--worst` require one keyspace.
 
-`--write-only` stops after the drain, for profiling. `--worst` also measures reads and
-memory during a bounded burst of random updates. `--memtable VALUE_LEN` (with `tools-memory`,
-optional `--memtable-key KEY_LEN`, default 16) fills one memtable to its
-budget with random keys and prints its live heap per entry beyond key and
-value. `--keyspaces N` spreads the same records over N keyspaces, record `i` in
-keyspace `i % N`, and checks every read in its keyspace; the probe rows,
-`--read-shapes`, and `--worst` need one keyspace.
+With `tools-memory` on Linux, `--memtable VALUE_LEN` fills one table and
+reports live Rust heap per entry beyond the key and value. Set key length
+with `--memtable-key KEY_LEN` (default 16).
 
-The hidden `diagnostics` feature provides the counters. It is not part of the
-stable API.
+### Settings
 
 On Linux, add `--features diagnostics,tools-memory` to count current and peak
 Rust allocation bytes and sample `/proc/self/status` plus engine memory
 components every second and at phase ends. Run one named scenario per process.
 Native Zstandard allocations are outside the Rust counter. `--threads COUNT`
-sets worker count; `--threads default` uses the engine default (otherwise one).
+sets the worker count. The tool starts one worker unless you give a count
+or select the engine setting with `--threads default`.
 `TESSERA_COUNTERS_MEMTABLE_MIB` sets `Options::memtable_size` in MiB for
 every scenario and variant. `TESSERA_COUNTERS_BLOCK_BYTES`,
 `TESSERA_COUNTERS_RECORD_CACHE_BYTES` and `TESSERA_COUNTERS_BLOCK_CACHE_BYTES`
 set the block target and each cache capacity in bytes for these scenarios.
 Use the same settings on both sides of a comparison.
-`--compression zstd|fast-decode|uncompressed` sets `Options::compression`
-(`Zstd`, the default; `ZstdFastDecode`; `Uncompressed`); the `config` line
-records it.
+`--compression zstd|fast-decode|uncompressed` sets `Options::compression`. The `config` line records it.
