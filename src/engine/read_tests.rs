@@ -319,7 +319,7 @@ fn a_writer_can_reclaim_idle_buffers_but_skips_a_lookup_in_progress() {
     pool.with_buffers(|buffers| buffers.lower = vec![0; 4096]);
     assert_eq!(pool.len(), 0, "growth beyond the budget clears the slot");
     assert_eq!(ledger.held(Account::Readers), 0);
-    let _held = ledger.charge(Account::Runs, ceiling - ledger.used() - 4096);
+    let full = ledger.charge(Account::Runs, ceiling - ledger.used() - 4096);
     pool.with_buffers(|buffers| buffers.value = vec![7; 8192]);
     assert!(ledger.used() >= ceiling);
     pool.with_buffers(|buffers| {
@@ -332,6 +332,25 @@ fn a_writer_can_reclaim_idle_buffers_but_skips_a_lookup_in_progress() {
     ks.put(b"k", b"v").unwrap();
     assert_eq!(ledger.held(Account::Readers), 0);
     assert_eq!(ks.get(b"k").unwrap().as_deref(), Some(&b"v"[..]));
+
+    // As many threads give their buffers as it takes.
+    drop(full);
+    for (over, left) in [(2048, 4096), (6144, 0)] {
+        std::thread::scope(|scope| {
+            let ((idle, is_idle), (done, wait)) = (mpsc::channel(), mpsc::channel::<()>());
+            scope.spawn(move || {
+                pool.with_buffers(|buffers| buffers.value = vec![7; 4096]);
+                idle.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            is_idle.recv().unwrap();
+            pool.with_buffers(|buffers| buffers.value = vec![7; 4096]);
+            let _full = ledger.charge(Account::Runs, ceiling + over - ledger.used());
+            pool.reclaim_idle(ceiling);
+            assert_eq!(ledger.held(Account::Readers), left);
+            drop(done);
+        });
+    }
 }
 
 #[test]

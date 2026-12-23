@@ -89,7 +89,12 @@ impl Workspace {
 
     /// Sort indices once and route keys in caller order. The cut needs
     /// only the span of partition numbers, not a sorted set.
-    fn prepare(&mut self, keys: &[&[u8]], rule: PartitionKey, count: usize) -> Range<usize> {
+    pub(super) fn prepare(
+        &mut self,
+        keys: &[&[u8]],
+        rule: PartitionKey,
+        count: usize,
+    ) -> Range<usize> {
         self.prepare_empty(keys.len());
         self.order.extend(0..keys.len());
         if !keys.is_sorted() {
@@ -135,7 +140,7 @@ impl Workspace {
 
     /// Resolve distinct keys against their own tables in one cut. Duplicates
     /// share a range in the value arena, even for large values.
-    fn cut<'a>(
+    pub(super) fn cut<'a>(
         &mut self,
         keys: &[&[u8]],
         prefix: KeyPrefix,

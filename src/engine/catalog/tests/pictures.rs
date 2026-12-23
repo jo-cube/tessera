@@ -10,6 +10,7 @@
 use super::*;
 use crate::PrefixFilter;
 use crate::block::MAX_KEY_LEN;
+use crate::engine::{KeyPrefix, PartitionKey, multi};
 use crate::ledger::Ledger;
 use crate::run::{
     BlockCache, CorruptRun, Encoding, MAX_BLOCK_SIZE, SharedDictionary, raw_block_cap,
@@ -105,6 +106,7 @@ impl<'a> Policy<'a> {
 #[derive(Default)]
 struct Buffers {
     point: Point,
+    multi: multi::Workspace,
     merge: MergeWorkspace,
     scan: read::Scratch,
     work: Scratch,
@@ -349,12 +351,17 @@ impl Case<'_> {
         }
     }
 
-    /// Looks up every key and probes near them, and scans from anywhere,
-    /// leaving some scans partway and some values unread.
+    /// Looks up every key and probes near them, one by one and many at once,
+    /// and scans from anywhere, leaving some scans partway and some values
+    /// unread.
     fn read(&mut self, buffers: &mut Buffers, cache: Option<&BlockCache>, context: &str) {
         let picture = self.catalog.pin();
         let Buffers {
-            point, merge, scan, ..
+            point,
+            multi,
+            merge,
+            scan,
+            ..
         } = buffers;
         let Self {
             rng,
@@ -364,6 +371,10 @@ impl Case<'_> {
             failures,
             ..
         } = self;
+        let held = |key: &[u8]| {
+            let range = damaged.as_ref();
+            range.is_some_and(|(first, last)| &first[..] <= key && key <= &last[..])
+        };
         let probes: Vec<_> = (0..16).map(|_| near(rng, keys)).collect();
         for key in keys.iter().chain(&probes) {
             match point.lookup(&picture, key, cache) {
@@ -373,11 +384,30 @@ impl Case<'_> {
                     assert_eq!(found, want, "{context} {key:02x?}");
                 }
                 Err(error) => {
-                    let held = |(first, last): &_| first <= key && key <= last;
-                    let held = damaged.as_ref().is_some_and(held);
-                    assert!(held, "{context} {key:02x?} {error}");
+                    assert!(held(key), "{context} {key:02x?} {error}");
                     *failures += 1;
                 }
+            }
+        }
+        // In any order, with keys twice.
+        let mut order = *rng;
+        let batch: Vec<&[u8]> = (0..32)
+            .map(|_| match order.below(keys.len() + probes.len()) {
+                at if at < keys.len() => &keys[at][..],
+                at => &probes[at - keys.len()],
+            })
+            .collect();
+        multi.prepare(&batch, PartitionKey::default(), 1);
+        match multi.cut(&batch, KeyPrefix::new(1), |_| &[], Some(&picture), None) {
+            Ok(()) => {
+                for (key, found) in batch.iter().zip(multi.found()) {
+                    let want = map.get(*key).and_then(Option::as_deref);
+                    assert_eq!(found, want, "{context} {key:02x?}");
+                }
+            }
+            Err(error) => {
+                assert!(batch.iter().any(|key| held(key)), "{context} {error}");
+                *failures += 1;
             }
         }
         for _ in 0..6 {

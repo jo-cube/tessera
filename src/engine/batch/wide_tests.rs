@@ -221,6 +221,56 @@ fn a_flush_failure_before_a_wide_group_applies_reaches_its_writers() {
     assert_eq!(ks.get(b"earlier").unwrap().unwrap(), b"safe");
 }
 
+/// Small batches that queue behind a small one form a group of their own once
+/// it is applied.
+#[test]
+fn a_flush_failure_behind_a_small_batch_reaches_only_those_that_follow_it() {
+    let (engine, ks, keys) = setup();
+    let hooks = (&engine.core.hooks, &engine.core.waves.hooks);
+    let [first, second, third] = [1, 2, 3].map(|value| {
+        let mut batch = WriteBatch::new();
+        for key in &keys {
+            batch.put(&ks, key, &[value]);
+        }
+        batch
+    });
+    let (fail, failing) = mpsc::channel::<()>();
+    hooks.1.before.once(move |_| {
+        let _ = failing.recv();
+        Err(CompactionError::Stale)
+    });
+    ks.put(b"earlier", b"safe").unwrap();
+    assert_eq!(engine.core.freeze_if(|_| true), Some(true));
+    let half = hooks.0.after_multi_batch_partition.stop();
+    let (events, queued) = mpsc::channel();
+    hooks.0.wide.set(move |event| {
+        if event == Event::Queued {
+            events.send(event).unwrap();
+        }
+    });
+    thread::scope(|scope| {
+        let leader = scope.spawn(|| engine.write(&first));
+        half.reached();
+        let followers = [&second, &third].map(|batch| scope.spawn(|| engine.write(batch)));
+        for _ in &followers {
+            expect(&queued, Event::Queued);
+        }
+        drop(fail);
+        crate::test_support::wait_until(|| engine.core.waves.failure().is_some());
+        half.release();
+        leader.join().unwrap().unwrap();
+        for follower in followers {
+            let refused = follower.join().unwrap().unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::Background);
+        }
+    });
+    for key in &keys {
+        assert_eq!(ks.get(key).unwrap().unwrap(), [1]);
+    }
+    engine.flush().unwrap();
+    assert_eq!(ks.get(b"earlier").unwrap().unwrap(), b"safe");
+}
+
 #[test]
 fn overlapping_updates_follow_returned_ranges() {
     let (engine, ks, keys) = setup();
