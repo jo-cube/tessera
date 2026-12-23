@@ -1031,6 +1031,9 @@ mod api_keyspaces_tests;
 #[path = "../tests/memory.rs"]
 mod api_memory_tests;
 #[cfg(test)]
+#[path = "../tests/model.rs"]
+mod api_model_tests;
+#[cfg(test)]
 #[path = "../tests/snapshot.rs"]
 mod api_snapshot_tests;
 #[cfg(test)]
