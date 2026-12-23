@@ -491,6 +491,44 @@ fn waiting_pages_fill_by_bytes_or_slots_and_preserve_boundary_values() {
     }
 }
 
+/// A value larger than a page takes a source of its own, and a file can
+/// address 65,536 of them. The deletion after the last one starts a second
+/// file. One compressible value for every key keeps the flush small.
+#[test]
+fn a_flush_keeps_both_files_when_it_runs_out_of_source_addresses() {
+    let pool = ChunkPool::new(0);
+    let last = u32::from(u16::MAX) + 1;
+    let keys: Vec<_> = (0..=last).map(u32::to_be_bytes).collect();
+    let value = vec![42; values::TARGET + 1];
+    let (end, large) = keys.split_last().unwrap();
+    let rows = large
+        .iter()
+        .map(|key| Record {
+            key,
+            seq: 0,
+            value: Value::Bytes(&value),
+        })
+        .chain([Record {
+            key: end,
+            seq: 0,
+            value: Value::Tombstone,
+        }]);
+    let mut files = Vec::new();
+    Flush::new(Codec::Zstd, None)
+        .flush_streams(&pool, PrefixFilter::None, rows, &mut files)
+        .unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!((files[0].n, files[1].n), (large.len(), 1));
+    let mut values = Values::default();
+    for i in [0, large.len() - 1] {
+        assert_eq!(
+            get(&files, &keys[i], &mut values),
+            Some(Value::Bytes(&value))
+        );
+    }
+    assert_eq!(get(&files, end, &mut values), Some(Value::Tombstone));
+}
+
 #[test]
 fn a_waiting_page_accepts_the_largest_key_and_value() {
     let pool = ChunkPool::new(0);
