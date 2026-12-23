@@ -2,51 +2,9 @@
 //! each step.
 use super::*;
 use crate::engine::{Engine, ErrorKind};
-use crate::test_support::{HANG_GUARD, Rng, Scratch};
+use crate::test_support::{Rng, Scratch};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
-
-#[test]
-fn recovery_gives_the_same_engine_at_any_thread_count() {
-    let dir = scratch("recovery-threads");
-    let engine = Engine::in_memory(Options::default()).unwrap();
-    let named = engine.keyspace("named").unwrap();
-    for i in 0..8u8 {
-        engine.ks().put(&[i], &[i; 256]).unwrap();
-        named.put(&[i % 3], &[i; 128]).unwrap();
-        engine.flush().unwrap();
-    }
-    engine.ks().delete(&[0]).unwrap();
-    engine.checkpoint_to_with(&dir, Some(b"offsets")).unwrap();
-    let expected = state(&engine);
-    let expected_named = snapshot_state(&engine.snapshot(), &named);
-    drop(named);
-    engine.close().unwrap();
-    assert!(manifest(&dir).runs.len() > 4);
-    for memory_limit in [None, Some(2 << 20)] {
-        for background_threads in [1, 2, 4] {
-            let recovered = Engine::open(
-                &dir,
-                Options {
-                    background_threads,
-                    memory_limit,
-                    ..Options::default()
-                },
-            )
-            .unwrap();
-            assert_eq!(state(&recovered), expected);
-            let named = recovered.existing_keyspace("named").unwrap().unwrap();
-            assert_eq!(
-                snapshot_state(&recovered.snapshot(), &named),
-                expected_named
-            );
-            assert_eq!(recovered.metadata().as_deref(), Some(b"offsets".as_slice()));
-            drop(named);
-            recovered.close().unwrap();
-        }
-    }
-    fs::remove_dir_all(dir).unwrap();
-}
 
 #[test]
 fn recovery_reports_damage_in_manifest_order_at_each_thread_count() {
@@ -219,7 +177,7 @@ pub(super) fn on_step<T>(
 
 /// Runs `commit` in a thread of its own, where it waits once the state is
 /// pinned. The receiver tells when it does, the sender lets it go on.
-fn paused_when_pinned<T: Send + 'static>(
+pub(in crate::engine) fn paused_when_pinned<T: Send + 'static>(
     commit: impl FnOnce() -> T + Send + 'static,
 ) -> (JoinHandle<T>, Receiver<()>, Sender<()>) {
     let (ready_tx, ready_rx) = channel();
@@ -590,34 +548,6 @@ fn a_crash_at_each_boundary_leaves_one_recoverable_checkpoint() {
     }
 }
 
-/// An open engine holds the directory's lock for its life: a second
-/// open, or another process's lock, is refused until it is released.
-#[test]
-fn the_lock_keeps_a_second_user_out() {
-    let dir = scratch("lock");
-    let engine = Engine::in_memory(Options::default()).unwrap();
-    engine.ks().put(b"a", b"1").unwrap();
-    engine.checkpoint_to(&dir).unwrap();
-    // A lock taken through another open file description conflicts like
-    // another process's.
-    let held = lock(&dir).unwrap().unwrap();
-    let error = Engine::open(&dir, Options::default()).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Locked);
-    assert_eq!(error.path(), Some(dir.as_path()));
-    drop(held);
-    let first = Engine::open(&dir, Options::default()).unwrap();
-    assert_eq!(
-        Engine::open(&dir, Options::default()).unwrap_err().kind(),
-        ErrorKind::Locked
-    );
-    assert_eq!(lock(&dir).unwrap().map(drop), Err(()));
-    first.close().unwrap();
-    let second = Engine::open(&dir, Options::default()).unwrap();
-    drop(second);
-    Engine::open(&dir, Options::default()).unwrap();
-    fs::remove_dir_all(&dir).unwrap();
-}
-
 /// An I/O error while writing a run file, after an earlier run of the
 /// same checkpoint was renamed into place, leaves CURRENT and the engine
 /// as they were; the next checkpoint reuses the file already written.
@@ -683,10 +613,6 @@ pub(super) fn committed(dir: &Path) -> (PathBuf, Manifest) {
 
 pub(super) fn manifest(dir: &Path) -> Manifest {
     committed(dir).1
-}
-
-fn compact_all(engine: &Engine) {
-    engine.wait_for_compaction().unwrap();
 }
 
 #[test]
@@ -976,47 +902,6 @@ fn metadata_follows_the_commit_point_at_each_fault() {
         recovered.close().unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
-}
-
-#[test]
-fn a_paused_checkpoint_retains_its_ceiling_while_writes_ingestion_and_compaction_continue() {
-    let dir = scratch("paused-image");
-    let engine = Arc::new(Engine::in_memory(Options::default()).unwrap());
-    for i in 0..1_000u32 {
-        engine.ks().put(&i.to_be_bytes(), b"original").unwrap();
-    }
-    engine.flush().unwrap();
-    for i in 0..10u32 {
-        engine.ks().delete(&i.to_be_bytes()).unwrap();
-    }
-    let pin = engine.snapshot();
-    let expected = state(&engine);
-    let ceiling = engine.engine_stats().last_seq;
-    let (checkpoint, ready_rx, resume_tx) = {
-        let (engine, dir) = (Arc::clone(&engine), dir.clone());
-        paused_when_pinned(move || engine.checkpoint_to_with(&dir, Some(b"offset=1010")))
-    };
-    ready_rx.recv_timeout(HANG_GUARD).unwrap();
-    engine.ks().put(b"after-ceiling", b"excluded").unwrap();
-    engine.flush().unwrap();
-    let mut batch = super::super::WriteBatch::new();
-    batch.put(&engine.ks(), b"ingested-later", b"excluded");
-    engine.ingest_sorted(&batch).unwrap();
-    let pool = &engine.core.waves;
-    let before = pool.picture(engine.ks().id()).unwrap();
-    compact_all(&engine);
-    let after = pool.picture(engine.ks().id()).unwrap();
-    assert_eq!(after.waiting_rows(), 0);
-    assert!(!Arc::ptr_eq(&before, &after) || before.waiting_rows() == 0);
-    resume_tx.send(()).unwrap();
-    let report = checkpoint.join().unwrap().unwrap();
-    assert_eq!(report.last_seq, ceiling);
-    let recovered = Engine::open(&dir, Options::default()).unwrap();
-    assert_eq!(state(&recovered), expected);
-    assert_eq!(recovered.metadata().as_deref(), Some(&b"offset=1010"[..]));
-    assert_eq!(snapshot_state(&pin, &engine.ks()), expected);
-    recovered.close().unwrap();
-    fs::remove_dir_all(dir).unwrap();
 }
 
 /// Pauses `engine`'s next checkpoint on a new thread after its image,

@@ -500,34 +500,6 @@ fn a_thousand_small_keyspaces_skip_training() {
 }
 
 #[test]
-fn dictionary_retrains_on_drift_in_waves() {
-    let engine = Engine::in_memory(Options {
-        memtable_size: 1 << 20,
-        background_threads: 2,
-        ..Options::default()
-    })
-    .unwrap();
-    let space = engine.keyspace("drift").unwrap();
-    let context = context_of(&engine, &space);
-    let write = |round: u32, schema| {
-        for i in 0..3500u32 {
-            space
-                .put(&i.to_be_bytes(), &value(round * 3500 + i, schema, false))
-                .unwrap();
-        }
-        engine.flush().unwrap();
-        engine.wait_for_compaction().unwrap();
-    };
-    write(0, 0);
-    let first = context.active().unwrap();
-    for round in 0..8 {
-        write(round, 1);
-    }
-    assert_ne!(first.id, context.active().unwrap().id);
-    engine.close().unwrap();
-}
-
-#[test]
 fn uncompressed_writes_do_not_schedule_dictionary_refreshes() {
     let scratch = Scratch::new("uncompressed-dictionary");
     let engine = Engine::in_memory(Options::default()).unwrap();

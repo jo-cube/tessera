@@ -569,31 +569,6 @@ fn open_takes_the_directory_lock_until_close() {
 }
 
 #[test]
-fn plain_checkpoints_carry_metadata_forward() {
-    let scratch = Scratch::new("metadata");
-    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
-    let ks = engine.keyspace("data").unwrap();
-    ks.put(b"a", b"1").unwrap();
-    engine.checkpoint().unwrap();
-    assert_eq!(engine.metadata(), None);
-    engine.checkpoint_with(b"schema=1").unwrap();
-    ks.put(b"b", b"2").unwrap();
-    engine.checkpoint().unwrap();
-    assert_eq!(engine.metadata(), Some(b"schema=1".to_vec()));
-    engine.close().unwrap();
-
-    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
-    assert_eq!(engine.metadata(), Some(b"schema=1".to_vec()));
-    assert_eq!(engine.keyspaces(), ["data"]);
-    let ks = engine.keyspace("data").unwrap();
-    assert_eq!(ks.get(b"b").unwrap(), Some(b"2".to_vec()));
-    engine.checkpoint_with(b"").unwrap();
-    engine.close().unwrap();
-    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
-    assert_eq!(engine.metadata(), Some(Vec::new()));
-}
-
-#[test]
 fn close_stops_every_handle_but_snapshots_keep_reading() {
     let scratch = Scratch::new("close");
     let engine = Engine::open(&scratch.0, Options::default()).unwrap();

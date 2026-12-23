@@ -10,6 +10,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use super::{BackgroundError, Compression};
+use crate::engine::checkpoint::tests::paused_when_pinned;
 use crate::engine::{
     Engine, Error, ErrorKind, Keyspace, KeyspaceOptions, Options, PartitionKey, PrefixFilter,
     Reader, Snapshot, WriteBatch,
@@ -393,6 +394,26 @@ impl Life<'_> {
         }
     }
 
+    /// Goes on with the store while a checkpoint, which has taken its state,
+    /// still has to write it.
+    fn go_on_beside_a_checkpoint(&mut self) {
+        let engine = self.engine.clone();
+        let (checkpoint, pinned, resume) = paused_when_pinned(move || engine.checkpoint());
+        pinned.recv().unwrap();
+        self.saved = self.now.clone();
+        for _ in 0..4 {
+            match self.rng.below(6) {
+                0..3 => self.write_many(),
+                3 => self.write_refused(),
+                4 => drop(self.engine.flush().unwrap()),
+                _ => self.compact(),
+            }
+        }
+        resume.send(()).unwrap();
+        checkpoint.join().unwrap().unwrap();
+        self.reach("writes beside a checkpoint".into());
+    }
+
     /// A job that panics at a point loses nothing, and the next write sets
     /// the pool to work again. Only the first panic is not told to a writer.
     fn panic_inside(&mut self) {
@@ -462,7 +483,10 @@ impl Life<'_> {
             81..84 => self.compact(),
             84..86 => self.checkpoint(),
             86..90 => {
-                self.checkpoint_inside();
+                match self.rng.below(3) {
+                    0 => self.go_on_beside_a_checkpoint(),
+                    _ => self.checkpoint_inside(),
+                }
                 return self.rng.below(3) == 0;
             }
             90..93 => self.panic_inside(),
@@ -703,6 +727,8 @@ fn assert_reached(reached: &Reached) {
         "a record cache",
         "a block cache",
         "a record too large for a table",
+        "a dictionary",
+        "writes beside a checkpoint",
     ];
     let mut states = checkpoints.chain(panics).chain(others.map(String::from));
     let missed = states.find(|state| !reached.contains_key(state));
@@ -713,7 +739,7 @@ fn assert_reached(reached: &Reached) {
 fn a_store_holds_what_was_written_through_panics_crashes_and_other_options() {
     let mut reached = Reached::new();
     for seed in 0..6 {
-        play(seed, (5, 60), 300, false, &mut reached);
+        play(seed, (5, 60), 300, seed < 2, &mut reached);
     }
     assert_reached(&reached);
 }
@@ -730,5 +756,4 @@ fn long_a_store_holds_what_was_written_through_panics_crashes_and_other_options(
         play(campaign_seed(seed), (5, 150), max_key, true, &mut reached);
     }
     assert_reached(&reached);
-    assert!(reached.contains_key("a dictionary"), "{reached:?}");
 }

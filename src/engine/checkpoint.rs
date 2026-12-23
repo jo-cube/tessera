@@ -214,6 +214,6 @@ mod robustness;
 #[cfg(test)]
 mod table_tests;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 #[cfg(test)]
 mod waiting_tests;
