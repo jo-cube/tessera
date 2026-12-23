@@ -6,6 +6,10 @@ publish = false
 
 [workspace]
 
+[[bin]]
+name = "tessera-replay"
+path = "replay/main.rs"
+
 [dependencies]
 tessera = { path = "../..", features = ["diagnostics"] }
 hdrhistogram = { version = "=7.6.0", default-features = false }

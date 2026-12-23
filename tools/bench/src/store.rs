@@ -1,8 +1,10 @@
 //! One interface over Tessera and the RocksDB adapter in native.cc.
+#[cfg(rocksdb)]
 use std::ffi::{CStr, CString, c_char, c_void};
 use tessera::diagnostics::{EngineDiagnostics, ReaderDiagnostics};
 use tessera::{Compression, Engine, Keyspace, Options, WriteBatch};
 
+#[cfg(rocksdb)]
 #[repr(C)]
 struct Rec {
     key: *const u8,
@@ -11,14 +13,17 @@ struct Rec {
     value_len: usize,
     del: u8,
 }
+#[cfg(rocksdb)]
 type Visit = unsafe extern "C" fn(*mut c_void, usize, *const u8, usize);
+#[cfg(rocksdb)]
 type ScanVisit = unsafe extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize);
+#[cfg(rocksdb)]
 unsafe extern "C" {
     fn tb_version() -> *const c_char;
     fn tb_open(path: *const c_char, cache: u64) -> *mut c_void;
     fn tb_close(p: *mut c_void);
     fn tb_write(p: *mut c_void, r: *const Rec, n: usize);
-    fn tb_ingest(p: *mut c_void, file: *const c_char, r: *const Rec, n: usize);
+    fn tb_ingest(p: *mut c_void, _file: *const c_char, r: *const Rec, n: usize);
     fn tb_reader() -> *mut c_void;
     fn tb_reader_free(r: *mut c_void);
     fn tb_get(
@@ -35,19 +40,23 @@ unsafe extern "C" {
         keys: *const u8,
         kl: usize,
         n: usize,
-        sorted: i32,
+        _sorted: i32,
         ctx: *mut c_void,
         f: Visit,
     );
     fn tb_scan(p: *mut c_void, pre: *const u8, n: usize, ctx: *mut c_void, f: ScanVisit);
     fn tb_drain(p: *mut c_void);
     fn tb_stats(p: *mut c_void, a: *mut u64);
+}
+
+unsafe extern "C" {
     pub fn tb_rss() -> u64;
     pub fn tb_footprint() -> u64;
     pub fn tb_relieve_allocator() -> bool;
     pub fn tb_live_heap() -> u64;
 }
 
+#[cfg(rocksdb)]
 pub fn rocksdb_version() -> String {
     unsafe { CStr::from_ptr(tb_version()) }
         .to_string_lossy()
@@ -56,12 +65,16 @@ pub fn rocksdb_version() -> String {
 
 pub enum Store {
     T(Engine, Keyspace),
+    #[cfg(rocksdb)]
     R(*mut c_void),
 }
 // The RocksDB DB object is thread-safe; readers are per thread.
+#[cfg(rocksdb)]
 unsafe impl Send for Store {}
+#[cfg(rocksdb)]
 unsafe impl Sync for Store {}
 
+#[cfg(rocksdb)]
 impl Drop for Store {
     fn drop(&mut self) {
         if let Self::R(p) = self {
@@ -104,7 +117,9 @@ impl SnapReader<'_> {
 /// RocksDB read context.
 pub struct Reader<'s> {
     t: Option<tessera::Reader<'s>>,
+    #[cfg(rocksdb)]
     r: *mut c_void,
+    #[cfg(rocksdb)]
     keys: Vec<u8>,
 }
 impl Reader<'_> {
@@ -117,6 +132,7 @@ impl Reader<'_> {
         (c.decoded_bytes, c.blocks_loaded, c.filter_probes)
     }
 }
+#[cfg(rocksdb)]
 impl Drop for Reader<'_> {
     fn drop(&mut self) {
         unsafe { tb_reader_free(self.r) }
@@ -127,32 +143,35 @@ impl Drop for Reader<'_> {
 /// RocksDB records borrow the input; its keys and values must remain at stable
 /// addresses until the synchronous write/ingest returns.
 pub struct Batch {
-    rocks: bool,
     t: WriteBatch,
     ks: Option<Keyspace>,
+    #[cfg(rocksdb)]
     r: Vec<Rec>,
 }
 impl Batch {
     pub fn push(&mut self, key: &[u8], value: Option<&[u8]>) {
-        if !self.rocks {
-            let ks = self.ks.as_ref().unwrap();
+        if let Some(ks) = &self.ks {
             match value {
                 Some(v) => self.t.put(ks, key, v),
                 None => self.t.delete(ks, key),
             }
-            return;
+        } else {
+            #[cfg(rocksdb)]
+            {
+                let v = value.unwrap_or(&[]);
+                self.r.push(Rec {
+                    key: key.as_ptr(),
+                    key_len: key.len(),
+                    value: v.as_ptr(),
+                    value_len: v.len(),
+                    del: value.is_none() as u8,
+                });
+            }
         }
-        let v = value.unwrap_or(&[]);
-        self.r.push(Rec {
-            key: key.as_ptr(),
-            key_len: key.len(),
-            value: v.as_ptr(),
-            value_len: v.len(),
-            del: value.is_none() as u8,
-        });
     }
     fn clear(&mut self) {
         self.t.clear();
+        #[cfg(rocksdb)]
         self.r.clear();
     }
 }
@@ -217,58 +236,50 @@ impl Store {
         let ks = engine.keyspace("bench").unwrap();
         Self::T(engine, ks)
     }
-    pub fn engine(&self) -> Option<&Engine> {
-        if let Self::T(e, _) = self {
-            Some(e)
-        } else {
-            None
+    fn pair(&self) -> Option<(&Engine, &Keyspace)> {
+        match self {
+            Self::T(e, ks) => Some((e, ks)),
+            #[cfg(rocksdb)]
+            Self::R(_) => None,
         }
     }
+    pub fn engine(&self) -> Option<&Engine> {
+        self.pair().map(|(e, _)| e)
+    }
+    #[cfg(not(rocksdb))]
+    pub fn rocks(_: &str, _: u64) -> Self {
+        unreachable!("select RocksDB via run.sh")
+    }
+    #[cfg(rocksdb)]
     pub fn rocks(dir: &str, cache: u64) -> Self {
         let c = CString::new(dir).unwrap();
         Self::R(unsafe { tb_open(c.as_ptr(), cache) })
     }
     pub fn batch(&self) -> Batch {
-        let ks = if let Self::T(_, ks) = self {
-            Some(ks.clone())
-        } else {
-            None
-        };
         Batch {
-            rocks: matches!(self, Self::R(_)),
             t: WriteBatch::new(),
-            ks,
+            ks: self.pair().map(|(_, ks)| ks.clone()),
+            #[cfg(rocksdb)]
             r: Vec::new(),
         }
     }
     pub fn reader(&self) -> Reader<'_> {
-        let t = if let Self::T(e, _) = self {
-            Some(e.reader())
-        } else {
-            None
-        };
         Reader {
-            t,
+            t: self.engine().map(Engine::reader),
+            #[cfg(rocksdb)]
             r: unsafe { tb_reader() },
+            #[cfg(rocksdb)]
             keys: Vec::new(),
         }
     }
     pub fn snapshot(&self) -> Option<Snapshot> {
-        if let Self::T(e, ks) = self {
-            Some(Snapshot {
-                snap: e.snapshot(),
-                ks: ks.clone(),
-            })
-        } else {
-            None
-        }
+        self.pair().map(|(e, ks)| Snapshot {
+            snap: e.snapshot(),
+            ks: ks.clone(),
+        })
     }
     pub fn maintenance(&self) -> Option<tessera::diagnostics::Maintenance> {
-        if let Self::T(e, _) = self {
-            Some(tessera::diagnostics::maintenance(e))
-        } else {
-            None
-        }
+        self.engine().map(tessera::diagnostics::maintenance)
     }
     /// Writes and clears `b`.
     pub fn write(&self, b: &mut Batch) {
@@ -276,6 +287,7 @@ impl Store {
             Self::T(e, _) => {
                 e.write(&b.t).unwrap();
             }
+            #[cfg(rocksdb)]
             Self::R(p) => unsafe { tb_write(*p, b.r.as_ptr(), b.r.len()) },
         }
         b.clear();
@@ -286,19 +298,21 @@ impl Store {
             Self::T(e, _) => {
                 e.write_each(&b.t).unwrap();
             }
+            #[cfg(rocksdb)]
             Self::R(p) => unsafe { tb_write(*p, b.r.as_ptr(), b.r.len()) },
         }
         b.clear();
     }
     /// Ingests sorted unique records, through `file` for RocksDB. Tessera
     /// builds a large batch of ascending keys into runs directly.
-    pub fn ingest(&self, b: &mut Batch, file: &str) {
+    pub fn ingest(&self, b: &mut Batch, _file: &str) {
         match self {
             Self::T(e, _) => {
                 e.write(&b.t).unwrap();
             }
+            #[cfg(rocksdb)]
             Self::R(p) => {
-                let f = CString::new(file).unwrap();
+                let f = CString::new(_file).unwrap();
                 unsafe { tb_ingest(*p, f.as_ptr(), b.r.as_ptr(), b.r.len()) }
             }
         }
@@ -307,6 +321,7 @@ impl Store {
     pub fn get<R>(&self, k: &[u8], r: &mut Reader, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
         match self {
             Self::T(_, ks) => f(r.t.as_mut().unwrap().get(ks, k).unwrap()),
+            #[cfg(rocksdb)]
             Self::R(p) => {
                 let (mut v, mut n) = (std::ptr::null(), 0);
                 let found = unsafe { tb_get(*p, r.r, k.as_ptr(), k.len(), &mut v, &mut n) };
@@ -317,7 +332,7 @@ impl Store {
     pub fn multi_get<K: AsRef<[u8]>, F: FnMut(usize, Option<&[u8]>)>(
         &self,
         keys: &[K],
-        sorted: bool,
+        _sorted: bool,
         r: &mut Reader,
         mut f: F,
     ) {
@@ -334,6 +349,7 @@ impl Store {
                     f(i, *v)
                 }
             }
+            #[cfg(rocksdb)]
             Self::R(p) => {
                 unsafe extern "C" fn cb<F: FnMut(usize, Option<&[u8]>)>(
                     ctx: *mut c_void,
@@ -359,7 +375,7 @@ impl Store {
                         r.keys.as_ptr(),
                         kl,
                         keys.len(),
-                        sorted as i32,
+                        _sorted as i32,
                         ctx,
                         cb::<F>,
                     )
@@ -375,6 +391,7 @@ impl Store {
                     f(k, v)
                 }
             }
+            #[cfg(rocksdb)]
             Self::R(p) => {
                 unsafe extern "C" fn cb<F: FnMut(&[u8], &[u8])>(
                     ctx: *mut c_void,
@@ -398,7 +415,7 @@ impl Store {
     }
     /// Waits for frozen tables and ordinary compaction without rotating active.
     pub fn drain_frozen(&self) {
-        let Self::T(e, _) = self else {
+        let Some(e) = self.engine() else {
             self.drain();
             return;
         };
@@ -426,12 +443,13 @@ impl Store {
                     "compaction failed: {s:?}"
                 );
             }
+            #[cfg(rocksdb)]
             Self::R(p) => unsafe { tb_drain(*p) },
         }
     }
     pub fn emit_memtables(&self, phase: &str, out: &super::Out) {
         if std::env::var_os("TESSERA_BENCH_STRIPE_DIAG").is_some()
-            && let Self::T(engine, _) = self
+            && let Some(engine) = self.engine()
         {
             memtable_metrics(phase, out, engine.engine_stats());
         }
@@ -442,7 +460,7 @@ impl Store {
             return;
         }
         let live_keys = live_keys();
-        if let Self::T(engine, _) = self {
+        if let Some(engine) = self.engine() {
             let stripes = tessera::diagnostics::stripes(engine);
             let stats = engine.engine_stats();
             let bottom = stripes.len().saturating_sub(1);
@@ -504,11 +522,12 @@ impl Store {
                 let s = e.engine_stats();
                 Some((s.run_bytes + s.held_bytes) as u64)
             }
+            #[cfg(rocksdb)]
             Self::R(_) => None,
         }
     }
     pub fn pool_stats(&self) -> Option<(usize, usize, usize)> {
-        if let Self::T(e, _) = self {
+        if let Some(e) = self.engine() {
             let s = e.engine_stats();
             Some((
                 s.pool_reserve_bytes,
@@ -527,6 +546,7 @@ impl Store {
                 let b = e.background_status();
                 [s.flushed_bytes, b.output_bytes, s.run_bytes as u64]
             }
+            #[cfg(rocksdb)]
             Self::R(p) => {
                 let mut a = [0; 5];
                 unsafe { tb_stats(*p, a.as_mut_ptr()) };

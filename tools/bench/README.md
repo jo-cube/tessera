@@ -1,34 +1,22 @@
-# macOS comparison harness
+# Benchmarks
 
-This macOS-specific tool compares Tessera with RocksDB using APFS RAM disks,
-Mach memory counters, Homebrew libraries and a C++ adapter. It measures load,
-updates, point reads, multi-get, scans, reader and writer scaling and sorted
-bulk loading. It also checks sampled reads and scans against an input oracle.
-
-## Build and run
-
-Install Homebrew LZ4 and Zstandard. Build RocksDB 11.13.2 from tag `v11.13.2`
-with `make static_lib DEBUG_LEVEL=0 PORTABLE=1 USE_RTTI=1` and place its source
-and static library in `~/.cache/tessera-bench/rocksdb-11.13.2/`.
-
-Build without running measurements:
+Use `tools/bench/run.sh` to build just the selected binaries. The synthetic
+suite uses macOS process counters. Operation-log replay also runs on Linux.
+Both default to Tessera. For a short run on macOS use
 
 ```sh
-ROCKSDB_DIR="$HOME/.cache/tessera-bench/rocksdb-11.13.2" \
-  cargo build --locked --release --manifest-path tools/bench/Cargo.toml
+TESSERA_BENCH_SCALE=128 tools/bench/run.sh --dataset C --case load,reads,scan
 ```
 
-`tools/bench/run.sh` builds and runs the regular suite. It creates a 4 GiB
-APFS RAM disk at `/Volumes/tessbench` and detaches it on exit. Results go to
-`target/bench/<date>-<sha>/`, which git ignores: `results.csv`, `summary.md`,
-`environment.txt` and RocksDB OPTIONS files. Filtered runs include a time
-suffix. `environment.txt` records the host's hardware and toolchain; keep it
-local and out of commits.
+Results go in a fresh folder under `target/bench/` or the directory named
+by `TESSERA_BENCH_OUT`. Keep environment files local.
 
-```sh
-tools/bench/run.sh --dataset B --engine tessera,r-small --case update
-TESSERA_BENCH_SCALE=32 tools/bench/run.sh --engine tessera
-```
+Only comparisons require Homebrew LZ4 and Zstandard, plus RocksDB 11.13.2
+built with `make static_lib DEBUG_LEVEL=0 PORTABLE=1 USE_RTTI=1` under
+`~/.cache/tessera-bench/rocksdb-11.13.2/`. On macOS select
+`--engine tessera,r-small,r-large` or, for replay, `--engine tessera,rocksdb`.
+The wrapper mounts a temporary APFS RAM disk at `/Volumes/tessbench` for
+RocksDB and detaches it on exit.
 
 Cases are `load,update,reads,scan,bulk` (default) and `reader_scale,writer_scale,zipf,items`
 by request. Read cases load and update first. Datasets are `A,B` by default,

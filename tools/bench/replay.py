@@ -119,7 +119,7 @@ def main():
         options="Options::default except memory_limit; actual options in child CSV",
         instrument_sha256={str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
                            for p in [Path(__file__).resolve(), root / "tools/bench/replay/replay.rs",
-                                     root / "tools/bench/replay/main.rs", root / "tools/bench/replay/Cargo.lock",
+                                     root / "tools/bench/replay/main.rs", root / "tools/bench/Cargo.lock",
                                      root / "tools/bench/src/replay.rs", root / "tools/bench/native.cc"]},
     ), indent=2) + "\n")
     failures = 0

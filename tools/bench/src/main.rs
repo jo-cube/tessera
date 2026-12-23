@@ -3,6 +3,7 @@
 //! Results and oracle checks share deterministic inputs; see README.md.
 mod data;
 mod items;
+#[cfg(rocksdb)]
 mod replay;
 mod scaling;
 mod store;
@@ -36,6 +37,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("all") => all(&args[2], &Filter::parse(&args[3..])),
+        #[cfg(rocksdb)]
         Some("replay") => replay::run(&args[2..]),
         Some("case") => case(
             args[2].chars().next().unwrap(),
@@ -62,6 +64,7 @@ fn live_heap() -> u64 {
 }
 
 /// RSS, live native heap and physical footprint, in bytes.
+#[cfg(rocksdb)]
 fn memory_now() -> (u64, u64, u64) {
     (rss(), live_heap(), footprint())
 }
@@ -119,7 +122,7 @@ impl MemoryReference {
         };
         out.emit(case, "stored_bytes_state", state);
         store.emit_stripes(case, || live_keys, out);
-        let Store::T(engine, _) = store else {
+        let Some(engine) = store.engine() else {
             return;
         };
         let Some(delay) = sample_duration("TESSERA_BENCH_QUIET_MS") else {
@@ -161,7 +164,7 @@ impl MemoryReference {
     }
 
     pub(crate) fn report(&self, store: &Store, out: &Out, case: &str, live: usize) {
-        let disk = if matches!(store, Store::R(_)) {
+        let disk = if store.engine().is_none() {
             disk_used().saturating_sub(self.disk)
         } else {
             0
@@ -253,7 +256,7 @@ fn wait_quiet(
 }
 
 fn disk_used() -> u64 {
-    if std::env::var_os("TESSERA_BENCH_NO_DISK").is_some() {
+    if !cfg!(rocksdb) {
         return 0;
     }
     let p = std::ffi::CString::new(MOUNT).unwrap();
@@ -419,7 +422,7 @@ impl Filter {
     fn parse(args: &[String]) -> Self {
         let mut f = Self {
             datasets: "A,B".into(),
-            engines: ENGINES.join(","),
+            engines: "tessera".into(),
             cases: CASES.into(),
         };
         for pair in args.chunks(2) {
@@ -438,6 +441,10 @@ impl Filter {
         assert!(
             f.engines.split(',').all(|e| ENGINES.contains(&e)),
             "unknown engine"
+        );
+        assert!(
+            cfg!(rocksdb) || f.engines == "tessera",
+            "select RocksDB via run.sh"
         );
         for c in f.cases.split(',') {
             assert!(
@@ -460,16 +467,15 @@ fn all(outdir: &str, filter: &Filter) {
     writeln!(csv, "dataset,engine,case,metric,value").unwrap();
     let mut rows: Vec<[String; 5]> = Vec::new();
     let mut failed = false;
-    let engines = &ENGINES;
+    let engines: Vec<_> = ENGINES
+        .into_iter()
+        .filter(|e| wants(&filter.engines, e))
+        .collect();
     for ds in ["A", "B", "C"]
         .into_iter()
         .filter(|d| wants(&filter.datasets, d))
     {
-        for engine in engines
-            .iter()
-            .copied()
-            .filter(|e| wants(&filter.engines, e))
-        {
+        for &engine in &engines {
             // Items has its own data and heap baseline. Its dataset is only a label.
             let regular = filter
                 .cases
@@ -534,18 +540,18 @@ fn all(outdir: &str, filter: &Filter) {
     writeln!(csv, "all,all,run,wall_s,{total:.1}").unwrap();
     fs::write(
         format!("{outdir}/summary.md"),
-        summary(&rows, total, engines),
+        summary(&rows, total, &engines),
     )
     .unwrap();
     eprintln!("total {total:.1} s; results in {outdir}");
     assert!(!failed, "benchmark child failed; see {outdir}/results.csv");
 }
 
-fn summary(rows: &[[String; 5]], total: f64, engines: &[&str; 3]) -> String {
-    let mut s = format!(
-        "# Tessera vs RocksDB {}\n\nTotal runtime {total:.0} s.\n",
-        store::rocksdb_version()
-    );
+fn summary(rows: &[[String; 5]], total: f64, engines: &[&str]) -> String {
+    let mut s = String::from("# Benchmark");
+    #[cfg(rocksdb)]
+    let _ = write!(s, " with RocksDB {}", store::rocksdb_version());
+    let _ = writeln!(s, "\n\nTotal runtime {total:.1} s.");
     for ds in ["A", "B", "C"] {
         let mut order = Vec::new();
         let mut cells = HashMap::new();
@@ -566,7 +572,7 @@ fn summary(rows: &[[String; 5]], total: f64, engines: &[&str; 3]) -> String {
             s,
             "\n## Dataset {ds}\n\n| case | metric | {} |\n|---|---|{}\n",
             engines.join(" | "),
-            "---|".repeat(3)
+            "---|".repeat(engines.len())
         );
         for key in order {
             let v: Vec<&str> = engines
