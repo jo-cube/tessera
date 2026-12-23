@@ -163,8 +163,18 @@ impl BlockBuilder {
         Ok(())
     }
 
+    /// Size reserved for the next record if it starts a block.
+    pub(crate) fn single_len(key: &[u8], seq: u64, value: Value<'_>) -> usize {
+        Shape::default().with(0, key.len(), seq, value).len()
+    }
+
     pub(crate) fn project(&self, key: &[u8], seq: u64, value: Value<'_>) -> Projection {
-        self.project_with_common(key, seq, value, common_prefix_len(&self.last_key, key))
+        let common = if self.is_empty() {
+            0
+        } else {
+            common_prefix_len(&self.last_key, key)
+        };
+        self.project_with_common(key, seq, value, common)
     }
     pub(crate) fn project_with_common(
         &self,
@@ -178,13 +188,11 @@ impl BlockBuilder {
         } else {
             common
         };
+        let shape = self.shape.with(shared, key.len() - shared, seq, value);
         Projection {
             shared,
-            after: self
-                .shape
-                .with(shared, key.len() - shared, seq, value)
-                .len(),
-            single: Shape::default().with(0, key.len(), seq, value).len(),
+            shape,
+            after: shape.len(),
         }
     }
     pub(crate) fn append(
@@ -209,7 +217,7 @@ impl BlockBuilder {
             Value::Tombstone => 0u32,
             Value::Bytes(v) => v.len() as u32 + 1,
         };
-        self.shape = self.shape.with(p.shared, key.len() - p.shared, seq, value);
+        self.shape = p.shape;
         self.entries.push(Entry {
             shared: p.shared as u32,
             suffix: (key.len() - p.shared) as u32,
@@ -550,20 +558,12 @@ impl BlockBuilder {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+/// The next shape can be committed without recomputing record lengths
+/// as long as the open block has not changed.
 pub(crate) struct Projection {
     shared: usize,
+    shape: Shape,
     pub after: usize,
-    pub single: usize,
-}
-impl Projection {
-    pub(crate) fn in_new_block(self) -> Self {
-        Self {
-            shared: 0,
-            after: self.single,
-            single: self.single,
-        }
-    }
 }
 
 /// Why a record was rejected by [`BlockBuilder::check`] or [`BlockBuilder::append`].

@@ -290,9 +290,6 @@ impl<'d> RunBuilder<'d> {
         ) {
             return Err(BuildError::RunFull);
         }
-        // The record's lengths, computed once and kept while the open block
-        // is unchanged.
-        let mut projection = self.block.project_with_common(key, seq, value, common);
         // Bound the complete serialized run, including the open block,
         // before accepting a record. No truncating offset casts can follow.
         // Flag changes can expand existing metadata; the per-record allowance
@@ -304,18 +301,21 @@ impl<'d> RunBuilder<'d> {
             .saturating_add(self.keys.len());
         if !run_has_room(
             stored,
-            self.block.encoded_len().saturating_add(projection.single),
+            self.block
+                .encoded_len()
+                .saturating_add(BlockBuilder::single_len(key, seq, value)),
             buffered_records + 1,
             buffered_keys.saturating_add(key.len() + 2),
         ) {
             return Err(BuildError::RunFull);
         }
+        let mut projection = self.block.project_with_common(key, seq, value, common);
         if !self.block.is_empty() && self.cuts_before(key, value, projection.after) {
             self.flush_open_block(true);
             projection = self.block.project_with_common(key, seq, value, common);
             if !self.block.is_empty() && self.cuts_before(key, value, projection.after) {
                 self.emit_open_block(true);
-                projection = projection.in_new_block();
+                projection = self.block.project_with_common(key, seq, value, 0);
             }
         }
         if self.block.is_empty() {
@@ -603,7 +603,7 @@ impl<'d> RunBuilder<'d> {
             let mut p = self.block.project(record.key, record.seq, record.value);
             if !self.block.is_empty() && self.cuts_before(record.key, record.value, p.after) {
                 self.emit_open_block(true);
-                p = p.in_new_block();
+                p = self.block.project(record.key, record.seq, record.value);
             }
             if !first_record && self.block.is_empty() {
                 self.shorten_index(record.key);
