@@ -316,8 +316,7 @@ impl Output {
 /// A key-only merge of one span, in sorted files of about `target` raw
 /// bytes. A file is the unit in which keys and values are freed, so narrow
 /// files let a later job give memory back as it goes. The caller knows
-/// which unselected inputs
-/// may still contain a deleted key.
+/// which unselected inputs may still contain a deleted key.
 pub(crate) fn merge(
     pool: &ChunkPool,
     inputs: &[Stream],
@@ -378,12 +377,14 @@ pub(crate) fn split_full<T>(
     while heads.next()?.is_some() {
         count += 1;
     }
+    drop(heads);
     let middle = split_middle(count)?;
     let mut heads = Heads::new(inputs, span)?;
     for _ in 0..middle {
         heads.next()?;
     }
     let mid = heads.next()?.unwrap().0.to_vec();
+    drop(heads);
     let mut left = split_full(
         inputs,
         Span {
@@ -438,7 +439,6 @@ struct Heads<'a> {
     prefixes: Vec<u64>,
     /// `tree[0]` is the winning slot; `tree[1..k]` holds each internal node's loser.
     tree: Vec<u32>,
-    k: usize,
     runs: &'a [Stream],
     end: Option<&'a [u8]>,
     end_head: u64,
@@ -448,26 +448,24 @@ struct Heads<'a> {
 }
 impl<'a> Heads<'a> {
     fn new(runs: &'a [Stream], span: Span<'a>) -> Result<Self, Error> {
-        let mut live = Vec::with_capacity(runs.len());
+        let mut active = Vec::with_capacity(runs.len().clamp(1, 4));
         for input in 0..runs.len() {
-            if input == 0 || !continued(runs, input - 1) {
-                live.extend(Head::open(runs, input, span.lo)?);
+            if (input == 0 || !continued(runs, input - 1))
+                && let Some(head) = Head::open(runs, input, span.lo)?
+            {
+                active.push(Some(head));
             }
         }
-        let k = live.len().max(1).next_power_of_two();
-        let mut active: Vec<Option<Head<'a>>> = Vec::with_capacity(k);
-        let mut prefixes = Vec::with_capacity(k);
-        for head in live {
-            prefixes.push(head.cursor.key.head());
-            active.push(Some(head));
-        }
+        let k = active.len().next_power_of_two();
         active.resize_with(k, || None);
-        prefixes.resize(k, u64::MAX);
+        let prefixes = active
+            .iter()
+            .map(|head| head.as_ref().map_or(u64::MAX, |h| h.cursor.key.head()))
+            .collect();
         let mut heads = Self {
             active,
             prefixes,
             tree: vec![0; k],
-            k,
             runs,
             end: span.hi,
             end_head: span.hi.map_or(u64::MAX, key_head),
@@ -545,10 +543,10 @@ impl<'a> Heads<'a> {
                 self.active[w] = None;
             }
         }
-        if self.k > 1 {
+        if self.tree.len() > 1 {
             let mut winner = w as u32;
             let mut wp = self.prefixes[w];
-            let mut node = (w + self.k) >> 1;
+            let mut node = (w + self.tree.len()) >> 1;
             while node > 0 {
                 let challenger = self.tree[node];
                 let cp = self.prefixes[challenger as usize];

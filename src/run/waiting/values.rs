@@ -584,43 +584,21 @@ impl Decoder {
             Some(existing) => existing.resize(bytes),
             None => *charge = Some(pool.ledger().charge(Account::BuildWorkspace, bytes)),
         }
-        self.reset();
-        self.loads = 0;
-        let cache = self.cache.get_or_insert_with(Cache::default);
-        if cache.pages.len() > limit {
-            cache.pages.truncate(limit);
-            cache.pages.shrink_to_fit();
-        }
-        for page in &mut cache.pages {
-            page.id = (0, u32::MAX);
-            page.len = 0;
-        }
-        cache.slots.clear();
-        cache.run_offsets.clear();
+        let cache = self.begin(limit);
         cache.run_offsets.reserve(inputs.len());
         let mut off = 0usize;
         for r in inputs {
             cache.run_offsets.push(off);
             off += r.sources.len();
         }
-        cache.direct.clear();
         cache.direct.resize(total_sources, EMPTY_SLOT);
-        cache.next = 0;
-        cache.limit = limit;
     }
     /// Releases cached page buffers when a worker goes idle or leaves gathers.
     pub(super) fn release_cache(&mut self, charge: &mut Option<Charge>) {
         self.reset();
         self.raw = Vec::new();
         self.raw_len = 0;
-        if let Some(cache) = &mut self.cache {
-            cache.pages = Vec::new();
-            cache.slots = HashMap::new();
-            cache.run_offsets = Vec::new();
-            cache.direct = Vec::new();
-            cache.next = 0;
-            cache.limit = 0;
-        }
+        self.cache = None;
         *charge = None;
     }
     #[cfg(test)]
@@ -632,10 +610,18 @@ impl Decoder {
     /// Source addresses identify pages only within one pinned picture.
     /// Keep the page buffers, but forget every address before reuse.
     pub(super) fn begin_scan(&mut self) {
+        self.begin(SCAN_PAGES);
+    }
+
+    fn begin(&mut self, limit: usize) -> &mut Cache {
         self.reset();
         self.loads = 0;
         let cache = self.cache.get_or_insert_with(Cache::default);
-        cache.limit = SCAN_PAGES;
+        if cache.pages.len() > limit {
+            cache.pages.truncate(limit);
+            cache.pages.shrink_to_fit();
+        }
+        cache.limit = limit;
         cache.slots.clear();
         cache.run_offsets.clear();
         cache.direct.clear();
@@ -644,6 +630,7 @@ impl Decoder {
             page.len = 0;
         }
         cache.next = 0;
+        cache
     }
     pub(super) fn retained_bytes(&self) -> usize {
         self.capacity()
