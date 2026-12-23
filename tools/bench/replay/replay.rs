@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Barrier, mpsc};
 use std::time::{Duration, Instant};
 use tessera::diagnostics::{self, EngineDiagnostics, ReaderDiagnostics};
-use tessera::{Compression, Engine, Options, PartitionKey};
+use tessera::{Engine, Options, PartitionKey};
 
 const GET_SAMPLE_CAP: usize = 100_000;
 const SCAN_SAMPLE_CAP: usize = 20_000;
@@ -282,31 +282,6 @@ fn phys_footprint_bytes() -> Option<u64> {
     None
 }
 
-/// With `TESSERA_BENCH_REPLAY_VMMAP` set on macOS, prints the process's
-/// `vmmap --summary` (malloc zones) and `footprint -f bytes` (physical
-/// footprint by category, exact), each line prefixed with `vmmap,<point>,`
-/// or `footprint,<point>,`.
-fn vmmap(point: &str) {
-    if std::env::var_os("TESSERA_BENCH_REPLAY_VMMAP").is_none() {
-        return;
-    }
-    let out = std::process::Command::new("vmmap")
-        .args(["--summary", &std::process::id().to_string()])
-        .output()
-        .expect("vmmap");
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        println!("vmmap,{point},{line}");
-    }
-    // The same footprint in exact bytes, per memory category.
-    let out = std::process::Command::new("footprint")
-        .args(["-f", "bytes", "-p", &std::process::id().to_string()])
-        .output()
-        .expect("footprint");
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        println!("footprint,{point},{line}");
-    }
-}
-
 #[repr(align(128))]
 struct Progress(AtomicU64);
 fn metric(name: &str, value: impl std::fmt::Display) {
@@ -368,16 +343,11 @@ fn stripe_row(l: &diagnostics::StripeMemory) -> String {
 
 pub fn run() {
     let args: Vec<_> = std::env::args().collect();
-    if args.get(1).is_some_and(|a| a == "delete-probe") {
-        delete_probe();
-        return;
-    }
-    // Prepared raw path, writers, limit bytes (0=off), scale, oracle, rule, names...
-    let data = std::fs::read(&args[1]).unwrap();
-    // A staged input on a RAM disk would otherwise stay in memory twice.
-    if std::env::var_os("TESSERA_BENCH_REPLAY_UNLINK").is_some() {
-        std::fs::remove_file(&args[1]).unwrap();
-    }
+    let mut data = vec![0; args[1].parse().unwrap()];
+    let mut input = std::io::stdin().lock();
+    input.read_exact(&mut data).expect("truncated oplog");
+    assert_eq!(input.read(&mut [0]).unwrap(), 0, "oplog grew");
+    drop(input);
     let threads: usize = args[2].parse().unwrap();
     assert!(threads > 0);
     let limit: usize = args[3].parse().unwrap();
@@ -412,7 +382,6 @@ pub fn run() {
     let base_rss = rss();
     let base_footprint = phys_footprint_bytes();
     let base_cpu = cpu_seconds();
-    vmmap("base");
     let mut options = Options::default();
     options.memory_limit = (limit > 0).then_some(limit);
     options.partition_key = rule;
@@ -889,7 +858,6 @@ fn footprint(
         metric("footprint", now_fp.saturating_sub(base_fp));
         metric("total_ram_bytes", now_fp.saturating_sub(base_fp));
     }
-    vmmap("settled");
     let s = engine.engine_stats();
     for (name, value) in [
         ("held", s.held_bytes),
@@ -1271,35 +1239,4 @@ fn dump(engine: &Engine, spaces: &[tessera::Keyspace], folder: &str) {
             }
         }
     }
-}
-
-fn delete_probe() {
-    let mut options = Options::default();
-    options.memory_limit = Some(2 << 20);
-    options.compression = Compression::Uncompressed;
-    let engine = Engine::in_memory(options).unwrap();
-    let ks = engine.keyspace("probe").unwrap();
-    let value = vec![42; 64 << 10];
-    for key in 0..10000u64 {
-        if let Err(error) = ks.put(&key.to_be_bytes(), &value) {
-            println!("probe,put_error,{:?}", error.kind());
-            metric("probe_charged", engine.engine_stats().used);
-            println!(
-                "probe,delete,{:?}",
-                ks.delete(&0u64.to_be_bytes()).map_err(|e| e.kind())
-            );
-            metric(
-                "probe_key_present",
-                u8::from(
-                    engine
-                        .reader()
-                        .get(&ks, &0u64.to_be_bytes())
-                        .unwrap()
-                        .is_some(),
-                ),
-            );
-            return;
-        }
-    }
-    panic!("probe failed to reach limit");
 }

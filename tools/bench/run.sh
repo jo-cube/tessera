@@ -5,7 +5,7 @@
 set -euo pipefail
 if [[ "${1:-}" == --help ]]; then
   echo 'usage: run.sh [--dataset A,B,C] [--engine tessera,r-small,r-large] [--case CASE,...]'
-  echo 'replay: run.sh --case replay --oplog PATH [--oracle] [--threads 1,4] [--reps 3]'
+  echo 'replay: run.sh --case replay --oplog PATH [--oracle] [--threads 1,4] [--reps 1]'
   exit 0
 fi
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -38,7 +38,6 @@ if [[ "$engines" != tessera ]]; then
   dev=$(hdiutil attach -nomount ram://$((disk_gib * 2097152)) | awk '{print $1}')
   trap 'hdiutil detach "$dev" >/dev/null || hdiutil detach -force "$dev" >/dev/null' EXIT
   diskutil erasevolume APFS tessbench "$dev" >/dev/null
-  export TESSERA_BENCH_STAGE=/Volumes/tessbench
 fi
 if [[ "$replay" == 1 ]]; then
   python3 "$root/tools/bench/replay.py" "$@"

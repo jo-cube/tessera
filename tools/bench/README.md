@@ -34,7 +34,7 @@ TESSERA_BENCH_OPLOG="$OPLOG" tools/bench/run.sh --case replay --oracle
 tools/bench/run.sh --case replay --oplog "$OPLOG" --threads 1,4 \
   --partition plain,partitioned --memory off,tight --reps 3 --rules "$RULES"
 TESSERA_BENCH_SCALE=32 tools/bench/run.sh --case replay --oplog "$OPLOG" \
-  --memory off --reps 1 --oracle --delete-probe
+  --memory off --reps 1 --oracle
 ```
 
 The input is a zstd-compressed version-1 `TSOPLOG1` operation log: an 8-byte
@@ -48,7 +48,8 @@ workload, variant and keyspace names. Timestamps are metadata: replay is
 closed-loop and does not reproduce original pacing or cross-key transactions.
 
 Repeat `--oplog` to run several workloads. Each is decompressed and hashed
-before measurement. A fixed FNV-1a hash of keyspace and key assigns every
+once to identify the input. Each child then reads a fresh decompression
+stream directly into one buffer before timing. No raw file is staged. A fixed FNV-1a hash of keyspace and key assigns every
 operation for a key to one writer; its complete history stays in file order.
 Different keys may run ahead independently, including across time windows.
 The decompressed log and operation queues stay in RAM; the oracle adds a
@@ -71,10 +72,10 @@ prefix can concentrate work. See [configuration](#configuration) for replay over
 For each partition configuration, tight first calibrates with one unlimited
 writer, then fixes `memory_limit` to ceil(1.5 × drained stored bytes), with
 the public minimum of 2 MiB. Refusals remain failed cells; limits never rise
-in response. Default cells use 1/4 writers, both partition and memory modes,
-and three replicates in alternating forward/reverse cell order. Calibration
+in response. The default is one plain, unlimited writer for one pass.
+Additional replicates alternate forward and reverse order. Calibration
 is excluded from replicate statistics. `--timeout` bounds each child (seconds).
-`TESSERA_BENCH_REPLAY_LIMIT` fixes the tight limit in bytes after calibration;
+`TESSERA_BENCH_REPLAY_LIMIT` fixes the tight limit in bytes without calibration;
 use the same value on both sides when comparing builds at a fixed budget.
 The limit also affects the engine's automatic partition count; see the
 [engine options](../../docs/options.md). Compare both the rules and the limit.
@@ -106,7 +107,7 @@ can publish between observations. Check `drained`, `pending_folds` and
 training attempts that compared a candidate, and those that adopted it, up to
 that point.
 
-Use `--reference-binary` to interleave a second Tessera replay executable. With
+With
 `TESSERA_BENCH_REPLAY_READS=1`, `TESSERA_BENCH_REPLAY_SHORT_SCANS=1` probes
 points and ten-record range scans. `TESSERA_BENCH_REPLAY_STEADY=1` repeats
 these probes beside replacements of sampled live values at a fixed offered
@@ -122,8 +123,6 @@ engine through settlement; the one-second samples are also retained. Diagnostics
 traffic; state sampling takes engine locks. Wait counters measure summed
 writer waits, not total admission time or time spent in each admission state.
 Do not add overlapping waits or interpret lock acquisition time as hold time.
-`--delete-probe` separately fills a minimal admission budget with live data
-and records whether deleting an existing key succeeds at refusal.
 `results.csv` also exports non-calibration metrics in the regular A/B format,
 with the input hash in the dataset identity. With `ab.py`, pass replay
 `--reps 1` after `--` and let the outer harness interleave the replicates.
@@ -135,12 +134,7 @@ before the engine opened), the engine's accounting (`held`, `memtable`,
 frames, dictionaries, index, filters, footer, physical metadata, blocks)
 and the live logical data from a full scan (`live_keys`, `live_key_bytes`,
 `live_value_bytes`). The one-second series adds memtable, held and RSS
-columns. On macOS, `TESSERA_BENCH_REPLAY_VMMAP=1` also prints the
-process's `vmmap --summary` before the engine opens and at the settled point
-(`vmmap,base,...` and `vmmap,settled,...` lines): each malloc zone's
-resident, dirty, allocated and fragmented bytes, rounded by `vmmap`; and
-`footprint -f bytes` (`footprint,...` lines): the physical footprint by
-category in exact bytes.
+columns.
 
 `phase_stripe` lines give the same split at each of the points above, and
 `space` lines the live keys, key bytes and value bytes of each keyspace.
@@ -165,14 +159,11 @@ These variables add measurements that need no clock:
   key order as separate files: values, keys, front-coded keys, their lengths
   and, for fixed widths, values by byte position. Compress them whole for a
   floor. They are uncompressed, so point it at a RAM disk.
-- `TESSERA_BENCH_REPLAY_UNLINK=1` deletes the staged oplog once it is in
-  memory. Use it with one cell per workload.
 
 `--engine rocksdb` (or `tessera,rocksdb`) replays the same oplog into
 RocksDB through the regular harness's adapter, so it needs the RocksDB build
 above and runs on a RAM disk, which `run.sh` attaches (4 GiB, or
-`TESSERA_BENCH_DISK_GIB`); the decompressed oplog is staged there too, as it
-is for any replay given `TESSERA_BENCH_DISK_GIB`. RocksDB runs one writer
+`TESSERA_BENCH_DISK_GIB`). RocksDB runs one writer
 without a limit and with one column family per keyspace, using
 Zstandard at strength 3 throughout with a trained
 dictionary (`TESSERA_BENCH_ROCKS_DICT`, default 64 KiB), 10-bit Bloom

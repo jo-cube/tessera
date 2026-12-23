@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Portable oplog staging and interleaved, process-isolated replay matrix."""
+"""Portable process-isolated replay matrix."""
 import argparse
 import csv
 import hashlib
@@ -10,7 +10,7 @@ import shutil
 from pathlib import Path
 import struct
 import subprocess
-import tempfile
+from contextlib import contextmanager
 import time
 
 
@@ -23,8 +23,41 @@ SCAN_SPECS = {
 }
 
 
-def run(binary, raw, header, out, label, threads, limit, scale, rule, oracle, timeout, engine="tessera"):
-    command = [str(binary), str(raw), str(threads), str(limit), str(scale), str(int(oracle)), rule,
+@contextmanager
+def decompress(path):
+    with subprocess.Popen(["zstd", "-dc", "--long=27", "--", str(path)],
+                          stdout=subprocess.PIPE) as source, source.stdout as stream:
+        yield stream
+    if source.returncode:
+        raise ValueError(f"cannot decompress {path}")
+
+
+def identify(path):
+    digest = hashlib.sha256()
+    with decompress(path) as stream:
+        prefix = stream.read(12)
+        if len(prefix) != 12 or prefix[:8] != b"TSOPLOG1":
+            raise ValueError("bad oplog magic")
+        size, = struct.unpack("<I", prefix[8:])
+        if size > 1 << 20:
+            raise ValueError("oplog header too large")
+        encoded = stream.read(size)
+        header = json.loads(encoded)
+        names = header["keyspaces"]
+        if (header["format"] != "tessera-oplog" or header["version"] != 1
+                or not 0 < len(names) <= 256 or len(set(names)) != len(names)):
+            raise ValueError("unsupported oplog header")
+        digest.update(prefix + encoded)
+        raw_bytes = 12 + size
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+            raw_bytes += len(block)
+    return dict(file=path.name, sha256=digest.hexdigest(), raw_bytes=raw_bytes, header=header)
+
+
+def run(binary, path, identity, out, label, threads, limit, scale, rule, oracle, timeout, engine="tessera"):
+    header = identity["header"]
+    command = [str(binary), str(identity["raw_bytes"]), str(threads), str(limit), str(scale), str(int(oracle)), rule,
                *header["keyspaces"]]
     env = dict(os.environ)
     if os.environ.get("TESSERA_BENCH_REPLAY_READS") and "TESSERA_BENCH_REPLAY_SCAN_SPEC" not in os.environ:
@@ -39,10 +72,14 @@ def run(binary, raw, header, out, label, threads, limit, scale, rule, oracle, ti
     status = "ok"
     with (out / f"{label}.csv").open("w") as log:
         try:
-            child = subprocess.run(command, stdout=log, stderr=subprocess.PIPE, timeout=timeout, env=env)
+            with decompress(path) as stream:
+                child = subprocess.run(command, stdin=stream, stdout=log, stderr=subprocess.PIPE,
+                                       timeout=timeout, env=env)
             if child.returncode:
                 status = f"exit:{child.returncode}"
             (out / f"{label}.stderr").write_bytes(child.stderr)
+        except ValueError as error:
+            status = str(error)
         except subprocess.TimeoutExpired as error:
             status = "timeout"
             (out / f"{label}.stderr").write_bytes(error.stderr or b"")
@@ -52,7 +89,9 @@ def run(binary, raw, header, out, label, threads, limit, scale, rule, oracle, ti
     for line in (out / f"{label}.csv").read_text().splitlines():
         if line.startswith("metric,"):
             _, name, value = line.split(",")
-            metrics[name] = float(value)
+            metrics[name] = int(value) if value.isdecimal() else float(value)
+    if status == "ok" and not metrics.get("ops"):
+        status = "empty"
     if metrics.get("errors", 0):
         status = "refused"
     if oracle and engine == "tessera" and status == "ok" and metrics.get("oracle_pass") != 1:
@@ -68,32 +107,30 @@ def run(binary, raw, header, out, label, threads, limit, scale, rule, oracle, ti
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--oplog", action="append", type=Path, default=[])
-    parser.add_argument("--threads", default="1,4")
-    parser.add_argument("--memory", default="off,tight")
-    parser.add_argument("--partition", default="plain,partitioned")
-    parser.add_argument("--reps", type=int, default=3)
+    parser.add_argument("--threads", default="1")
+    parser.add_argument("--memory", default="off")
+    parser.add_argument("--partition", default="plain")
+    parser.add_argument("--reps", type=int, default=1)
     parser.add_argument("--rules", type=Path, help="JSON: workload -> whole/prefix:N/until:BYTE")
     parser.add_argument("--oracle", action="store_true")
-    parser.add_argument("--reference-binary", type=Path,
-                        help="also replay with an earlier Tessera binary")
     parser.add_argument("--timeout", type=float, default=1800)
-    parser.add_argument("--delete-probe", action="store_true")
     # Accept the regular harness selection flags only when selecting this case.
     parser.add_argument("--case", choices=["replay"], default="replay")
     parser.add_argument("--engine", default="tessera", help="tessera,rocksdb")
     args = parser.parse_args()
-    if args.reference_binary:
-        args.reference_binary = args.reference_binary.resolve(strict=True)
     engines = args.engine.split(",")
     if set(engines) - {"tessera", "rocksdb"}:
         parser.error("engine is tessera,rocksdb")
     if not args.oplog and os.environ.get("TESSERA_BENCH_OPLOG"):
         args.oplog = [Path(os.environ["TESSERA_BENCH_OPLOG"])]
-    if not args.oplog and not args.delete_probe:
+    if not args.oplog:
         parser.error("set TESSERA_BENCH_OPLOG or pass --oplog (repeatable)")
     threads = [int(t) for t in args.threads.split(",")]
     memories = args.memory.split(",")
     partitions = args.partition.split(",")
+    for values in (threads, memories, partitions, engines):
+        if len(values) != len(set(values)):
+            parser.error("duplicate cell parameter")
     scale = int(os.environ.get("TESSERA_BENCH_SCALE", "1"))
     cycles = int(os.environ.get("TESSERA_BENCH_REPLAY_CYCLES", "1"))
     if min(threads) < 1 or min(scale, cycles) < 1 or args.reps < 1 or args.timeout <= 0:
@@ -110,8 +147,6 @@ def main():
     (out / "environment.json").write_text(json.dumps(dict(
         commit=sha, dirty=bool(subprocess.check_output(["git", "-C", str(root), "status", "--porcelain"])),
         cores=os.cpu_count(), threads=threads, scale=scale, cycles=cycles, reps=args.reps,
-        reference_sha256=(hashlib.sha256(args.reference_binary.read_bytes()).hexdigest()
-                          if args.reference_binary else None),
         toolchain=subprocess.check_output(["rustc", "--version"], text=True).strip(),
         heap="requested Rust allocations; excludes native Zstd and allocator metadata",
         latency="all write operations including RMW get; stall and write_wall exclude get",
@@ -126,76 +161,48 @@ def main():
     for index, path in enumerate(args.oplog):
         target = out / f"workload-{index}"
         target.mkdir()
-        with tempfile.TemporaryDirectory(prefix="stage-", dir=os.environ.get("TESSERA_BENCH_STAGE", out)) as tmp:
-            raw = Path(tmp) / "oplog"
-            with raw.open("wb") as f:
-                subprocess.run(["zstd", "-dc", "--long=27", "--", str(path)], stdout=f, check=True)
-            digest = hashlib.sha256()
-            with raw.open("rb") as f:
-                assert f.read(8) == b"TSOPLOG1", "bad magic"
-                size, = struct.unpack("<I", f.read(4))
-                assert size <= 1 << 20, "header too large"
-                header = json.loads(f.read(size))
-                assert header["format"] == "tessera-oplog" and header["version"] == 1
-                assert 0 < len(header["keyspaces"]) <= 256
-                assert len(set(header["keyspaces"])) == len(header["keyspaces"])
-                f.seek(0)
-                for block in iter(lambda: f.read(1 << 20), b""):
-                    digest.update(block)
-            identity = dict(file=path.name, sha256=digest.hexdigest(), raw_bytes=raw.stat().st_size, header=header)
-            (target / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
-            limits = {}
-            for partition in partitions:
-                rule = "prefix:0" if partition == "plain" else rule_map.get(header["workload"], "whole")
-                if "tight" in memories:
-                    calibration = run(binary, raw, header, target, f"calibrate-{partition}",
-                                      1, 0, scale, rule, args.oracle, args.timeout)
-                    if calibration["status"] != "ok":
-                        raise RuntimeError("unlimited calibration failed")
-                    stored = int(calibration["metrics"]["drained_stored"])
-                    limits[partition] = int(os.environ.get("TESSERA_BENCH_REPLAY_LIMIT", max(2 << 20, (3 * stored + 1) // 2)))
-                    if limits[partition] < 2 << 20: raise ValueError("replay limit must be at least 2 MiB")
-            (target / "limits.json").write_text(json.dumps(limits, indent=2) + "\n")
-            cells = []
-            if "tessera" in engines:
-                for partition, thread, memory in itertools.product(partitions, threads, memories):
-                    if args.reference_binary:
-                        cells.append(("tessera-reference", partition, thread, memory))
-                    cells.append(("tessera", partition, thread, memory))
-            # RocksDB: one writer, no limit, one column family per keyspace.
-            if "rocksdb" in engines:
-                cells.append(("rocksdb", "plain", 1, "off"))
-            for rep in range(args.reps):
-                order = cells if rep % 2 == 0 else list(reversed(cells))
-                for engine, partition, thread, memory in order:
-                    rule = "prefix:0" if partition == "plain" else rule_map.get(header["workload"], "whole")
-                    label = f"r{rep + 1}-{partition}-t{thread}-{memory}"
-                    if engine == "rocksdb":
-                        label = f"r{rep + 1}-rocksdb"
-                    executable = binary
-                    child_engine = engine
-                    if engine == "rocksdb":
-                        executable = rocks_binary
-                    elif engine == "tessera-reference":
-                        label += "-reference"
-                        executable = args.reference_binary
-                        child_engine = "tessera"
-                    result = run(executable, raw, header, target,
-                                 label, thread, 0 if memory == "off" else limits[partition], scale,
-                                 rule, args.oracle, args.timeout, child_engine)
-                    failures += result["status"] != "ok"
-                    with (out / "results.csv").open("a", newline="") as f:
-                        writer = csv.writer(f)
-                        if not f.tell():
-                            writer.writerow(["dataset", "engine", "case", "metric", "value"])
-                        rename = dict(stored="stored_bytes", rust_heap="heap_bytes", sampled_peak_rust_heap="peak_heap_bytes")
-                        for metric, value in result["metrics"].items():
-                            writer.writerow([f"{header['workload']}.{header['variant']}.{digest.hexdigest()[:16]}",
-                                             engine, f"replay_{partition}_t{thread}_{memory}",
-                                             rename.get(metric, metric), value])
-    if args.delete_probe:
-        with (out / "delete-probe.csv").open("w") as f:
-            subprocess.run([str(binary), "delete-probe"], stdout=f, check=True, timeout=args.timeout)
+        identity = identify(path)
+        header = identity["header"]
+        (target / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
+        limits = {}
+        cells = []
+        if "tessera" in engines:
+            if "tight" in memories:
+                for partition in partitions:
+                    limit = os.environ.get("TESSERA_BENCH_REPLAY_LIMIT")
+                    if limit is None:
+                        rule = rule_map.get(header["workload"], "whole") if partition == "partitioned" else "prefix:0"
+                        calibration = run(binary, path, identity, target, f"calibrate-{partition}",
+                                          1, 0, scale, rule, args.oracle, args.timeout)
+                        if calibration["status"] != "ok":
+                            raise RuntimeError("unlimited calibration failed")
+                        stored = calibration["metrics"]["drained_stored"]
+                        limit = max(2 << 20, (3 * stored + 1) // 2)
+                    if int(limit) < 2 << 20:
+                        raise ValueError("replay limit must be at least 2 MiB")
+                    limits[partition] = int(limit)
+            cells.extend(itertools.product(["tessera"], partitions, threads, memories))
+        (target / "limits.json").write_text(json.dumps(limits, indent=2) + "\n")
+        if "rocksdb" in engines:
+            cells.append(("rocksdb", "plain", 1, "off"))
+        for rep in range(args.reps):
+            for engine, partition, thread, memory in (cells if rep % 2 == 0 else reversed(cells)):
+                rocks = engine == "rocksdb"
+                rule = rule_map.get(header["workload"], "whole") if partition == "partitioned" else "prefix:0"
+                name = "rocksdb" if rocks else f"{partition}-t{thread}-{memory}"
+                result = run(rocks_binary if rocks else binary, path, identity, target,
+                             f"r{rep + 1}-{name}", thread, limits.get(partition, 0) if memory == "tight" else 0,
+                             scale, rule, args.oracle and not rocks, args.timeout, engine)
+                failures += result["status"] != "ok"
+                with (out / "results.csv").open("a", newline="") as f:
+                    writer = csv.writer(f)
+                    if not f.tell():
+                        writer.writerow(["dataset", "engine", "case", "metric", "value"])
+                    rename = dict(stored="stored_bytes", rust_heap="heap_bytes", sampled_peak_rust_heap="peak_heap_bytes")
+                    for metric, value in result["metrics"].items():
+                        writer.writerow([f"{header['workload']}.{header['variant']}.{identity['sha256'][:16]}",
+                                         engine, f"replay_{partition}_t{thread}_{memory}",
+                                         rename.get(metric, metric), value])
     print(f"Results: {out}; {failures} incomplete cells", flush=True)
     return bool(failures)
 
