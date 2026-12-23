@@ -82,7 +82,7 @@ impl Generation<'_> {
         let manifest = &self.manifest;
         let _scratch = (self.options.memory_limit.is_some()).then(|| {
             let bytes = manifest.catalog.len()
-                + manifest.runs.len() * (size_of::<RunEntry>() + size_of::<(u64, Run<Vec<u8>>)>())
+                + manifest.runs.len() * (size_of::<RunEntry>() + size_of::<(u64, Run)>())
                 + manifest.waiting.len() * size_of::<WaitingEntry>()
                 + manifest.metadata.as_ref().map_or(0, Vec::len);
             (self.pool.ledger()).charge(crate::ledger::Account::BuildWorkspace, bytes)
@@ -141,7 +141,7 @@ impl Generation<'_> {
             let _ = run.checkpoint(|| entry.id).1.set(entry.sum);
             Ok(run)
         });
-        let mut whole: HashMap<u128, Run<Vec<u8>>> = HashMap::with_capacity(files.len());
+        let mut whole: HashMap<u128, Run> = HashMap::with_capacity(files.len());
         let mut found = vec![catalog::Runs::new(); keyspaces.len()];
         let mut records = 0;
         for entry in runs {
@@ -171,7 +171,7 @@ impl Generation<'_> {
         &self,
         entry: &RunEntry,
         dictionary: Option<&Arc<SharedDictionary>>,
-    ) -> Result<Run<Vec<u8>>> {
+    ) -> Result<Run> {
         let path = Folder::Runs.path(self.dir, entry.id);
         let damaged = |damage| corrupt(&path, damage);
         self.room((entry.len as usize).saturating_mul(2))?;

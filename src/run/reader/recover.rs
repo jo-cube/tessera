@@ -2,57 +2,8 @@
 
 use super::*;
 
-impl Run<Vec<u8>> {
-    /// Checks `data` as [`new`](Self::new) does, then walks its records once
-    /// more to rebuild the key filter a builder would have made, returning
-    /// the run and its largest sequence number (0 if empty). For runs read
-    /// back from storage.
-    #[cfg(test)]
-    pub(crate) fn recover(data: Vec<u8>) -> Result<(Self, u64), CorruptRun> {
-        Self::recover_in(data, &ChunkPool::new(0))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn recover_in(data: Vec<u8>, pool: &ChunkPool) -> Result<(Self, u64), CorruptRun> {
-        let (max_seq, reclaimable, sizes) = validate(&data, None, None, None)?;
-        let mut hashes = KeyHashes::new();
-        {
-            let mut workspace = ReadWorkspace::new();
-            let view = RunView::open(&data)?;
-            let mut cursor = view.cursor(&mut workspace);
-            while let Some(record) = cursor.next_record()? {
-                hashes.add(record.key);
-            }
-        }
-        let filters = (hashes.finish(), None);
-        Self::pack_recovered(data, pool, None, filters, max_seq, reclaimable, sizes)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn recover_checkpoint_in(
-        data: Vec<u8>,
-        filter: &[u8],
-        pool: &ChunkPool,
-    ) -> Result<(Self, u64), CorruptRun> {
-        Self::recover_with_dictionary(data, filter, pool, None)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn recover_with_dictionary(
-        data: Vec<u8>,
-        filter: &[u8],
-        pool: &ChunkPool,
-        dictionary: Option<Arc<SharedDictionary>>,
-    ) -> Result<(Self, u64), CorruptRun> {
-        let filters = PersistedFilters {
-            keys: filter,
-            prefix: &[],
-            tag: 0,
-        };
-        Self::recover_persisted(data, filters, pool, dictionary)
-    }
-
-    /// Checks `data` and its persisted filters as [`new`](Self::new) does,
+impl Run {
+    /// Checks all of `data` and its persisted filters,
     /// and verifies every key against the key filter and every record's prefix
     /// against the prefix filter under the rule decoded from `filters.tag`.
     pub(crate) fn recover_persisted(
@@ -94,7 +45,7 @@ impl Run<Vec<u8>> {
         let tail_start = view.frames.len();
         let (parts, charge) = packing.finish(data[tail_start..].into());
         let run = Self::from_builder(
-            RunData::Segmented(parts),
+            parts,
             charge,
             dictionary,
             filter,

@@ -153,7 +153,7 @@ pub(crate) struct RunMemory {
     pub physical: usize,
 }
 
-impl<B: AsRef<[u8]>> Run<B> {
+impl Run {
     /// Sum of decoded block lengths recorded at build or recovery.
     pub(crate) fn raw_len(&self) -> usize {
         self.raw_block_bytes() as usize

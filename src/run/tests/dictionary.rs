@@ -1,8 +1,8 @@
 //! Shared dictionaries, adaptive cuts and checked prepared-table decoding.
 use crate::block::Value;
 use crate::run::{
-    Codec, Encoding, MAX_BLOCK_SIZE, MAX_RAW_BLOCK_CAP, RAW_BLOCK_CAP, ReadWorkspace, Run,
-    RunBuilder, RunView, SAMPLE_CHUNK, raw_block_cap,
+    Codec, Encoding, LookupWorkspace, MAX_BLOCK_SIZE, MAX_RAW_BLOCK_CAP, RAW_BLOCK_CAP,
+    ReadWorkspace, Run, RunBuilder, RunView, SAMPLE_CHUNK, raw_block_cap,
 };
 
 pub(crate) fn trained(
@@ -42,8 +42,8 @@ fn shared_tables_round_trip_and_recovery_requires_the_exact_dictionary() {
     let run = builder.finish();
     assert_eq!(run.view().dictionary_id, dictionary.id);
     assert_eq!(run.view().segment_count(), 0);
-    let (copy, _) = Run::recover_with_dictionary(
-        run.as_bytes().to_vec(),
+    let copy = Run::recover_with(
+        run.as_bytes(),
         &[],
         &crate::chunk::ChunkPool::new(0),
         Some(dictionary.clone()),
@@ -65,7 +65,7 @@ fn shared_tables_round_trip_and_recovery_requires_the_exact_dictionary() {
         .sum();
     assert_eq!(run.raw_block_bytes(), raw);
     assert_eq!(copy.raw_block_bytes(), raw);
-    let mut workspace = ReadWorkspace::new();
+    let mut workspace = LookupWorkspace::default();
     for i in (0..2000u32).step_by(13) {
         assert_eq!(
             copy.get(&i.to_be_bytes(), &mut workspace)
@@ -76,13 +76,13 @@ fn shared_tables_round_trip_and_recovery_requires_the_exact_dictionary() {
         );
     }
     assert_eq!(
-        Run::new(run.as_bytes()).unwrap_err().kind,
+        Run::recover(run.as_bytes()).unwrap_err().kind,
         crate::run::RunCorruption::MissingDictionary
     );
     let wrong = trained(8, Arc::clone(&memory));
     assert_eq!(
-        Run::recover_with_dictionary(
-            run.as_bytes().to_vec(),
+        Run::recover_with(
+            run.as_bytes(),
             &[],
             &crate::chunk::ChunkPool::new(0),
             Some(wrong.clone())
@@ -176,7 +176,7 @@ fn trained_dictionaries_preserve_uncompressed_literal_encoding() {
     let run = builder.finish();
     let counts = super::literal_counts(&run);
     assert_eq!(counts[2] + counts[3], 0);
-    let mut workspace = ReadWorkspace::new();
+    let mut workspace = LookupWorkspace::default();
     for i in (0..3000u32).step_by(17) {
         if let Some(value) = text_value(i) {
             assert_eq!(
@@ -226,7 +226,7 @@ fn segments(bytes: &[u8]) -> (usize, usize, usize) {
         count,
     )
 }
-fn build(codec: Codec, target: usize, count: u32, size: usize) -> Run<Vec<u8>> {
+fn build(codec: Codec, target: usize, count: u32, size: usize) -> Run {
     let mut b = RunBuilder::with_target_block_compressed(codec, target);
     for i in 0..count {
         b.add(
@@ -238,10 +238,11 @@ fn build(codec: Codec, target: usize, count: u32, size: usize) -> Run<Vec<u8>> {
     }
     b.finish()
 }
-fn check<B: AsRef<[u8]>>(run: &Run<B>, count: u32, size: usize) {
+fn check(run: &Run, count: u32, size: usize) {
     let mut w = ReadWorkspace::new();
+    let mut lookups = LookupWorkspace::default();
     for i in 0..count {
-        let v = run.get(&i.to_be_bytes(), &mut w).unwrap().unwrap();
+        let v = run.get(&i.to_be_bytes(), &mut lookups).unwrap().unwrap();
         assert_eq!(v.seq, u64::from(i) + 1);
         assert_eq!(v.value, Value::Bytes(&vec![(i % 19) as u8; size]));
     }
@@ -272,7 +273,7 @@ fn adaptive_blocks_reach_but_do_not_exceed_the_raw_cap() {
             MAX_RAW_BLOCK_CAP
         );
     }
-    Run::new(exact.as_bytes()).unwrap();
+    Run::recover(exact.as_bytes()).unwrap();
 }
 #[test]
 fn an_oversized_record_has_its_own_block() {
@@ -284,19 +285,20 @@ fn an_oversized_record_has_its_own_block() {
     let run = b.finish();
     assert_eq!(run.block_count(), 3);
     let mut w = ReadWorkspace::new();
+    let mut lookups = LookupWorkspace::default();
     let f = run.view().frame(1).unwrap();
     assert!(f.decoded_len > RAW_BLOCK_CAP);
     let block = crate::block::tests::read(w.load(&f).unwrap()).unwrap();
     assert_eq!(block.len(), 1);
     assert_eq!(
-        run.get(b"b", &mut w).unwrap().unwrap().value,
+        run.get(b"b", &mut lookups).unwrap().unwrap().value,
         Value::Bytes(&large)
     );
     // Built and validated runs record the same largest block, which a view
     // of the borrowed bytes recomputes from the frame headers.
     let bytes = run.as_bytes();
     assert_eq!(run.largest_block(), f.decoded_len);
-    assert_eq!(Run::new(&bytes).unwrap().largest_block(), f.decoded_len);
+    assert_eq!(Run::recover(&bytes).unwrap().largest_block(), f.decoded_len);
     assert_eq!(
         RunView::open(&bytes).unwrap().largest_block_len(),
         Ok(f.decoded_len)
@@ -315,7 +317,7 @@ fn uncompressed_runs_have_fixed_raw_blocks_and_no_dictionaries() {
         assert!(f.decoded_len <= 16 << 10);
     }
     check(&a, 1000, 500);
-    check(&Run::new(a.as_bytes()).unwrap(), 1000, 500);
+    check(&Run::recover(a.as_bytes()).unwrap(), 1000, 500);
 }
 
 #[test]
@@ -327,9 +329,9 @@ fn arbitrary_content_cannot_be_mistaken_for_a_trained_dictionary() {
     let run = b.finish();
     let frame = run.view().frame(0).unwrap();
     assert!(frame.dictionary.is_none());
-    Run::new(run.as_bytes()).unwrap();
+    Run::recover(run.as_bytes()).unwrap();
     assert_eq!(
-        run.get(b"key", &mut ReadWorkspace::new())
+        run.get(b"key", &mut LookupWorkspace::default())
             .unwrap()
             .unwrap()
             .value,
@@ -352,12 +354,12 @@ fn raw_cuts_count_encoded_prefixes_and_restart_keys() {
     for i in 0..run.block_count() {
         assert!(run.view().frame(i).unwrap().decoded_len < raw_block_cap(512) + 60_000 + 1024);
     }
-    Run::new(run.as_bytes()).unwrap();
+    Run::recover(run.as_bytes()).unwrap();
 }
 
 /// Deterministic text-like records: words from a small vocabulary, with
 /// some tombstones, over several segments.
-fn build_text(encoding: impl Into<Encoding>) -> Run<Vec<u8>> {
+fn build_text(encoding: impl Into<Encoding>) -> Run {
     let mut b = RunBuilder::new(encoding);
     for i in 0..TEXT_RECORDS {
         match text_value(i) {
@@ -424,10 +426,11 @@ fn raw_literal_runs_round_trip_without_literal_tables() {
     assert!(raw.as_bytes().len() > plain.as_bytes().len());
     // Smaller raw blocks at the same stored target.
     assert!(raw.block_count() > plain.block_count());
-    let copy = Run::new(raw.as_bytes().to_vec()).unwrap();
+    let copy = Run::recover(raw.as_bytes()).unwrap();
     let mut w = ReadWorkspace::new();
+    let mut lookups = LookupWorkspace::default();
     for i in (0..TEXT_RECORDS).step_by(7) {
-        let found = copy.get(&text_key(i), &mut w).unwrap().unwrap();
+        let found = copy.get(&text_key(i), &mut lookups).unwrap().unwrap();
         match text_value(i) {
             Some(value) => assert_eq!(found.value, Value::Bytes(&value)),
             None => assert_eq!(found.value, Value::Tombstone),
@@ -503,7 +506,7 @@ fn large_trained_dictionary_round_trips_small_and_oversized_blocks() {
             let counts = super::literal_counts(&run);
             assert_eq!(counts[2] + counts[3], 0);
         }
-        let mut ws = ReadWorkspace::new();
+        let mut ws = LookupWorkspace::default();
         for (i, slice) in slices.iter().enumerate() {
             let found = run
                 .get(format!("k{i}").as_bytes(), &mut ws)

@@ -215,44 +215,6 @@ impl fmt::Debug for LookupWorkspace {
 }
 
 impl<'a> RunView<'a> {
-    /// Returns the newest version of `target`, which may be a tombstone, or
-    /// `None` if the run has no record for that key.
-    ///
-    /// Decodes at most one block and never walks it, and none for a key
-    /// outside the run's range, so damage in such a run is not noticed by this
-    /// lookup. Once the workspace has grown to the largest block read, this
-    /// performs no heap allocation.
-    #[cfg(test)]
-    pub fn get<'r>(
-        self,
-        target: &[u8],
-        workspace: &'r mut ReadWorkspace,
-    ) -> Result<Option<Version<'r>>, CorruptRun>
-    where
-        'a: 'r,
-    {
-        let mut lookup = LookupWorkspace {
-            decoder: std::mem::take(&mut workspace.decoder),
-            ..Default::default()
-        };
-        lookup.buffers[0].owned = std::mem::take(&mut workspace.scratch);
-        lookup.gathered[0] = std::mem::take(&mut workspace.gathered);
-        let result = self.find_located(target, &mut lookup, 0, None);
-        workspace.decoder = lookup.decoder;
-        workspace.scratch = std::mem::take(&mut lookup.buffers[0].owned);
-        workspace.gathered = std::mem::take(&mut lookup.gathered[0]);
-        let Some((seq, located)) = result? else {
-            return Ok(None);
-        };
-        let value = match located {
-            Located::Tombstone => Value::Tombstone,
-            Located::Stored(bytes) => Value::Bytes(bytes),
-            Located::Decoded(start, end) => Value::Bytes(&workspace.scratch[start..end]),
-            Located::Gathered(len) => Value::Bytes(workspace.gathered.as_slice(usize::from(len))),
-        };
-        Ok(Some(Version { seq, value }))
-    }
-
     /// Probes sorted indices, loading each candidate block once. Callbacks
     /// borrow a block only until the next callback or decode.
     pub(crate) fn get_many<K: AsRef<[u8]>>(

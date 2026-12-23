@@ -63,7 +63,7 @@ fn run_fields(bytes: &[u8]) -> Vec<(usize, usize)> {
 /// ordered records, matching counts and sequence bounds. No declared count
 /// controls a test allocation or an unbounded traversal.
 fn validate_run(bytes: &[u8]) -> bool {
-    let run = match Run::new(bytes) {
+    let run = match Run::recover(bytes) {
         Ok(run) => run,
         Err(error) => {
             let _: CorruptRun = error;
@@ -71,6 +71,7 @@ fn validate_run(bytes: &[u8]) -> bool {
         }
     };
     let mut workspace = ReadWorkspace::new();
+    let mut lookups = crate::run::LookupWorkspace::default();
     let mut cursor = run.cursor(&mut workspace);
     let mut records = Vec::new();
     while let Some(record) = cursor.next_record().unwrap() {
@@ -89,7 +90,7 @@ fn validate_run(bytes: &[u8]) -> bool {
         if i > 0 && records[i - 1].0 == *key {
             continue;
         }
-        let found = run.get(key, &mut workspace).unwrap().unwrap();
+        let found = run.get(key, &mut lookups).unwrap().unwrap();
         assert_eq!(found.seq, *seq);
         assert_eq!(
             found.value,

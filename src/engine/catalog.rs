@@ -35,7 +35,7 @@ mod tests;
 #[cfg(test)]
 pub(super) use tests::REPEAT_CUT;
 
-type Packed = Run<Vec<u8>>;
+type Packed = Run;
 
 #[derive(Clone)]
 pub(super) enum Data {

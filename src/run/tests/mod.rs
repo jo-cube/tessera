@@ -43,16 +43,16 @@ fn numbered(range: Range<usize>) -> Vec<Owned> {
 
 /// Builds `records`, which must be in internal order, in blocks of about
 /// `target` raw bytes.
-fn build(codec: Codec, records: &[Owned], target: usize) -> Run<Vec<u8>> {
+fn build(codec: Codec, records: &[Owned], target: usize) -> Run {
     build_with(RunBuilder::with_raw_block_target(codec, target), records)
 }
 
 /// Runs a merge can address by position.
 #[derive(Debug)]
-pub(super) struct Runs(pub(super) Vec<Run<Vec<u8>>>);
+pub(super) struct Runs(pub(super) Vec<Run>);
 
 impl RunList for Runs {
-    fn run(&self, position: usize) -> &Run<Vec<u8>> {
+    fn run(&self, position: usize) -> &Run {
         &self.0[position]
     }
 }
@@ -188,7 +188,7 @@ fn edge_builder<'d>(
 }
 
 /// Builds `records`, which must be in internal order.
-fn build_with(mut builder: RunBuilder<'_>, records: &[Owned]) -> Run<Vec<u8>> {
+fn build_with(mut builder: RunBuilder<'_>, records: &[Owned]) -> Run {
     for (key, seq, value) in records {
         let value = value.as_deref().map_or(Value::Tombstone, Value::Bytes);
         builder.add(key, *seq, value).unwrap();
@@ -242,7 +242,7 @@ fn literal_types(stored: &[u8]) -> Vec<u8> {
         }
     }
 }
-fn literal_counts(run: &Run<Vec<u8>>) -> [usize; 4] {
+fn literal_counts(run: &Run) -> [usize; 4] {
     let view = run.view();
     let mut counts = [0; 4];
     for block in 0..view.block_count() {

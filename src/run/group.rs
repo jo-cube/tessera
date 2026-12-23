@@ -14,7 +14,7 @@ use super::reader::{ReadWorkspace, Run, RunCursor};
 /// have records and strictly disjoint key ranges, in ascending key order: each
 /// run's smallest key sorts above the previous run's largest key.
 pub(crate) trait RunList: fmt::Debug + Sync {
-    fn run(&self, position: usize) -> &Run<Vec<u8>>;
+    fn run(&self, position: usize) -> &Run;
 }
 
 /// A lending cursor over a group of key-disjoint runs: the records of each run
@@ -210,11 +210,11 @@ impl<'a> GroupCursor<'a> {
 }
 
 /// Members of a list of several have records.
-fn largest_key<B: AsRef<[u8]>>(run: &Run<B>) -> &[u8] {
+fn largest_key(run: &Run) -> &[u8] {
     run.key_range().expect(GROUPED).max
 }
 
-fn smallest_key<B: AsRef<[u8]>>(run: &Run<B>) -> &[u8] {
+fn smallest_key(run: &Run) -> &[u8] {
     run.key_range().expect(GROUPED).min
 }
 

@@ -9,7 +9,7 @@ use crate::block::{
     BlockBuilder, BlockPosition, BuildError, MAX_BLOCK_LEN, MAX_KEY_LEN, MAX_VALUE_LEN,
     RESTART_INTERVAL, RecordWalk, Value,
 };
-use crate::run::{Codec, MAX_RAW_BLOCK_CAP, ReadWorkspace, Run, RunBuilder};
+use crate::run::{Codec, LookupWorkspace, MAX_RAW_BLOCK_CAP, Run, RunBuilder};
 
 fn records(block: &[u8]) -> usize {
     let mut walk = RecordWalk::default();
@@ -110,8 +110,8 @@ fn run_never_reports_a_full_block() {
 
         let run = builder.finish();
         assert_eq!(run.len(), 5);
-        let validated = Run::new(run.as_bytes()).unwrap();
-        let mut workspace = ReadWorkspace::new();
+        let validated = Run::recover(run.as_bytes()).unwrap();
+        let mut workspace = LookupWorkspace::default();
         let found = validated.get(b"a", &mut workspace).unwrap().unwrap();
         assert_eq!((found.seq, found.value), (2, Value::Bytes(&largest)));
         assert_eq!(validated.get(b"b", &mut workspace).unwrap().unwrap().seq, 2);

@@ -132,7 +132,7 @@ impl BatchKeys {
 /// One keyspace's part of an ingested batch: its runs and their input.
 struct Ingested {
     keyspace: u32,
-    runs: Vec<Run<Vec<u8>>>,
+    runs: Vec<Run>,
 }
 
 /// Holds back writes of an ingest's keys, from when its drain has once

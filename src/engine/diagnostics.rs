@@ -158,7 +158,7 @@ pub struct StripeMemory {
 
 /// Pinned roots for all keyspaces.
 type Pictures = std::collections::BTreeMap<u32, std::sync::Arc<super::catalog::Picture>>;
-type Packed = crate::run::Run<Vec<u8>>;
+type Packed = crate::run::Run;
 
 /// Align packed stripes across keyspaces by the oldest stripe.
 fn aligned_stripes(pictures: &Pictures) -> Vec<Vec<&Packed>> {

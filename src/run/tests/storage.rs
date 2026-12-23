@@ -21,9 +21,9 @@ fn restart_heads_search_equal_heads_and_short_zero_padded_keys() {
         }
         let built = builder.finish();
         assert_eq!(built.block_count(), keys.len());
-        let bytes = built.as_bytes().into_owned();
-        let (recovered, _) = Run::recover(bytes.clone()).unwrap();
-        let wrapped = Run::new(bytes.as_slice()).unwrap();
+        let bytes = built.as_bytes();
+        let recovered = Run::recover(&bytes).unwrap();
+        let wrapped = Run::recover(bytes.as_slice()).unwrap();
         assert_eq!(built.backing.restart_heads, recovered.backing.restart_heads);
         assert_eq!(built.backing.restart_heads, wrapped.backing.restart_heads);
         assert_eq!(recovered.as_bytes(), bytes);
@@ -50,7 +50,7 @@ fn restart_heads_search_equal_heads_and_short_zero_padded_keys() {
             for run in [&built, &recovered] {
                 assert_eq!(run.view().locate(&target).unwrap(), expected);
                 assert_eq!(
-                    run.get(&target, &mut ReadWorkspace::new())
+                    run.get(&target, &mut LookupWorkspace::default())
                         .unwrap()
                         .is_some(),
                     keys.binary_search(&target).is_ok()
@@ -66,15 +66,14 @@ fn persisted_filters_cannot_hide_present_keys() {
     for codec in [Codec::None, Codec::Zstd] {
         let mut builder = RunBuilder::new(codec);
         builder.add(b"key", 1, Value::Bytes(b"value")).unwrap();
-        let bytes = builder.finish().as_bytes().into_owned();
-        let result = Run::recover_checkpoint_in(bytes.clone(), &[0; 64], &ChunkPool::new(0));
+        let bytes = builder.finish().as_bytes();
+        let result = Run::recover_with(&bytes, &[0; 64], &ChunkPool::new(0), None);
         assert_eq!(result.unwrap_err().kind, RunCorruption::InvalidFilter);
         // Extra Bloom bits and absent filters are safe.
         for filter in [&[][..], &[255; 64][..]] {
-            let (run, _) =
-                Run::recover_checkpoint_in(bytes.clone(), filter, &ChunkPool::new(0)).unwrap();
+            let run = Run::recover_with(&bytes, filter, &ChunkPool::new(0), None).unwrap();
             assert!(
-                run.get(b"key", &mut ReadWorkspace::new())
+                run.get(b"key", &mut LookupWorkspace::default())
                     .unwrap()
                     .is_some()
             );
@@ -82,7 +81,7 @@ fn persisted_filters_cannot_hide_present_keys() {
     }
 }
 
-fn build(codec: Codec) -> Run<Vec<u8>> {
+fn build(codec: Codec) -> Run {
     let mut builder = RunBuilder::new(codec);
     for i in 0..9_000u32 {
         builder
@@ -95,11 +94,8 @@ fn build(codec: Codec) -> Run<Vec<u8>> {
     }
     builder.finish()
 }
-fn parts(run: &Run<Vec<u8>>) -> &Segmented {
-    let RunData::Segmented(parts) = &run.backing.data else {
-        panic!("expected segmented storage");
-    };
-    parts
+fn parts(run: &Run) -> &Segmented {
+    &run.backing.data
 }
 #[test]
 fn multiple_allocations_preserve_serialization_and_all_read_paths() {
@@ -110,13 +106,14 @@ fn multiple_allocations_preserve_serialization_and_all_read_paths() {
         } else {
             assert!(parts(&run).allocations.len() >= 9);
         }
-        let bytes = run.as_bytes().into_owned();
+        let bytes = run.as_bytes();
         assert_eq!(bytes.len(), run.stored_len());
-        let (recovered, max) = Run::recover(bytes.clone()).unwrap();
-        assert_eq!(max, 9_000);
+        let recovered = Run::recover(&bytes).unwrap();
+        assert_eq!(recovered.max_seq(), 9_000);
         assert_eq!(recovered.view().block_count(), run.view().block_count());
         assert_eq!(recovered.as_bytes(), bytes);
         let mut workspace = ReadWorkspace::new();
+        let mut lookups = LookupWorkspace::default();
         for candidate in [&run, &recovered] {
             let mut cursor = candidate.cursor(&mut workspace);
             for i in 0..9_000u32 {
@@ -127,7 +124,7 @@ fn multiple_allocations_preserve_serialization_and_all_read_paths() {
             assert!(cursor.next_record().unwrap().is_none());
             for i in [0u32, 4_000, 4_100, 8_000, 8_999] {
                 let found = candidate
-                    .get(&i.to_be_bytes(), &mut workspace)
+                    .get(&i.to_be_bytes(), &mut lookups)
                     .unwrap()
                     .unwrap();
                 assert_eq!(found.seq, u64::from(i) + 1);
@@ -149,7 +146,7 @@ fn a_segment_exactly_at_the_raw_boundary_ends_before_the_next_record() {
         let run = builder.finish();
         assert_eq!(run.view().block_count(), 2);
         assert_eq!(run.view().frame(0).unwrap().decoded_len, SEGMENT_RAW_LEN);
-        let mut workspace = ReadWorkspace::new();
+        let mut workspace = LookupWorkspace::default();
         assert_eq!(
             run.get(b"a", &mut workspace).unwrap().unwrap().value,
             Value::Bytes(&value)
@@ -168,6 +165,7 @@ fn damage_in_one_segment_leaves_other_segments_readable() {
     let middle_start = frame_offset(view.table[block]);
     let frame = view.frame(block).unwrap();
     let mut workspace = ReadWorkspace::new();
+    let mut lookups = LookupWorkspace::default();
     let decoded = workspace.load(&frame).unwrap();
     let mut position = BlockPosition::new();
     let key = position
@@ -178,13 +176,13 @@ fn damage_in_one_segment_leaves_other_segments_readable() {
         .to_vec();
     let damaged = run.damaged_at(middle_start + frame::HEADER_LEN);
     assert_eq!(
-        damaged.get(&key, &mut workspace).unwrap_err().kind,
+        damaged.get(&key, &mut lookups).unwrap_err().kind,
         RunCorruption::ChecksumMismatch
     );
     for i in [0u32, 8_999] {
         assert!(
             damaged
-                .get(&i.to_be_bytes(), &mut workspace)
+                .get(&i.to_be_bytes(), &mut lookups)
                 .unwrap()
                 .is_some()
         );
@@ -197,7 +195,7 @@ fn damage_in_one_segment_leaves_other_segments_readable() {
         8_999u32.to_be_bytes()
     );
     assert_eq!(
-        Run::new(damaged.as_bytes()).unwrap_err().kind,
+        Run::recover(damaged.as_bytes()).unwrap_err().kind,
         RunCorruption::ChecksumMismatch
     );
 }
@@ -245,7 +243,7 @@ fn every_frame_stays_in_one_allocation_including_oversized_frames() {
                     .any(|chunk| chunk.bytes().len() > CHUNK_BYTES)
             );
         }
-        let mut workspace = ReadWorkspace::new();
+        let mut workspace = LookupWorkspace::default();
         assert_eq!(
             run.get(&6000u32.to_be_bytes(), &mut workspace)
                 .unwrap()
@@ -253,9 +251,9 @@ fn every_frame_stays_in_one_allocation_including_oversized_frames() {
                 .value,
             Value::Bytes(&big)
         );
-        let bytes = run.as_bytes().into_owned();
+        let bytes = run.as_bytes();
         assert_eq!(storage.frames_len + storage.tail.len(), bytes.len());
-        let (restored, _) = Run::recover_in(bytes.clone(), &pool).unwrap();
+        let restored = Run::recover_with(&bytes, &[], &pool, None).unwrap();
         assert_eq!(restored.as_bytes(), bytes);
     }
 }
@@ -264,7 +262,7 @@ fn every_frame_stays_in_one_allocation_including_oversized_frames() {
 /// `None` for a tombstone.
 type Version = (Vec<u8>, u64, Option<Vec<u8>>);
 
-fn versions_of(run: &Run<Vec<u8>>, ws: &mut ReadWorkspace) -> Vec<Version> {
+fn versions_of(run: &Run, ws: &mut ReadWorkspace) -> Vec<Version> {
     let mut cursor = run.cursor(ws);
     let mut out = Vec::new();
     while let Some(record) = cursor.next_record().unwrap() {
@@ -290,6 +288,7 @@ fn near(rng: &mut Rng, keys: &[Vec<u8>]) -> Option<Vec<u8>> {
 fn bounded_views(seed: u64, cases: usize) {
     let mut rng = Rng(seed);
     let mut ws = ReadWorkspace::new();
+    let mut lookups = LookupWorkspace::default();
     for case in 0..cases {
         let max_len = if case % 8 == 0 {
             crate::block::MAX_KEY_LEN
@@ -344,10 +343,10 @@ fn bounded_views(seed: u64, cases: usize) {
             for key in &keys {
                 let newest = expected.iter().find(|r| r.0 == *key).map(|r| r.1);
                 for read in [&view, &restored] {
-                    let found = read.get(key, &mut ws).unwrap().map(|v| v.seq);
+                    let found = read.get(key, &mut lookups).unwrap().map(|v| v.seq);
                     assert_eq!(found, newest, "{context} {key:?}");
                     assert_eq!(
-                        read.view().get(key, &mut ws).unwrap().map(|v| v.seq),
+                        read.view().get(key, &mut lookups).unwrap().map(|v| v.seq),
                         newest
                     );
                     assert_eq!(read.excludes(key, &mut None), newest.is_none());

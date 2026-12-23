@@ -7,7 +7,7 @@ use super::codec::{Codec, Compressor, Encoding, KeysPart, Layout, SPLIT_SHARE};
 use super::dictionary::{SAMPLE_CHUNK, SharedDictionary};
 use super::filter::{KeyHashes, PrefixHashes};
 use super::settled::SettledCounts;
-use super::storage::{Packing, RunData};
+use super::storage::Packing;
 use super::{
     CorruptRun, FOOTER_LEN, FORMAT_VERSION, MAGIC, MAX_BLOCK_SIZE, TABLE_ENTRY_LEN,
     TARGET_BLOCK_COMPRESSED, TARGET_BLOCK_LEN, frame, raw_block_cap,
@@ -485,7 +485,7 @@ impl<'d> RunBuilder<'d> {
     pub(crate) fn limit_filter_build_bytes(&mut self, bytes: usize) {
         self.key_hashes.limit_to(bytes / size_of::<u64>());
     }
-    pub fn finish(mut self) -> Run<Vec<u8>> {
+    pub fn finish(mut self) -> Run {
         self.flush_open_block(false);
         // Store the upper bound whole as well, so range pruning can borrow it.
         // All other restart keys occur exactly every sixteen entries.
@@ -539,7 +539,7 @@ impl<'d> RunBuilder<'d> {
         data.extend_from_slice(&MAGIC.to_le_bytes());
         let (data, charge) = self.storage.finish(data.into_boxed_slice());
         Run::from_builder(
-            RunData::Segmented(data),
+            data,
             charge,
             dictionary,
             (

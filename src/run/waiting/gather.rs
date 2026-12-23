@@ -16,7 +16,7 @@ pub(crate) fn build(
     charge: &mut Option<Charge>,
     mut keep_delete: impl FnMut(&[u8]) -> bool,
     mut sample: impl FnMut(&[u8], bool),
-) -> Result<(Run<Vec<u8>>, usize), Error> {
+) -> Result<(Run, usize), Error> {
     let mut heads = Heads::new(inputs, span)?;
     out.batch_accounting();
     let decoder = &mut values.0;

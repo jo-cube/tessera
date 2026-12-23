@@ -6,7 +6,7 @@ use crate::persist::{Decoder, Encoder};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use waiting::persist::Object;
 
-pub(in crate::engine) type Runs = Vec<(u64, crate::run::Run<Vec<u8>>)>;
+pub(in crate::engine) type Runs = Vec<(u64, crate::run::Run)>;
 
 impl Catalog {
     pub(in crate::engine) fn save_jobs(&self, planner: &Planner, out: &mut Encoder) {

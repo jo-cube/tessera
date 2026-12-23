@@ -203,7 +203,7 @@ impl<W: Write> Write for Summed<W> {
 pub(super) const RUN_TRAILER_LEN: usize = 16;
 
 /// The length of `run`'s file.
-pub(super) fn run_file_len(run: &Run<Vec<u8>>) -> u64 {
+pub(super) fn run_file_len(run: &Run) -> u64 {
     (run.stored_len() + run.filter_bytes() + run.prefix_filter_encoded_bytes() + RUN_TRAILER_LEN)
         as u64
 }
@@ -211,7 +211,7 @@ pub(super) fn run_file_len(run: &Run<Vec<u8>>) -> u64 {
 /// Writes `run`'s file: the run, the words of its key filter and of its
 /// prefix filter, then the prefix rule's tag `u64`, the length of the key
 /// filter `u32` and a CRC-32 of everything after the run.
-pub(super) fn encode_run(run: &Run<Vec<u8>>, out: impl Write) -> io::Result<Stamp> {
+pub(super) fn encode_run(run: &Run, out: impl Write) -> io::Result<Stamp> {
     let mut out = Summed::buffered(out);
     for bytes in run.chunks() {
         out.write_all(bytes)?;

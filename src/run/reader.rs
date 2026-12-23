@@ -5,8 +5,6 @@
 use std::fmt;
 use std::ops::{Bound, Range};
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::Weak;
 
 use crate::block::{
     BlockLayout, BlockPosition, BlockView, Head, LocatedValue, MAX_KEY_LEN, RESTART_INTERVAL,
@@ -16,15 +14,13 @@ use crate::block::{
 use super::cache::{BlockCache, CachedBlock, Probe, Residency};
 use super::codec::{Codec, Decompressor, plausible_decoded_len};
 use super::dictionary::SharedDictionary;
-#[cfg(test)]
-use super::filter::KeyHashes;
 use super::filter::{
     self as key_filter, KeyFilter, PrefixChanges, PrefixProbe, RunPrefixFilter, allowed_levels_mask,
 };
 use super::frame::{self, Frame};
 use super::index::{IndexKey, head};
 use super::settled::SettledCounts;
-use super::storage::{Packing, Region, RunData, Segmented};
+use super::storage::{Packing, Region, Segmented};
 use super::{
     CorruptRun, FOOTER_LEN, FORMAT_VERSION, MAGIC, RunCorruption, TABLE_ENTRY_LEN, read_u32,
     read_u64,
@@ -51,19 +47,15 @@ pub use diagnostics::{
 use diagnostics::{LOOKUP_SINK, observer};
 pub(crate) use lookup::LookupWorkspace;
 pub(crate) use recover::PersistedFilters;
-#[cfg(test)]
-use recover::validate;
 
-/// A valid run over any byte storage, such as `Vec<u8>`, `Arc<[u8]>` or
-/// `&[u8]`. Built and recovered runs own pooled chunks plus an exact
-/// index/footer buffer; the serialized format is the same.
+/// A valid run in pooled chunks, with an exact buffer for its index and
+/// footer.
 ///
 /// Holding a `Run` is proof of validity: it comes from
 /// [`RunBuilder::finish`](super::RunBuilder::finish) or from a full check by
 /// [`recover_persisted`](Self::recover_persisted). Reads never repeat
 /// that check. They still return errors, because a checksum mismatch in
-/// memory is a detectable event and not a programming error. The storage must
-/// keep returning the same bytes from `as_ref`.
+/// memory is a detectable event and not a programming error.
 ///
 /// The catalog keeps this handle for a whole packed file or a slice.
 /// All slices share the same bytes, filter, index and checkpoint identity.
@@ -78,8 +70,8 @@ use recover::validate;
 /// - Save `chunks`, dictionary and filter data once per backing, plus `slice`
 ///   per handle. After recovery, `restore_slice` checks both endpoints.
 #[derive(Clone, Debug)]
-pub struct Run<B> {
-    backing: Arc<RunBacking<B>>,
+pub struct Run {
+    backing: Arc<RunBacking>,
     /// Exact inclusive keys visible through this view, if restricted.
     slice: Option<Box<(Vec<u8>, Vec<u8>)>>,
     max_seq: u64,
@@ -87,13 +79,13 @@ pub struct Run<B> {
 }
 
 #[derive(Debug)]
-struct RunBacking<B> {
+struct RunBacking {
     /// All catalog views of this physical file share one disk identity.
     checkpoint: std::sync::OnceLock<(u128, std::sync::OnceLock<u32>)>,
     cache_id: u64,
     residency: Residency,
     dictionary: Option<Arc<SharedDictionary>>,
-    data: RunData<B>,
+    data: Segmented,
     /// Pre-parsed region boundaries from the validated footer so `Run::view()`
     /// avoids re-parsing and re-validating the footer and first index key.
     layout: RunLayout,
@@ -130,7 +122,6 @@ struct RunBacking<B> {
 #[derive(Clone, Copy, Debug)]
 struct RunLayout {
     dictionary_id: u64,
-    frames_len: usize,
     table_len: usize,
     min_key_len: usize,
     record_count: usize,
@@ -140,27 +131,14 @@ impl RunLayout {
     fn from_view(view: RunView<'_>) -> Self {
         Self {
             dictionary_id: view.dictionary_id,
-            frames_len: view.frames.len(),
             table_len: size_of_val(view.table),
             min_key_len: view.min_key.len(),
             record_count: view.record_count,
         }
     }
 
-    fn view<'a, B: AsRef<[u8]>>(self, data: &'a RunData<B>) -> RunView<'a> {
-        let (frames, index) = match data {
-            RunData::Segmented(segmented) => (
-                Region::Frames(segmented),
-                &segmented.tail[..segmented.tail.len() - FOOTER_LEN],
-            ),
-            RunData::Contiguous(bytes) => {
-                let bytes = bytes.as_ref();
-                (
-                    Region::Contiguous(&bytes[..self.frames_len]),
-                    &bytes[self.frames_len..bytes.len() - FOOTER_LEN],
-                )
-            }
-        };
+    fn view(self, data: &Segmented) -> RunView<'_> {
+        let index = &data.tail[..data.tail.len() - FOOTER_LEN];
         let (table, keys) = index.split_at(self.table_len);
         RunView {
             cache_id: 0,
@@ -168,7 +146,7 @@ impl RunLayout {
             filtered: false,
             dictionary_id: self.dictionary_id,
             dictionary: None,
-            frames,
+            frames: Region::Frames(data),
             table: table.as_chunks().0,
             keys,
             min_key: &keys[..self.min_key_len],
@@ -202,9 +180,9 @@ struct KeyBounds {
 
 impl KeyBounds {
     /// The bounds of the valid run `data`.
-    fn from_view(data: &RunData<impl AsRef<[u8]>>, view: RunView<'_>) -> Option<Self> {
+    fn from_view(data: &Segmented, view: RunView<'_>) -> Option<Self> {
         let range = view.key_range().expect(VALIDATED)?;
-        let within = |key| subslice(data.key_data(), key).expect("a run's keys lie in its bytes");
+        let within = |key| subslice(&data.tail, key).expect("a run's keys lie in its bytes");
         Some(Self {
             min: within(range.min),
             max: within(range.max),
@@ -231,48 +209,9 @@ fn next_cache_id() -> u64 {
         .expect("run identity space exhausted")
 }
 
-impl<B: AsRef<[u8]>> Run<B> {
-    /// Validates `data` in full and wraps it.
-    ///
-    /// This costs O(run length) and reports the first problem found. Temporary
-    /// memory is one decoded block, at most
-    /// [`MAX_BLOCK_LEN`](crate::block::MAX_BLOCK_LEN).
-    #[cfg(test)]
-    pub fn new(data: B) -> Result<Self, CorruptRun> {
-        let (max_seq, reclaimable, sizes) = validate(data.as_ref(), None, None, None)?;
-        let data = RunData::Contiguous(data);
-        let view = data.view().expect(VALIDATED);
-        let layout = RunLayout::from_view(view);
-        let bounds = KeyBounds::from_view(&data, view);
-        let restart_heads = Self::restart_heads_from(view);
-        Ok(Self {
-            backing: Arc::new(RunBacking {
-                checkpoint: Default::default(),
-                charge: None,
-                cache_id: next_cache_id(),
-                residency: Residency::default(),
-                data,
-                dictionary: None,
-                layout,
-                restart_heads,
-                filter: None,
-                prefix_filter: None,
-                bounds,
-                largest_block: sizes.largest_block,
-                sample_weight: sizes.sample_weight,
-                raw_block_bytes: sizes.raw_block_bytes,
-                logical_len: sizes.logical_len,
-                payload_bytes: sizes.payload_bytes,
-                settled: sizes.settled,
-            }),
-            slice: None,
-            max_seq,
-            reclaimable,
-        })
-    }
-
+impl Run {
     pub(super) fn from_builder(
-        data: RunData<B>,
+        data: Segmented,
         mut charge: crate::ledger::Charge,
         dictionary: Option<Arc<SharedDictionary>>,
         (filter, prefix_filter): (Option<KeyFilter>, Option<RunPrefixFilter>),
@@ -280,7 +219,7 @@ impl<B: AsRef<[u8]>> Run<B> {
         reclaimable: bool,
         sizes: BlockSizes,
     ) -> Self {
-        let view = data.view().expect(VALIDATED);
+        let view = RunView::open_segmented(&data).expect(VALIDATED);
         let layout = RunLayout::from_view(view);
         let bounds = KeyBounds::from_view(&data, view);
         let restart_heads = Self::restart_heads_from(view);
@@ -345,25 +284,6 @@ impl<B: AsRef<[u8]>> Run<B> {
     /// (tombstones count their key).
     pub(crate) fn payload_bytes(&self) -> usize {
         self.backing.payload_bytes
-    }
-
-    /// Independent count of uncompressed key and value bytes decoded from
-    /// every block of the physical run, ignoring any slice bounds.
-    #[cfg(test)]
-    pub(crate) fn decoded_payload_bytes(&self) -> usize {
-        let view = self.view();
-        let mut workspace = ReadWorkspace::new();
-        let mut total = 0usize;
-        for block in 0..view.block_count() {
-            let frame = view.frame(block).expect(VALIDATED);
-            let bytes = workspace.load(&frame).expect(VALIDATED);
-            let block_view = BlockView::open(bytes).expect(VALIDATED);
-            let mut pos = BlockPosition::new();
-            while let Some(record) = pos.next_record(block_view).expect(VALIDATED) {
-                total += super::payload_len(record.key, record.value);
-            }
-        }
-        total
     }
 
     /// A slice still holds the records outside its bounds. Passing it
@@ -432,61 +352,6 @@ impl<B: AsRef<[u8]>> Run<B> {
             .is_some_and(|filter| filter.excludes(probe))
     }
 
-    /// The run with one stored byte inverted and everything found at
-    /// validation kept, as memory damaged after a run was published would
-    /// read.
-    #[cfg(test)]
-    pub(crate) fn damaged_at(&self, offset: usize) -> Run<Vec<u8>> {
-        let mut data: RunData<Vec<u8>> = match &self.backing.data {
-            RunData::Contiguous(bytes) => RunData::Contiguous(bytes.as_ref().to_vec()),
-            RunData::Segmented(parts) => RunData::Segmented(parts.clone()),
-        };
-        match &mut data {
-            RunData::Contiguous(bytes) => bytes[offset] ^= 0xFF,
-            RunData::Segmented(parts) => {
-                let mut remaining = offset;
-                let mut changed = false;
-                for piece in parts.frames.iter() {
-                    let bytes =
-                        &mut parts.allocations[piece.allocation].bytes_mut()[piece.range.clone()];
-                    if remaining < bytes.len() {
-                        bytes[remaining] ^= 0xFF;
-                        changed = true;
-                        break;
-                    }
-                    remaining -= bytes.len();
-                }
-                if !changed {
-                    parts.tail[remaining] ^= 0xFF;
-                }
-            }
-        }
-        Run {
-            backing: Arc::new(RunBacking {
-                checkpoint: Default::default(),
-                charge: None,
-                cache_id: next_cache_id(),
-                residency: Residency::default(),
-                data,
-                dictionary: self.backing.dictionary.clone(),
-                layout: self.backing.layout,
-                restart_heads: self.backing.restart_heads.clone(),
-                filter: self.backing.filter.clone(),
-                prefix_filter: self.backing.prefix_filter.clone(),
-                bounds: self.backing.bounds.clone(),
-                largest_block: self.backing.largest_block,
-                sample_weight: self.backing.sample_weight,
-                raw_block_bytes: self.backing.raw_block_bytes,
-                logical_len: self.backing.logical_len,
-                payload_bytes: self.backing.payload_bytes,
-                settled: self.backing.settled.clone(),
-            }),
-            slice: self.slice.clone(),
-            max_seq: self.max_seq,
-            reclaimable: self.reclaimable,
-        }
-    }
-
     /// Key and partition filters, restart heads, settled block counts and
     /// physical segment metadata, charged beside stored bytes.
     pub fn held_bytes(&self) -> usize {
@@ -509,12 +374,6 @@ impl<B: AsRef<[u8]>> Run<B> {
         self.backing.layout.record_count
     }
 
-    /// Returns whether the run stores no records.
-    #[cfg(test)]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     /// Number of physical blocks, including any outside a slice.
     pub fn block_count(&self) -> usize {
         self.backing.layout.table_len / TABLE_ENTRY_LEN
@@ -531,43 +390,11 @@ impl<B: AsRef<[u8]>> Run<B> {
             });
         }
         let bounds = self.backing.bounds.as_ref()?;
-        let data = self.backing.data.key_data();
+        let data = &self.backing.data.tail;
         Some(KeyRange {
             min: &data[bounds.min.clone()],
             max: &data[bounds.max.clone()],
         })
-    }
-
-    /// Whether the run provably holds no version of `key`: the key is outside
-    /// its range, or its filter rules the key out. This opens nothing, and
-    /// `hash` caches the key's hash across runs.
-    #[cfg(test)]
-    pub(crate) fn excludes(&self, key: &[u8], hash: &mut Option<u64>) -> bool {
-        let Some(range) = self.key_range() else {
-            return true;
-        };
-        if key < range.min || key > range.max {
-            return true;
-        }
-        self.filter_matches(hash, key) == Some(false)
-    }
-
-    /// Returns the newest version of `user_key`, which may be a tombstone, or
-    /// `None` if the run has no record for that key.
-    ///
-    /// Decodes at most one block, and none for a key outside the run's range
-    /// or one its filter excludes. Once the workspace has grown to the largest
-    /// block read, this performs no heap allocation.
-    #[cfg(test)]
-    pub fn get<'r>(
-        &'r self,
-        user_key: &[u8],
-        workspace: &'r mut ReadWorkspace,
-    ) -> Result<Option<Version<'r>>, CorruptRun> {
-        if self.excludes(user_key, &mut None) {
-            return Ok(None);
-        }
-        self.view().get(user_key, workspace)
     }
 
     /// Returns a cursor positioned before the first record, which holds the
@@ -737,15 +564,6 @@ impl<B: AsRef<[u8]>> Run<B> {
         Ok(self.view().last_key(block)?.to_vec())
     }
 
-    /// The lifetime of physical storage, shared by all its bounded views.
-    #[cfg(test)]
-    pub(crate) fn retirement(&self) -> Weak<dyn Send + Sync>
-    where
-        B: Send + Sync + 'static,
-    {
-        Arc::downgrade(&self.backing) as Weak<dyn Send + Sync>
-    }
-
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub(crate) fn chunk_capacity(&self) -> usize {
         self.backing.data.chunk_capacity()
@@ -779,17 +597,6 @@ impl<B: AsRef<[u8]>> Run<B> {
         self.prefix_filter()
             .into_iter()
             .flat_map(RunPrefixFilter::encoded)
-    }
-
-    /// Contiguous serialization only for tests of the on-disk format.
-    #[cfg(test)]
-    pub fn as_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
-        match &self.backing.data {
-            RunData::Contiguous(bytes) => std::borrow::Cow::Borrowed(bytes.as_ref()),
-            RunData::Segmented(_) => {
-                std::borrow::Cow::Owned(self.chunks().flatten().copied().collect())
-            }
-        }
     }
 }
 
@@ -860,6 +667,8 @@ fn frame_offset(entry: [u8; TABLE_ENTRY_LEN]) -> usize {
     read_u32(&entry, 0) as usize
 }
 
+#[cfg(test)]
+mod fixtures;
 #[cfg(test)]
 #[path = "tests/storage.rs"]
 mod storage_tests;

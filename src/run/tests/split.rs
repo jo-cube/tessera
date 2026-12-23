@@ -43,7 +43,7 @@ fn build(
     keys: impl IntoIterator<Item = u32>,
     seq: u64,
     value: fn(u32) -> Vec<u8>,
-) -> Run<Vec<u8>> {
+) -> Run {
     let mut builder = split_builder(dictionary);
     for i in keys {
         builder.add(&key(i), seq, Value::Bytes(&value(i))).unwrap();
@@ -59,7 +59,7 @@ fn split_builder(dictionary: &Arc<SharedDictionary>) -> RunBuilder<'_> {
 }
 
 /// Asserts that every block but the last, which may be short, is split.
-fn assert_split(run: &Run<Vec<u8>>) {
+fn assert_split(run: &Run) {
     let blocks = run.block_count();
     assert!(blocks > 1);
     assert!((0..blocks - 1).all(|block| run.view().frame(block).unwrap().layout.is_split()));
@@ -89,7 +89,7 @@ fn the_first_part_of_a_split_block_holds_its_lengths_and_keys_alone() {
 #[test]
 fn blocks_are_split_only_where_the_keys_are_a_small_part() {
     let dictionary = dictionary();
-    let split = |run: Run<Vec<u8>>| {
+    let split = |run: Run| {
         (0..run.block_count()).any(|block| run.view().frame(block).unwrap().layout.is_split())
     };
     assert!(split(build(&dictionary, 0..500, 0, value)));
@@ -153,7 +153,7 @@ fn blocks_are_split_only_where_the_keys_are_a_small_part() {
             .unwrap();
     }
     let run = builder.finish();
-    let mut reader = ReadWorkspace::new();
+    let mut reader = LookupWorkspace::default();
     for i in 0..1500 {
         let before = reader.decoded_bytes();
         let found = run.get(&irregular(i), &mut reader).unwrap().unwrap();
@@ -363,7 +363,7 @@ fn literal_planes_are_checked_and_read_in_place() {
             .unwrap();
     }
     let built = builder.finish();
-    let run = Run::new(built.as_bytes().into_owned()).unwrap();
+    let run = Run::recover(built.as_bytes()).unwrap();
     let view = run.view();
     let frame = view.frame(0).unwrap();
     let raw = frame.layout.raw_values(frame.stored).unwrap();
@@ -408,7 +408,7 @@ fn literal_planes_are_checked_and_read_in_place() {
 
 /// The bytes of one-block `run` with its payload replaced, under a valid
 /// checksum.
-fn with_payload(run: &Run<Vec<u8>>, edit: impl FnOnce(&Frame<'_>) -> (Layout, Vec<u8>)) -> Vec<u8> {
+fn with_payload(run: &Run, edit: impl FnOnce(&Frame<'_>) -> (Layout, Vec<u8>)) -> Vec<u8> {
     assert_eq!(run.block_count(), 1);
     let frame = run.view().frame(0).unwrap();
     let (layout, stored) = edit(&frame);
@@ -494,8 +494,8 @@ fn damage_is_reported_before_anything_derived_from_it() {
         let error = head.and_then(|()| cursor.load_value()).unwrap_err();
         assert_eq!(error.kind, RunCorruption::CorruptPayload);
         assert!(
-            Run::recover_with_dictionary(
-                bytes.clone(),
+            Run::recover_with(
+                &bytes,
                 &[],
                 &ChunkPool::new(0),
                 Some(Arc::clone(&dictionary)),

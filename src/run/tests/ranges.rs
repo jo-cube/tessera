@@ -44,7 +44,7 @@ fn an_empty_run_has_no_range_and_no_stored_key() {
     assert_eq!(run.key_range(), None);
     assert_eq!(run.as_bytes().len(), FOOTER);
     assert_eq!(layout(&run.as_bytes()).min_len, 0);
-    assert_eq!(Run::new(run.as_bytes()).unwrap().key_range(), None);
+    assert_eq!(Run::recover(run.as_bytes()).unwrap().key_range(), None);
 }
 
 #[test]
@@ -103,7 +103,7 @@ fn a_minimum_key_differing_from_the_first_record_is_rejected() {
         );
         put_u32(&mut bytes, l.footer + 36, sum);
         assert_eq!(
-            kind_of(Run::new(bytes).unwrap_err()),
+            kind_of(Run::recover(bytes).unwrap_err()),
             RunCorruption::InvalidKeyRange,
             "{name}"
         );
@@ -147,7 +147,7 @@ fn malformed_minimum_key_lengths_are_rejected_on_open() {
         put_u32(&mut bytes, l.footer + 20, value);
         let error = RunView::open(&bytes).unwrap_err();
         assert_eq!(kind_of(error), kind, "{name}");
-        assert_eq!(kind_of(Run::new(bytes).unwrap_err()), kind, "{name}");
+        assert_eq!(kind_of(Run::recover(bytes).unwrap_err()), kind, "{name}");
     }
 }
 
@@ -174,12 +174,12 @@ fn a_shortened_minimum_key_is_rejected() {
     let l = layout(&original);
     let mut bytes = original.clone();
     put_u32(&mut bytes, l.footer + 20, 4);
-    assert!(Run::new(bytes).is_err());
+    assert!(Run::recover(bytes).is_err());
 }
 
 #[test]
 fn an_empty_run_with_a_stored_minimum_is_rejected() {
-    let mut bytes = build(Codec::Zstd, &[], SMALL_BLOCK).as_bytes().to_vec();
+    let mut bytes = build(Codec::Zstd, &[], SMALL_BLOCK).as_bytes();
     put_u32(&mut bytes, 20, 1);
     let error = RunView::open(&bytes).unwrap_err();
     assert_eq!(kind_of(error), RunCorruption::InvalidFooter);

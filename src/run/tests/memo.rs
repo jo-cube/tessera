@@ -1,7 +1,7 @@
 use super::*;
 use crate::run::RunBuilder;
 
-fn run(value: &[u8], records: u32) -> Run<Vec<u8>> {
+fn run(value: &[u8], records: u32) -> Run {
     let mut builder = RunBuilder::with_target_block_compressed(Codec::Zstd, 1024);
     for i in 0..records {
         builder
@@ -302,7 +302,7 @@ fn lookup_observer_distinguishes_shared_hits_from_local_memo_hits() {
     assert_eq!(*hits.borrow(), [false, true, false, true, false, true]);
 }
 
-fn distinct_fixed_run(seed: u8, records: u32) -> Run<Vec<u8>> {
+fn distinct_fixed_run(seed: u8, records: u32) -> Run {
     let mut builder = RunBuilder::with_target_block_compressed(Codec::Zstd, 1024);
     for i in 0..records {
         let val: [u8; 16] = std::array::from_fn(|b| {

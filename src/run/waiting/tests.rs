@@ -1,7 +1,7 @@
 use super::values::Flush;
 use super::*;
 use crate::PrefixFilter;
-use crate::run::{ReadWorkspace, Run, RunBuilder};
+use crate::run::{LookupWorkspace, ReadWorkspace, Run, RunBuilder};
 use std::collections::BTreeMap;
 
 const ALL: Span<'static> = Span { lo: &[], hi: None };
@@ -29,7 +29,7 @@ fn gather(
     pool: &ChunkPool,
     inputs: &[Stream],
     dictionary: Option<&Arc<SharedDictionary>>,
-) -> Result<(Run<Vec<u8>>, usize), Error> {
+) -> Result<(Run, usize), Error> {
     let mut builder = RunBuilder::in_pool(Codec::Zstd, crate::run::TARGET_BLOCK_COMPRESSED, pool);
     builder.set_dictionary(dictionary);
     let mut values = Values::default();
@@ -163,7 +163,7 @@ fn prepared_waiting_pages_and_packed_blocks_share_a_decoder_dictionary() {
         }
         let (run, _) = gather(&pool, &files, Some(&dict)).unwrap();
         assert_eq!(run.len(), model.len());
-        let (mut values, mut blocks) = (Values::default(), ReadWorkspace::default());
+        let (mut values, mut blocks) = (Values::default(), LookupWorkspace::default());
         for (key, value) in &model {
             assert_eq!(get(&files, key, &mut values), Some(update(value)));
             let found = run.get(key, &mut blocks).unwrap().unwrap();

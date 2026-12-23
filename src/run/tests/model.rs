@@ -9,7 +9,7 @@ use super::{Owned, build_with, case_keys, edge_builder, edge_records, owned_reco
 use crate::PrefixFilter;
 use crate::block::Value;
 use crate::chunk::ChunkPool;
-use crate::run::{PersistedFilters, ReadWorkspace, Run, SharedDictionary};
+use crate::run::{LookupWorkspace, PersistedFilters, ReadWorkspace, Run, SharedDictionary};
 use crate::test_support::{Rng, near};
 
 /// Bounds a collecting loop, so a cursor that stops advancing fails.
@@ -61,7 +61,7 @@ fn value_of(value: Value<'_>) -> Option<Vec<u8>> {
     }
 }
 
-fn versions(run: &Run<Vec<u8>>, ws: &mut ReadWorkspace) -> Vec<Owned> {
+fn versions(run: &Run, ws: &mut ReadWorkspace) -> Vec<Owned> {
     let mut cursor = run.cursor(ws);
     let mut out = Vec::new();
     while let Some(record) = cursor.next_record().unwrap() {
@@ -89,6 +89,7 @@ fn runs(seed: u64, cases: usize) {
     let dictionary = dictionary();
     let mut rng = Rng(seed);
     let mut ws = ReadWorkspace::new();
+    let mut lookups = LookupWorkspace::default();
     // Runs with a usable partition filter, with a key spanning blocks, with
     // a key at the limit, and with no records.
     let mut reach = [0; 4];
@@ -145,7 +146,7 @@ fn runs(seed: u64, cases: usize) {
         let dict = (run.view().dictionary_id != 0).then(|| Arc::clone(&dictionary));
         let reload = |keys: &[u8], prefix: &[u8], tag| {
             let filters = PersistedFilters { keys, prefix, tag };
-            let bytes = run.as_bytes().into_owned();
+            let bytes = run.as_bytes();
             Run::recover_persisted(bytes, filters, &ChunkPool::new(0), dict.clone())
                 .unwrap()
                 .0
@@ -193,11 +194,11 @@ fn runs(seed: u64, cases: usize) {
             for probe in &probes {
                 let want = newest.get(probe.as_slice()).map(|r| (r.1, r.2.clone()));
                 let found = read
-                    .get(probe, &mut ws)
+                    .get(probe, &mut lookups)
                     .unwrap()
                     .map(|v| (v.seq, value_of(v.value)));
                 assert_eq!(found, want, "{context} {probe:02x?}");
-                let viewed = read.view().get(probe, &mut ws).unwrap().map(|v| v.seq);
+                let viewed = read.view().get(probe, &mut lookups).unwrap().map(|v| v.seq);
                 assert_eq!(viewed, want.as_ref().map(|w| w.0), "{context}");
                 if want.is_some() {
                     assert!(!read.excludes(probe, &mut None), "{context} {probe:02x?}");

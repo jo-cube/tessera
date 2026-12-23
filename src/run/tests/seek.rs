@@ -169,7 +169,7 @@ fn a_corrupt_frame_fails_a_seek_until_a_later_seek_succeeds() {
     let records = numbered(0..300);
     for codec in COMPRESSED {
         let run = build(codec, &records, SMALL_BLOCK);
-        let mut bytes = run.as_bytes().to_vec();
+        let mut bytes = run.as_bytes();
         let starts = frame_starts(&bytes);
         bytes[starts[1] + 12] ^= 0xFF;
         let view = RunView::open(&bytes).unwrap();
@@ -207,7 +207,7 @@ fn a_failed_decode_forgets_the_block_it_overwrote() {
     let records = numbered(0..300);
     for codec in COMPRESSED {
         let run = build(codec, &records, SMALL_BLOCK);
-        let mut bytes = run.as_bytes().to_vec();
+        let mut bytes = run.as_bytes();
         let starts = frame_starts(&bytes);
         let (start, end) = (starts[1], starts[2]);
         let stored = &mut bytes[start + 12..end];
@@ -246,7 +246,7 @@ fn iteration_stops_at_a_corrupt_frame_it_crosses_into() {
     let records = numbered(0..300);
     for codec in COMPRESSED {
         let run = build(codec, &records, SMALL_BLOCK);
-        let mut bytes = run.as_bytes().to_vec();
+        let mut bytes = run.as_bytes();
         let starts = frame_starts(&bytes);
         bytes[starts[2] + 12] ^= 0xFF;
         let view = RunView::open(&bytes).unwrap();
@@ -277,7 +277,7 @@ fn an_unknown_codec_fails_a_seek_in_any_run() {
     let records = numbered(0..100);
     for codec in CODECS {
         let run = build(codec, &records, SMALL_BLOCK);
-        let mut bytes = run.as_bytes().to_vec();
+        let mut bytes = run.as_bytes();
         let starts = frame_starts(&bytes);
         bytes[starts[0]] = (bytes[starts[0]] & !3) | 3;
         let view = RunView::open(&bytes).unwrap();
@@ -335,7 +335,7 @@ fn peek_reports_a_corrupt_frame_and_leaves_a_seek_able_to_recover() {
     let records = numbered(0..300);
     for codec in COMPRESSED {
         let run = build(codec, &records, SMALL_BLOCK);
-        let mut bytes = run.as_bytes().to_vec();
+        let mut bytes = run.as_bytes();
         let starts = frame_starts(&bytes);
         bytes[starts[1] + 12] ^= 0xFF;
         let view = RunView::open(&bytes).unwrap();
