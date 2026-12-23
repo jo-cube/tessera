@@ -187,17 +187,28 @@ impl fmt::Debug for KeyFilter {
     }
 }
 
+/// Grow only when full, within the remaining budget. Only a capacity
+/// change can increase a multi-level builder's high-water mark.
+fn push_hash(hashes: &mut Vec<u64>, hash: u64, first: usize, remaining: usize) -> bool {
+    let len = hashes.len();
+    let full = len == hashes.capacity();
+    if full {
+        let grown = (len * 2).max(first).min(len + remaining);
+        hashes.reserve_exact(grown - len);
+    }
+    hashes.push(hash);
+    full
+}
+
 /// The hashes of a run's distinct user keys, collected while it is built.
 ///
 /// The buffer grows by explicit doubling and never past `limit` hashes, so
-/// its capacity stays below twice the keys seen and at most `limit`. A run
+/// after the initial reserve its capacity stays below twice the keys seen. A run
 /// with more distinct keys than `limit` gets no filter.
 #[derive(Debug)]
 pub(crate) struct KeyHashes {
     hashes: Vec<u64>,
     limit: usize,
-    /// Set once more than `limit` distinct keys were seen.
-    over: bool,
 }
 
 impl KeyHashes {
@@ -209,7 +220,6 @@ impl KeyHashes {
         Self {
             hashes: Vec::new(),
             limit: limit.min(MAX_FILTER_KEYS),
-            over: false,
         }
     }
 
@@ -232,7 +242,7 @@ impl KeyHashes {
     }
 
     fn give_up(&mut self) {
-        self.over = true;
+        self.limit = 0;
         self.hashes = Vec::new();
     }
 
@@ -240,16 +250,13 @@ impl KeyHashes {
     /// adjacent and hash alike. Two adjacent distinct keys with one hash are
     /// also kept once, which sets the same bits.
     pub(crate) fn add(&mut self, key: &[u8]) {
-        if !self.over {
+        if !self.disabled() {
             self.add_hash(hash(key));
         }
     }
 
     /// Notes a key by its hash, as [`add`](Self::add) does.
-    pub(crate) fn add_hash(&mut self, hash: u64) {
-        if self.over {
-            return;
-        }
+    fn add_hash(&mut self, hash: u64) {
         if self.hashes.last() == Some(&hash) {
             return;
         }
@@ -258,19 +265,11 @@ impl KeyHashes {
             self.give_up();
             return;
         }
-        if len == self.hashes.capacity() {
-            // Checked before growing; the allocator may round up.
-            let grown = (len * 2).max(FIRST_RESERVE).min(self.limit);
-            self.hashes.reserve_exact(grown - len);
-        }
-        self.hashes.push(hash);
+        push_hash(&mut self.hashes, hash, FIRST_RESERVE, self.limit - len);
     }
 
     /// The filter, or `None` for no keys or too many.
     pub(crate) fn finish(self) -> Option<KeyFilter> {
-        if self.over {
-            return None;
-        }
         let build_bytes = self.held_bytes();
         let count = self.hashes.len();
         KeyFilter::from_hashes(self.hashes.into_iter(), count, build_bytes)
@@ -278,9 +277,12 @@ impl KeyHashes {
 }
 
 /// A bottom run keeps a prefix filter only if it holds at least this many
-/// records per distinct prefix, so the filter costs at most 10/16 of a bit
-/// per record on bottom runs.
+/// records per distinct prefix at a level, before rounding to whole blocks.
 const BOTTOM_RECORDS_PER_PREFIX: usize = 16;
+
+fn keep_level(bottom: bool, records: usize, distinct: usize) -> bool {
+    !bottom || distinct <= records / BOTTOM_RECORDS_PER_PREFIX
+}
 
 /// One prefix hash emitted by [`PrefixChanges`], tagged with its 0-based level
 /// (`0` for single-level rules, `0..64` for [`PrefixFilter::SegmentsUpTo`]).
@@ -521,20 +523,17 @@ impl MultiPrefixHashes {
     }
 
     fn drop_largest(&mut self) {
-        let mut pick: Option<(usize, usize)> = None;
-        for (idx, hashes) in self.levels.iter().enumerate() {
-            if self.over & (1u64 << idx) != 0 || hashes.is_empty() {
-                continue;
-            }
-            if pick.is_none_or(|(_, best_len)| hashes.len() >= best_len) {
-                pick = Some((idx, hashes.len()));
-            }
-        }
-        if let Some((idx, len)) = pick {
-            self.over |= 1u64 << idx;
-            self.total -= len;
-            self.levels[idx] = Vec::new();
-        }
+        // Dropped levels are empty. Break ties in favour of keeping
+        // the shallower level.
+        let (idx, hashes) = self
+            .levels
+            .iter_mut()
+            .enumerate()
+            .max_by_key(|(_, h)| h.len())
+            .expect("full hash budget");
+        self.over |= 1u64 << idx;
+        self.total -= hashes.len();
+        *hashes = Vec::new();
     }
 
     fn add_entry(&mut self, entry: PrefixEntry) {
@@ -545,7 +544,7 @@ impl MultiPrefixHashes {
         if idx < self.levels.len() && self.levels[idx].last() == Some(&entry.hash) {
             return;
         }
-        while self.total >= self.limit {
+        if self.total == self.limit {
             self.drop_largest();
             if (self.over & (1u64 << idx)) != 0 {
                 return;
@@ -554,16 +553,15 @@ impl MultiPrefixHashes {
         if self.levels.len() <= idx {
             self.levels.resize_with(idx + 1, Vec::new);
         }
-        let hashes = &mut self.levels[idx];
-        let len = hashes.len();
-        if len == hashes.capacity() {
-            let remaining = self.limit - self.total;
-            let grown = (len * 2).max(MULTI_FIRST_RESERVE).min(len + remaining);
-            hashes.reserve_exact(grown - len);
+        if push_hash(
+            &mut self.levels[idx],
+            entry.hash,
+            MULTI_FIRST_RESERVE,
+            self.limit - self.total,
+        ) {
+            self.peak_bytes = self.peak_bytes.max(self.held_bytes());
         }
-        hashes.push(entry.hash);
         self.total += 1;
-        self.peak_bytes = self.peak_bytes.max(self.held_bytes());
     }
 
     fn finish(self, records: usize, bottom: bool, tag: u64) -> Option<RunPrefixFilter> {
@@ -574,7 +572,7 @@ impl MultiPrefixHashes {
                 continue;
             }
             let distinct = self.levels.get(idx).map_or(0, Vec::len);
-            if !bottom || distinct.saturating_mul(BOTTOM_RECORDS_PER_PREFIX) <= records {
+            if keep_level(bottom, records, distinct) {
                 kept |= 1u64 << idx;
                 total_kept += distinct;
             }
@@ -630,7 +628,7 @@ impl PrefixHashes {
     pub(crate) fn add(&mut self, key: &[u8]) {
         match &mut self.kind {
             PrefixHashesKind::Single(hashes) => {
-                if !hashes.over {
+                if !hashes.disabled() {
                     self.changes
                         .for_each_new(key, |entry| hashes.add_hash(entry.hash));
                 }
@@ -651,7 +649,7 @@ impl PrefixHashes {
         match self.kind {
             PrefixHashesKind::Single(hashes) => {
                 let distinct = hashes.hashes.len();
-                if self.bottom && distinct.saturating_mul(BOTTOM_RECORDS_PER_PREFIX) > records {
+                if !keep_level(self.bottom, records, distinct) {
                     return None;
                 }
                 let filter = hashes.finish()?;
@@ -673,10 +671,8 @@ enum ChangesState {
         max_levels: usize,
         /// Bytes of the previous key through its deepest matched `delim`.
         last: Vec<u8>,
-        /// Byte offset of each matched `delim` in `last` (strictly increasing).
-        last_ends: Vec<usize>,
-        /// FNV-1a running state right after each matched `delim`.
-        last_fnv: Vec<u64>,
+        /// Delimiter offsets in `last` and FNV state just after each delimiter.
+        levels: Vec<(usize, u64)>,
     },
 }
 
@@ -716,8 +712,7 @@ impl PrefixChanges {
                 delim,
                 max_levels: count.min(MAX_SEGMENT_LEVELS),
                 last: Vec::new(),
-                last_ends: Vec::new(),
-                last_fnv: Vec::new(),
+                levels: Vec::new(),
             },
             _ => ChangesState::Single {
                 last: Vec::new(),
@@ -740,15 +735,9 @@ impl PrefixChanges {
     pub(crate) fn reset(&mut self) {
         match &mut self.state {
             ChangesState::Single { seen, .. } => *seen = false,
-            ChangesState::Multi {
-                last,
-                last_ends,
-                last_fnv,
-                ..
-            } => {
+            ChangesState::Multi { last, levels, .. } => {
                 last.clear();
-                last_ends.clear();
-                last_fnv.clear();
+                levels.clear();
             }
         }
     }
@@ -784,30 +773,26 @@ impl PrefixChanges {
                 delim,
                 max_levels,
                 last,
-                last_ends,
-                last_fnv,
+                levels,
             } => {
-                if last_ends.len() == *max_levels && key.starts_with(last) {
+                if levels.len() == *max_levels && key.starts_with(last) {
                     return;
                 }
-                let matched = if last_ends.is_empty() {
+                let matched = if levels.is_empty() {
                     0
                 } else {
                     let shared = crate::block::common_prefix_len(last, key);
-                    last_ends.partition_point(|&end| end < shared)
+                    levels.partition_point(|&(end, _)| end < shared)
                 };
-                last_ends.truncate(matched);
-                last_fnv.truncate(matched);
-                let (start, mut h) = if matched == 0 {
-                    (0, FNV_OFFSET)
-                } else {
-                    (last_ends[matched - 1] + 1, last_fnv[matched - 1])
-                };
+                levels.truncate(matched);
+                let (start, mut h) = levels
+                    .last()
+                    .map_or((0, FNV_OFFSET), |&(end, h)| (end + 1, h));
                 let delim = *delim;
                 let max_levels = *max_levels;
                 for (offset, &byte) in key[start..].iter().enumerate() {
                     if byte == delim {
-                        let level = last_ends.len() as u8;
+                        let level = levels.len() as u8;
                         let digest = finalize(h);
                         #[cfg(feature = "diagnostics")]
                         if self.count_built {
@@ -818,17 +803,16 @@ impl PrefixChanges {
                             hash: digest,
                         });
                         h = fnv_byte(h, byte);
-                        last_ends.push(start + offset);
-                        last_fnv.push(h);
-                        if last_ends.len() == max_levels {
+                        levels.push((start + offset, h));
+                        if levels.len() == max_levels {
                             break;
                         }
                     } else {
                         h = fnv_byte(h, byte);
                     }
                 }
-                if let Some(&end) = last_ends.last() {
-                    if last_ends.len() == matched {
+                if let Some(&(end, _)) = levels.last() {
+                    if levels.len() == matched {
                         last.truncate(end + 1);
                     } else {
                         last.truncate(start);
@@ -1300,6 +1284,8 @@ mod tests {
         assert!(hashes.held_bytes() <= 5_000 * 8, "{}", hashes.held_bytes());
         assert!(hashes.held_bytes() < 2 * 3_000 * 8 + 64);
         hashes.limit_to(2_000);
-        assert_eq!((hashes.over, hashes.held_bytes()), (true, 0));
+        assert_eq!((hashes.disabled(), hashes.held_bytes()), (true, 0));
+        hashes.add(b"another");
+        assert!(hashes.finish().is_none());
     }
 }
