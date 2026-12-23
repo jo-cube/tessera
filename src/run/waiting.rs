@@ -278,15 +278,14 @@ impl Output {
 
 /// A key-only merge of one span, in sorted files of about `target` raw
 /// bytes. A file is the unit in which keys and values are freed, so narrow
-/// files let a later job give memory back as it goes. The caller knows
-/// which unselected inputs may still contain a deleted key.
+/// files let a later job give memory back as it goes. Deletions stay, because
+/// an older file may still hold the key.
 pub(crate) fn merge(
     pool: &ChunkPool,
     inputs: &[Stream],
     span: Span<'_>,
     target: u64,
     prefix: crate::PrefixFilter,
-    mut keep_delete: impl FnMut(&[u8]) -> bool,
 ) -> Result<Vec<Stream>, Error> {
     let mut weight = 0;
     let mut rows = 0.0;
@@ -303,9 +302,6 @@ pub(crate) fn merge(
     let mut done = Vec::with_capacity(files as usize);
     let mut out = Output::new(inputs, rows, prefix);
     while let Some((key, input, m)) = heads.next()? {
-        if m.len == DELETE && !keep_delete(key) {
-            continue;
-        }
         if out.keys.weight >= limit && out.keys.weight > 0 && done.len() + 1 < files as usize {
             done.push(std::mem::replace(&mut out, Output::new(inputs, rows, prefix)).finish(pool));
         }

@@ -115,10 +115,6 @@ impl Counters {
 pub(crate) struct ChunkPool(Arc<Pool>);
 
 impl ChunkPool {
-    pub(crate) fn new(reserve_bytes: usize) -> Self {
-        Self::with_slots(reserve_bytes, 1)
-    }
-
     pub(crate) fn with_slots(reserve_bytes: usize, slots: usize) -> Self {
         let count = slots.max(1);
         let ledger = Ledger::new();
@@ -373,6 +369,12 @@ impl fmt::Debug for Chunk {
 mod tests {
     use super::*;
     use crate::test_support::Rng;
+
+    impl ChunkPool {
+        pub(crate) fn new(reserve_bytes: usize) -> Self {
+            Self::with_slots(reserve_bytes, 1)
+        }
+    }
 
     /// What chunks were taken for and do not use is charged as slack, by
     /// whichever slot, whatever is copied, resized or returned.

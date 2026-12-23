@@ -149,12 +149,10 @@ impl Work {
                 if self.job.plan.kind == Kind::Merge {
                     scratch.release_gather();
                     let target = (self.job.raw / FILES).max(SMALLEST_FILE);
-                    return Ok(
-                        waiting::merge(pool, &inputs, span, target, prefix, |_| true)?
-                            .into_iter()
-                            .map(Data::Waiting)
-                            .collect(),
-                    );
+                    return Ok(waiting::merge(pool, &inputs, span, target, prefix)?
+                        .into_iter()
+                        .map(Data::Waiting)
+                        .collect());
                 }
                 let keep = |_: &[u8]| !self.job.plan.bottom;
                 let mut sampled = 0u64;

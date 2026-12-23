@@ -10,7 +10,7 @@ use super::settled::SettledCounts;
 use super::storage::Packing;
 use super::{
     CorruptRun, FOOTER_LEN, FORMAT_VERSION, MAGIC, MAX_BLOCK_SIZE, TABLE_ENTRY_LEN,
-    TARGET_BLOCK_COMPRESSED, TARGET_BLOCK_LEN, frame, raw_block_cap,
+    TARGET_BLOCK_LEN, frame, raw_block_cap,
     reader::{BlockSizes, Run},
 };
 use crate::block::{
@@ -118,22 +118,11 @@ pub struct RunBuilder<'d> {
     oversized: Option<Charge>,
 }
 
-impl Default for RunBuilder<'_> {
-    fn default() -> Self {
-        Self::new(Codec::default())
-    }
-}
 impl<'d> RunBuilder<'d> {
     pub(crate) fn batch_accounting(&mut self) {
         self.storage.batch_accounting();
     }
 
-    pub fn new(encoding: impl Into<Encoding>) -> Self {
-        Self::with_target_block_compressed(encoding, TARGET_BLOCK_COMPRESSED)
-    }
-    pub fn with_target_block_compressed(encoding: impl Into<Encoding>, target: usize) -> Self {
-        Self::in_pool(encoding, target, &ChunkPool::new(0))
-    }
     pub(crate) fn in_pool(encoding: impl Into<Encoding>, target: usize, pool: &ChunkPool) -> Self {
         let encoding = encoding.into();
         let target = target.clamp(1, MAX_BLOCK_SIZE);
@@ -778,8 +767,20 @@ impl fmt::Debug for RunBuilder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run::TARGET_BLOCK_COMPRESSED;
 
     impl<'d> RunBuilder<'d> {
+        pub(crate) fn new(encoding: impl Into<Encoding>) -> Self {
+            Self::with_target_block_compressed(encoding, TARGET_BLOCK_COMPRESSED)
+        }
+
+        pub(crate) fn with_target_block_compressed(
+            encoding: impl Into<Encoding>,
+            target: usize,
+        ) -> Self {
+            Self::in_pool(encoding, target, &ChunkPool::new(0))
+        }
+
         /// Fixed targets used by physical reader tests, including tiny blocks.
         pub(crate) fn with_raw_block_target(encoding: impl Into<Encoding>, target: usize) -> Self {
             let mut builder = Self::with_target_block_compressed(encoding, MAX_BLOCK_SIZE);

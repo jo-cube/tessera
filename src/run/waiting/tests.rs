@@ -66,7 +66,7 @@ fn gather(
 }
 
 fn merge_all(pool: &ChunkPool, inputs: &[Stream], target: u64) -> Result<Vec<Stream>, Error> {
-    merge(pool, inputs, ALL, target, PrefixFilter::None, |_| true)
+    merge(pool, inputs, ALL, target, PrefixFilter::None)
 }
 
 fn update(value: &Option<Vec<u8>>) -> Value<'_> {
@@ -326,12 +326,7 @@ fn a_filled_file_copies_only_the_pages_it_refers_to() {
     ];
     let parts: Vec<_> = half
         .iter()
-        .flat_map(|span| {
-            merge(&pool, &slices, *span, u64::MAX, PrefixFilter::None, |_| {
-                true
-            })
-            .unwrap()
-        })
+        .flat_map(|span| merge(&pool, &slices, *span, u64::MAX, PrefixFilter::None).unwrap())
         .collect();
     assert_eq!(parts.len(), 2);
     drop(slices);
@@ -523,7 +518,7 @@ fn waiting_prefixes_include_deletions_and_survive_key_merges() {
     flush
         .flush_streams(&pool, rule, rows.into_iter(), &mut files)
         .unwrap();
-    let merged = merge(&pool, &files, ALL, u64::MAX, rule, |_| true).unwrap();
+    let merged = merge(&pool, &files, ALL, u64::MAX, rule).unwrap();
     for file in files.iter().chain(&merged) {
         for key in [b"a/x/", b"z/y/"] {
             assert!(!file.excludes_prefix(&rule.probe(key).unwrap()));
