@@ -338,7 +338,7 @@ fn a_writer_can_reclaim_idle_buffers_but_skips_a_lookup_in_progress() {
     for (over, left) in [(2048, 4096), (6144, 0)] {
         std::thread::scope(|scope| {
             let ((idle, is_idle), (done, wait)) = (mpsc::channel(), mpsc::channel::<()>());
-            scope.spawn(move || {
+            let other = scope.spawn(move || {
                 pool.with_buffers(|buffers| buffers.value = vec![7; 4096]);
                 idle.send(()).unwrap();
                 let _ = wait.recv();
@@ -349,6 +349,8 @@ fn a_writer_can_reclaim_idle_buffers_but_skips_a_lookup_in_progress() {
             pool.reclaim_idle(ceiling);
             assert_eq!(ledger.held(Account::Readers), left);
             drop(done);
+            // Unlike the end of the scope, this waits until its buffers are gone.
+            other.join().unwrap();
         });
     }
 }
