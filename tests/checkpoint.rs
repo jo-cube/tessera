@@ -183,18 +183,23 @@ fn recovered_runs_keep_their_block_size_until_they_are_rewritten() {
 fn bottom_runs_have_no_filters_before_and_after_a_recovery() {
     let dir = Scratch::new("bottom-no-filter");
     let engine = Engine::in_memory(Options::default()).unwrap();
+    engine.core.waves.freeze_time();
     for version in [b"old", b"new"] {
         for key in [b"a", b"c", b"e"] {
             engine.ks().put(key, version).unwrap();
         }
         engine.flush().unwrap();
     }
-    assert!(engine.engine_stats().filter_bytes > 0);
+    let before = engine.engine_stats();
+    assert_eq!(before.max_overlap, 2);
+    assert!(before.filter_bytes > 0);
     engine.wait_for_compaction().unwrap();
     assert_eq!(engine.engine_stats().filter_bytes, 0);
     engine.checkpoint_to(&dir.0).unwrap();
     let recovered = Engine::open(&dir.0, Options::default()).unwrap();
-    assert_eq!(recovered.engine_stats().filter_bytes, 0);
+    let after = recovered.engine_stats();
+    assert_eq!(after.max_overlap, 1);
+    assert_eq!(after.filter_bytes, 0);
     assert_eq!(get(&recovered, b"c").unwrap(), b"new");
     assert_eq!(get(&recovered, b"b"), None);
     // A file above them has one.
