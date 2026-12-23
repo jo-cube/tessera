@@ -1,7 +1,6 @@
-//! Read-heavy threads over one keyspace: each thread takes its own `Reader`
-//! and keeps it, so its buffers and decompression contexts are reused
-//! across point reads, multi-gets and range scans while a writer updates
-//! the data.
+//! Each thread reuses one latest-state reader while a writer updates the
+//! keyspace. Separate calls may see different versions. Each multi-get
+//! and each scan sees a consistent set of records.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -15,8 +14,7 @@ fn key(i: u32) -> Vec<u8> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Both caches default to off. Try the record cache for repeated reads
-    // of rarely updated keys or the block cache for nearby keys.
+    // Both shared caches stay off here. Reader buffers are still reusable.
     // Size the table so the sorted initial batch goes straight into runs.
     let mut options = Options::default();
     options.memtable_size = 1 << 20;

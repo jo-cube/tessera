@@ -49,9 +49,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::temp_dir().join(format!("tessera-keyspaces-{}", std::process::id()));
     std::fs::create_dir(&dir)?;
 
-    // Route by customer prefix (`{customer}/...`) so per-customer batches and
-    // prefix scans touch one memtable partition, and enable a matching prefix
-    // filter on the customer index so absent-customer scans skip unrelated runs.
+    // Route each customer’s keys together across both keyspaces. The index's
+    // separate filter lets a scan rule out some files after the tables flush.
     let mut options = Options::default();
     options.partition_key = PartitionKey::Segments {
         delim: b'/',
@@ -100,8 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let engine = Engine::open(&dir, options)?;
     assert_eq!(engine.keyspaces(), ["orders", "orders.by-customer"]);
-    // After a reopen, look the keyspaces up rather than create them, so a
-    // misspelt name fails instead of reading an empty keyspace.
+    // Require both names. A typo in keyspace() would create an empty keyspace.
     let orders = engine.existing_keyspace("orders")?.expect("recovered");
     let by_customer = engine
         .existing_keyspace("orders.by-customer")?

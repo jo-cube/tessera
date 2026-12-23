@@ -3,7 +3,8 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use tessera::{Engine, Options, WriteBatch};
 
-    // Use an application-owned directory for persistent checkpoints.
+    // This example removes its temporary directory after checking recovery.
+    // Use a stable, application-owned path across real restarts.
     let dir = std::env::temp_dir().join(format!("tessera-basic-{}", std::process::id()));
     std::fs::create_dir(&dir)?;
     let mut options = Options::default();
@@ -39,6 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(reader);
     drop(snapshot);
 
+    // Closing alone would discard the updates.
     engine.checkpoint_with(b"schema=1")?;
     drop(users);
     engine.close()?;
