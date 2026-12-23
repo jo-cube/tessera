@@ -176,6 +176,7 @@ pub(crate) fn mutate(
     bytes
 }
 
+/// An empty folder that goes away with its value.
 pub(crate) struct Scratch(pub(crate) std::path::PathBuf);
 
 /// How long a test waits for another thread before it reports a hang. It
@@ -202,7 +203,7 @@ impl Scratch {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "tessera-hardening-{name}-{}-{}",
+            "tessera-{name}-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));

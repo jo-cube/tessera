@@ -568,6 +568,7 @@ fn collect(mut scan: crate::engine::Scan<'_>) -> Vec<(Vec<u8>, Vec<u8>)> {
     while let Some((key, value)) = scan.next().unwrap() {
         found.push((key.to_vec(), value.to_vec()));
     }
+    assert_eq!(scan.next().unwrap(), None, "a finished scan goes on");
     found
 }
 

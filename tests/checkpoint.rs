@@ -11,24 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use crate::engine::{Compression, Engine, ErrorKind, Options};
+use crate::test_support::Scratch;
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("tessera-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        Self(path)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn contents(engine: &Engine, prefix: &[u8]) -> Model {
     snapshot_contents(&engine.snapshot(), &engine.ks(), prefix)

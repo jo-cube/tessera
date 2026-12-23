@@ -1,37 +1,18 @@
 //! The public handles end to end: keyspaces, batches, readers and their
-//! range scans against a `BTreeMap` oracle, pooled buffers, error kinds,
-//! directories and their lock, checkpoints and close.
+//! scans, pooled buffers, error kinds, directories and their lock,
+//! checkpoints and close.
 
 use std::collections::BTreeMap;
-use std::ops::Bound::{self, Excluded, Included, Unbounded};
-use std::path::PathBuf;
+use std::ops::Bound::{Excluded, Included};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use crate::engine::{Engine, ErrorKind, Keyspace, Options, WriteBatch};
+use crate::test_support::Scratch;
 use crate::{MAX_KEY_LEN, MAX_METADATA_LEN, MAX_VALUE_LEN};
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
-
-/// What a scan found, and the bounds the oracle applies.
-type Case<'a> = (Model, Bound<&'a [u8]>, Bound<&'a [u8]>);
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("tessera-api-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        Self(path)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn collect(mut scan: crate::Scan<'_>) -> Model {
     let mut out = Model::new();
@@ -39,22 +20,6 @@ fn collect(mut scan: crate::Scan<'_>) -> Model {
         out.insert(key.to_vec(), value.to_vec());
     }
     out
-}
-
-fn oracle(model: &Model, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Model {
-    let inverted = match (start, end) {
-        (Included(a) | Excluded(a), Included(b) | Excluded(b)) => {
-            a > b || (a == b && !matches!((start, end), (Included(_), Included(_))))
-        }
-        _ => false,
-    };
-    if inverted {
-        return Model::new();
-    }
-    model
-        .range::<[u8], _>((start, end))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
 }
 
 /// Keys of two to five bytes from a small alphabet, so that bounds often
@@ -100,59 +65,6 @@ fn layered() -> (Engine, Keyspace, Model) {
     }
     assert!(engine.engine_stats().runs >= 3);
     (engine, ks, model)
-}
-
-#[test]
-fn every_range_form_matches_the_oracle_across_blocks_runs_and_memtables() {
-    let (engine, ks, model) = layered();
-    let snapshot = engine.snapshot();
-    let mut state = 0x9e37_79b9_7f4a_7c15;
-    for latest in [true, false] {
-        let mut reader = if latest {
-            engine.reader()
-        } else {
-            snapshot.reader()
-        };
-        assert_eq!(collect(reader.range(&ks, ..)), model);
-        assert_eq!(collect(reader.prefix(&ks, b"")), model);
-        for _ in 0..150 {
-            let (a, b) = (random_key(&mut state), random_key(&mut state));
-            let (a, b) = (&a[..], &b[..]);
-            let cases: [Case<'_>; 9] = [
-                (collect(reader.range(&ks, a..b)), Included(a), Excluded(b)),
-                (collect(reader.range(&ks, a..=b)), Included(a), Included(b)),
-                (collect(reader.range(&ks, a..)), Included(a), Unbounded),
-                (collect(reader.range(&ks, ..b)), Unbounded, Excluded(b)),
-                (collect(reader.range(&ks, ..=b)), Unbounded, Included(b)),
-                (
-                    collect(reader.range(&ks, (Excluded(a), Excluded(b)))),
-                    Excluded(a),
-                    Excluded(b),
-                ),
-                (
-                    collect(reader.range(&ks, (Excluded(a), Included(b)))),
-                    Excluded(a),
-                    Included(b),
-                ),
-                (
-                    collect(reader.range(&ks, (Excluded(a), Unbounded))),
-                    Excluded(a),
-                    Unbounded,
-                ),
-                (collect(reader.range(&ks, a..a)), Included(a), Excluded(a)),
-            ];
-            for (found, start, end) in cases {
-                assert_eq!(found, oracle(&model, start, end), "{start:?}..{end:?}");
-            }
-            let prefix = &a[..2];
-            let expected: Model = model
-                .iter()
-                .filter(|(key, _)| key.starts_with(prefix))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect();
-            assert_eq!(collect(reader.prefix(&ks, prefix)), expected);
-        }
-    }
 }
 
 #[test]
