@@ -321,7 +321,8 @@ impl BlockCache {
             shard.charged += bytes;
             shard.charge_in_ledger();
         }
-        let word = (hash as usize) & (shard.doorkeeper.len() - 1);
+        // Bit zero is always set to distinguish a hash from an empty word.
+        let word = ((hash >> 1) as usize) & (shard.doorkeeper.len() - 1);
         if std::mem::replace(&mut shard.doorkeeper[word], hash) == hash {
             shard.doorkeeper[word] = 0;
             Probe::Admit
@@ -604,6 +605,17 @@ mod tests {
         let ledger = Ledger::new();
         let cache = BlockCache::with_shards(bytes, shards, &ledger);
         (ledger, cache)
+    }
+
+    #[test]
+    fn first_misses_can_fill_every_doorkeeper_word() {
+        let (_, cache) = cache(64 << 10, 1);
+        for block in 0..4096 {
+            assert!(matches!(cache.get(1, block), Probe::Miss));
+        }
+        let shard = lock(&cache.shards[0].0);
+        assert_eq!(shard.doorkeeper.len(), MIN_DOORKEEPER_WORDS);
+        assert!(shard.doorkeeper.iter().all(|&hash| hash != 0));
     }
 
     #[test]
