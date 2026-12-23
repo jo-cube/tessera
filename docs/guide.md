@@ -238,9 +238,10 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   starts after they return (a checkpoint already past its cut keeps the
   catalog at that cut).
 - **Overhead.** Each keyspace has its own files, indexes and filters.
-  Each keyspace [trains a dictionary](../ARCHITECTURE.md#dictionary-training)
-  for its runs if that saves more memory than it takes. Prefer key prefixes
-  over thousands of tiny keyspaces.
+  With [Zstandard](options.md#compression), each keyspace can
+  [train a dictionary](../ARCHITECTURE.md#dictionary-training) if that
+  saves more memory than it takes. Prefer key prefixes over thousands of
+  tiny keyspaces.
 
 ### Memory and admission
 

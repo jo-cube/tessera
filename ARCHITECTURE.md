@@ -48,16 +48,22 @@ least half the width. Without a dictionary only uniform padding qualifies,
 leaving repeated text available for training.
 The reader assembles one value at a time in reusable scratch. The ordinary
 prefix layout still sets the limit on how many records enter a block.
-The [run builder](src/run/builder.rs) measures the first compressed block,
-cuts it again if necessary and sizes later blocks by the ratio of the
-last mebibyte or so, so that one unusual block does not move the next cut.
+
+The [run builder](src/run/builder.rs) cuts before the next record would
+exceed the raw target, except that a record always fits an empty block.
+For Zstandard it starts at the raw cap and measures the first multi-record
+block, including its frame header. If the projected length exceeds the
+target learned from that block, the builder replays its sealed bytes once
+into smaller blocks. Later cuts use the ratio of projected to stored bytes,
+halving past counts once they exceed sixteen raw caps. A short tail forced
+by a copied frame does not change the estimate.
 With a dictionary a block could reach the stored target with many times
 more raw bytes, all of which a hit decodes. Small values therefore end a
 block once those besides the one wanted take up twice the target. Values
 too large for four records to fit that limit normally use four fifths of
 the stored target. The builder will use the rest to fit four average
-records if it can. Series and small values of one length that share an
-ending gain from length and use the stored target alone.
+records if it can. Series and small fixed-width values stored without
+byte planes gain from length and use the stored target alone.
 The index uses shortened separators and periodic full keys. A point
 lookup searches the first block whose separator reaches the key. Only
 that block can hold the newest version. Within it, point and scan seeks
@@ -106,10 +112,12 @@ above them as an already completed gather.
 
 One worker at a time [trains a dictionary](src/engine/dictionaries.rs)
 in the background. It samples packed blocks and waiting rows in proportion
-to their raw size and holds back every tenth block. It skips waiting records
-over 1 MiB to bound decoding scratch. Those records become eligible in packed
-files, where the worker reserves room for the largest block. Zstandard trains
-on the remaining chunks. The sample targets one sixteenth of raw data,
+to their raw size. It holds back the first sampled block and every tenth
+one thereafter, keeping at most the first 128 KiB of each for scoring.
+It skips waiting records over 1 MiB to bound decoding scratch. Those records
+become eligible in packed files, where the worker reserves room for the
+largest block. Zstandard trains on the remaining chunks. The sample targets
+one sixteenth of raw data,
 between 1 and 32 MiB when space allows. The candidate targets the smaller
 of one sixteenth of stored bytes and one eighth of the sample, subject to
 a 16 KiB minimum and a 512 KiB maximum.
@@ -137,10 +145,11 @@ are disjoint, so the last input containing a key always wins.
 Four-byte values and eight-byte values with either four-byte half all
 zero fit directly in the key stream's address field. A two-byte header
 holds the shared prefix, suffix and value lengths or inline tags. Longer
-fields follow the address, which takes two bytes for a small page address
-or inline number and four otherwise. Other nonempty values have a local source,
-frame and slot. A page fills up to
-32 KiB or 64 values, with only the occupied slots in its offset directory.
+fields follow the address. It takes two bytes if it fits, including the
+zero address for an empty value or deletion, and four otherwise. Other
+nonempty values use a 16-bit local source, a 10-bit page and a 6-bit slot.
+A page fills up to 32 KiB or 64 values, with only the occupied slots in
+its offset directory.
 For fixed-width values of 32 to 512 bytes a Zstandard flush starts with
 1 KiB of payload per page, keeping at least four values together when
 available. It returns to the full window for the rest of the slice when
@@ -180,11 +189,18 @@ waiting for another table.
 A key run is written in about 16 files or more, unless they would be very small.
 A file is the unit in which keys and values are freed, so a later job that
 works in key order holds back about a file's width of each run. A merge
-renumbers surviving sources. Flush slices keep allocations of their own until
-a merged file refers to enough of them to fill a pool chunk. It then copies
-the compressed pages it refers to, so a chunk spans no more keys than its file
-and neighbours share no slice afterwards. The charge follows the backing
-through its last reference, including snapshots.
+renumbers surviving sources without decoding values. If a span overflows
+the file limits, the worker splits at the middle distinct winning key
+and retries each half. It cannot split a single winner.
+
+A flush gives each slice its own allocation. For each loose source of at
+most one chunk, a merge counts the span from its first through its last
+referenced page. Once those spans together reach seven eighths of a chunk,
+the merge groups whole spans up to one chunk at a time. A group at least
+seven eighths full uses a pool chunk. Smaller groups use exact allocations,
+leaving a single intact slice in place. Later merges can share the grouped
+bytes. The charge follows the backing through its last reference, including
+snapshots.
 
 Waiting-value scans retain up to 64 decoded ordinary pages (at most 2 MiB),
 one current page per source. A new source at capacity takes the oldest

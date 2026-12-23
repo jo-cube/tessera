@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Reopening with uncompressed writes skips dictionary refreshes. Waiting
+files use shorter addresses for deletes and empty values. Flushes release
+large compression buffers between slices, and memory accounting includes
+both counts kept for each block in an unfinished packed file.
+
 Directory errors include the operating system's explanation. Keyspace
 creation errors distinguish the live name limit from exhausted IDs.
 Ordinary builds skip diagnostic work such as counting shared storage

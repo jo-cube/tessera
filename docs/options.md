@@ -68,7 +68,10 @@ existing files readable and affects future builds.
   against a held-out sample before adopting one for the keyspace.
 - `ZstdFastDecode` favours faster literal decoding at a potential cost in
   stored bytes. It also supports dictionaries.
-- `Uncompressed` avoids codec work and generally needs more RAM.
+- `Uncompressed` avoids codec work on new data and generally needs more
+  RAM. The engine skips training and dictionary refreshes. Reopening a
+  compressed store this way still requires the dictionaries of existing
+  files until those files are replaced or dropped.
 
 ### `block_size`
 
