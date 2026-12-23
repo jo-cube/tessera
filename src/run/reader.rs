@@ -650,10 +650,7 @@ impl<B: AsRef<[u8]>> Run<B> {
         lo: Option<&[u8]>,
         hi: Option<&[u8]>,
         workspace: &mut ReadWorkspace,
-    ) -> Result<Option<Self>, CorruptRun>
-    where
-        B: Clone,
-    {
+    ) -> Result<Option<Self>, CorruptRun> {
         let Some(range) = self.key_range() else {
             return Ok(None);
         };
@@ -662,7 +659,9 @@ impl<B: AsRef<[u8]>> Run<B> {
             return Ok(None);
         }
         let view = self.view();
-        let first = {
+        let first = if lo == range.min {
+            range.min.to_vec()
+        } else {
             let mut cursor = view.cursor(workspace);
             cursor.seek(lo)?;
             cursor.fill_head()?;
@@ -674,14 +673,13 @@ impl<B: AsRef<[u8]>> Run<B> {
             }
             first.to_vec()
         };
-        let mut last = range.max.to_vec();
-        if let Some(hi) = hi.filter(|hi| *hi <= range.max) {
+        let last = if let Some(hi) = hi.filter(|hi| *hi <= range.max) {
             // Index entries are separators, not keys, so the last key below
             // `hi` is found by walking from the block before `hi`'s.
             let block = view.locate(hi)?.expect("hi lies within the run");
             let mut cursor = view.cursor(workspace);
             cursor.load_block(block.saturating_sub(1))?;
-            last.clone_from(&first);
+            let mut last = first.clone();
             loop {
                 cursor.fill_head()?;
                 let Some((key, _)) = cursor.head_key() else {
@@ -696,19 +694,21 @@ impl<B: AsRef<[u8]>> Run<B> {
                 }
                 cursor.head = None;
             }
-        }
-        last = last.min(range.max.to_vec());
+            last
+        } else {
+            range.max.to_vec()
+        };
         Ok(Some(self.within(first, last)))
     }
 
     /// A view of the same immutable bytes between two of its keys.
-    pub(crate) fn within(&self, first: Vec<u8>, last: Vec<u8>) -> Self
-    where
-        B: Clone,
-    {
-        let mut view = self.clone();
-        view.slice = Some(Box::new((first, last)));
-        view
+    pub(crate) fn within(&self, first: Vec<u8>, last: Vec<u8>) -> Self {
+        Self {
+            backing: Arc::clone(&self.backing),
+            slice: Some(Box::new((first, last))),
+            seqs: self.seqs,
+            reclaimable: self.reclaimable,
+        }
     }
 
     pub(crate) fn slice(&self) -> Option<(&[u8], &[u8])> {
