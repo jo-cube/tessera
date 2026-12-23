@@ -311,9 +311,6 @@ impl<'a> RunCursor<'a> {
         else {
             return Ok(());
         };
-        if !block.keys_only {
-            workspace.position.fetch_value(view);
-        }
         let key = workspace.position.key();
         if !block.check_end
             || (workspace.admits(key) && self.view.slice.is_none_or(|range| key <= range.max))
@@ -347,24 +344,28 @@ impl<'a> RunCursor<'a> {
         self.expects_values = expected;
     }
 
-    /// Decodes the head's value if only its block's keys have been decoded.
+    /// Load the winning value. A hidden head never needs its byte planes
+    /// gathered or its shared suffix copied, even in a fully decoded block.
     /// Must precede [`head_record`](Self::head_record).
     pub(in crate::run) fn load_value(&mut self) -> Result<(), CorruptRun> {
         if self.head.is_none_or(|head| head.tombstone) {
             return Ok(());
         }
         self.expects_values = true;
-        let Some(block) = self.loaded.as_mut().filter(|block| block.keys_only) else {
-            return Ok(());
-        };
+        let block = self.loaded.as_mut().expect("a head has a loaded block");
         let workspace = &mut *self.workspace;
-        if let Err(error) = workspace.load_values(&block.frame) {
-            self.failure = Some(error);
-            return Err(error);
+        if block.keys_only {
+            if let Err(error) = workspace.load_values(&block.frame) {
+                self.failure = Some(error);
+                return Err(error);
+            }
+            block.keys_only = false;
         }
-        block.keys_only = false;
-        let bytes = loaded_bytes(&workspace.scratch, &block.frame);
-        workspace.position.fetch_value(block.layout.view(bytes));
+        if block.layout.needs_gather() {
+            workspace
+                .position
+                .fetch_value(block.view(&workspace.scratch));
+        }
         Ok(())
     }
 

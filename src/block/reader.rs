@@ -229,7 +229,7 @@ impl BlockPosition {
         self.key.truncate(record.shared);
         self.key.extend_from_slice(record.suffix);
         let tombstone = record.tag == 0;
-        self.value = if tombstone || block.needs_gather() {
+        self.value = if tombstone || needs_gather(block.flags) {
             0..0
         } else {
             self.state.value..next.value
@@ -243,7 +243,7 @@ impl BlockPosition {
     }
     /// Reconstructs the current value when it cannot be borrowed.
     pub(crate) fn fetch_value(&mut self, block: BlockView<'_>) {
-        if block.needs_gather() && self.state.index > 0 {
+        if self.gathered_len == 0 && needs_gather(block.flags) && self.state.index > 0 {
             self.gathered_len =
                 block.gather_value(self.state.index - 1, &mut self.value_buf) as u16;
         }
@@ -258,10 +258,8 @@ impl BlockPosition {
         self.fetch_value(block);
         let value = if head.tombstone {
             Value::Tombstone
-        } else if self.gathered_len != 0 {
-            Value::Bytes(self.value_buf.as_slice(usize::from(self.gathered_len)))
         } else {
-            Value::Bytes(&block.values[self.value.clone()])
+            Value::Bytes(self.value_bytes(block.values))
         };
         Ok(Some(Record {
             key: &self.key,
@@ -306,6 +304,10 @@ pub(crate) struct BlockLayout {
 }
 
 impl BlockLayout {
+    pub(crate) fn needs_gather(&self) -> bool {
+        needs_gather(self.flags)
+    }
+
     pub(crate) fn values(self, bytes: &[u8]) -> &[u8] {
         &bytes[self.values_start..self.len]
     }
@@ -342,6 +344,10 @@ pub struct BlockView<'a> {
     stride: usize,
     values_start: usize,
 }
+fn needs_gather(flags: u8) -> bool {
+    flags & (BYTE_PLANES | SERIES_VALUES | SHARED_SUFFIX) != 0
+}
+
 impl<'a> BlockView<'a> {
     pub fn open(bytes: &'a [u8]) -> Result<Self, CorruptBlock> {
         if bytes.len() > MAX_BLOCK_LEN {
@@ -504,10 +510,6 @@ impl<'a> BlockView<'a> {
             kind,
         )
     }
-    #[inline]
-    fn needs_gather(self) -> bool {
-        self.flags & (BYTE_PLANES | SERIES_VALUES | SHARED_SUFFIX) != 0
-    }
     fn shared_len(self) -> usize {
         if self.flags & SHARED_SUFFIX == 0 {
             return 0;
@@ -647,7 +649,7 @@ impl<'a> BlockView<'a> {
                 Ordering::Equal => {
                     let value = if r.tag == 0 {
                         LocatedValue::Tombstone
-                    } else if self.needs_gather() {
+                    } else if needs_gather(self.flags) {
                         LocatedValue::Gather(index)
                     } else {
                         LocatedValue::Bytes(&self.values[value_start..state.value])

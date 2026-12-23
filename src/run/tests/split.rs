@@ -524,3 +524,23 @@ fn damage_is_reported_before_anything_derived_from_it() {
         );
     }
 }
+
+#[test]
+fn skipping_heads_does_not_assemble_shared_value_suffixes() {
+    let dictionary = dictionary();
+    let run = build(&dictionary, 0..100, 0, common_ending);
+    let mut ws = ReadWorkspace::new();
+    let mut cursor = run.cursor(&mut ws);
+    cursor.fill_head().unwrap();
+    for _ in 0..20 {
+        cursor.advance_head().unwrap();
+    }
+    assert!(ws.position.retained_bytes() < common_ending(0).len());
+
+    let mut cursor = run.cursor(&mut ws);
+    assert_eq!(
+        cursor.next_record().unwrap().unwrap().value,
+        Value::Bytes(&common_ending(0))
+    );
+    assert!(ws.position.retained_bytes() >= common_ending(0).len());
+}
