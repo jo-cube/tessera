@@ -1,4 +1,4 @@
-//! Memtable updates, budget accounting, freezing and flushing.
+//! Memtable updates, budget accounting and freezing.
 //!
 //! Expected results come from plain vectors and hash maps maintained by the
 //! tests, never from the structure under test.
@@ -10,10 +10,8 @@ use crate::chunk::ChunkPool;
 use crate::ledger::Account;
 use crate::memtable::credit::STEP;
 use crate::memtable::{
-    ENTRY_OVERHEAD, FrozenMemtable, Key, MAX_TARGET_RUN_LEN, MemoryUsage, Memtable, TARGET_RUN_LEN,
-    TableError, TableView, arena,
+    ENTRY_OVERHEAD, FrozenMemtable, Key, MemoryUsage, Memtable, TableError, TableView, arena,
 };
-use crate::run::{LogicalWorkspace, ReadWorkspace, Run, RunBuilder, RunSet, RunView};
 
 type Entry = (Vec<u8>, u64, Option<Vec<u8>>);
 
@@ -64,16 +62,6 @@ fn seen(view: &TableView, key: &[u8]) -> Option<(u64, Option<Vec<u8>>)> {
 
 fn frozen_contents(table: &FrozenMemtable) -> Vec<Entry> {
     table.iter().map(owned).collect()
-}
-
-fn run_contents(run: &Run<Vec<u8>>) -> Vec<Entry> {
-    let mut workspace = ReadWorkspace::new();
-    let mut cursor = run.cursor(&mut workspace);
-    let mut out = Vec::new();
-    while let Some(record) = cursor.next_record().unwrap() {
-        out.push(owned(record));
-    }
-    out
 }
 
 fn put(key: &[u8], seq: u64, value: &[u8]) -> Entry {
@@ -307,150 +295,6 @@ fn an_empty_table_passes_its_starting_bound_to_a_successor() {
     assert_eq!(frozen.last_seq(), Some(40));
 }
 
-// Flushing.
-
-#[test]
-fn an_empty_table_flushes_to_no_runs() {
-    let frozen = table().freeze();
-    assert_eq!(frozen.flush(TARGET_RUN_LEN).count(), 0);
-}
-
-#[test]
-fn a_flush_matches_a_run_built_directly_with_the_defaults() {
-    let (table, expected) = sample();
-    let frozen = table.freeze();
-    let mut builder = RunBuilder::default();
-    for (key, seq, value) in &expected {
-        let value = value.as_deref().map_or(Value::Tombstone, Value::Bytes);
-        builder.add(key, *seq, value).unwrap();
-    }
-    let runs: Vec<_> = frozen.flush(TARGET_RUN_LEN).collect();
-    assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].as_bytes(), builder.finish().as_bytes());
-}
-
-fn numbered(count: u32, value_len: usize) -> FrozenMemtable {
-    let mut table = table();
-    for i in 0..count {
-        let key = format!("key{i:05}");
-        table
-            .put(key.as_bytes(), u64::from(i), &vec![i as u8; value_len])
-            .unwrap();
-    }
-    table.freeze()
-}
-
-#[test]
-fn a_flush_splits_at_the_target_into_ordered_disjoint_runs() {
-    // Each record counts 8 + 100 + 16 = 124 bytes of input, so ten records
-    // reach the target and the 95 records make nine runs of ten and one of five.
-    let frozen = numbered(95, 100);
-    let runs: Vec<_> = frozen.flush(1240).collect();
-    let sizes: Vec<usize> = runs.iter().map(Run::len).collect();
-    assert_eq!(sizes, [10, 10, 10, 10, 10, 10, 10, 10, 10, 5]);
-    let mut flushed = Vec::new();
-    for pair in runs.windows(2) {
-        let first = pair[0].key_range().unwrap();
-        let second = pair[1].key_range().unwrap();
-        assert!(first.max < second.min);
-    }
-    for run in &runs {
-        flushed.extend(run_contents(run));
-    }
-    assert_eq!(flushed, frozen_contents(&frozen));
-}
-
-#[test]
-fn a_run_ends_only_when_the_target_is_reached() {
-    let frozen = numbered(20, 100);
-    let sizes: Vec<usize> = frozen.flush(1241).map(|run| run.len()).collect();
-    assert_eq!(sizes, [11, 9]);
-}
-
-#[test]
-fn a_zero_target_makes_one_run_per_record() {
-    let frozen = numbered(5, 8);
-    assert_eq!(
-        frozen.flush(0).map(|run| run.len()).collect::<Vec<_>>(),
-        [1; 5]
-    );
-}
-
-#[test]
-fn an_oversized_target_is_reduced_and_still_makes_one_run() {
-    let frozen = numbered(5, 8);
-    assert_eq!(frozen.flush(usize::MAX).count(), 1);
-    assert_eq!(frozen.flush(MAX_TARGET_RUN_LEN).count(), 1);
-    let limit = format!("target: {MAX_TARGET_RUN_LEN}");
-    assert!(format!("{:?}", frozen.flush(usize::MAX)).contains(&limit));
-}
-
-#[test]
-fn a_finished_flush_stays_finished() {
-    let frozen = numbered(3, 8);
-    let mut flush = frozen.flush(TARGET_RUN_LEN);
-    assert!(flush.next().is_some());
-    assert!(flush.next().is_none());
-    assert!(flush.next().is_none());
-}
-
-#[test]
-fn an_abandoned_flush_leaves_the_table_intact_for_an_identical_retry() {
-    let frozen = numbered(200, 64);
-    let expected = frozen_contents(&frozen);
-    let memory = frozen.memory();
-
-    // A consumer that cannot use the second run gives up on the flush.
-    let kept = {
-        let mut failed = frozen.flush(2000);
-        let kept = failed.next().unwrap();
-        failed.next().unwrap();
-        kept
-    };
-    assert_eq!(frozen_contents(&frozen), expected);
-    assert_eq!(frozen.memory(), memory);
-
-    let retried: Vec<_> = frozen.flush(2000).collect();
-    assert_eq!(retried[0].as_bytes(), kept.as_bytes());
-    let flushed: Vec<Entry> = retried.iter().flat_map(run_contents).collect();
-    assert_eq!(flushed, expected);
-}
-
-#[test]
-fn a_table_can_be_read_while_a_flush_is_in_progress() {
-    let frozen = numbered(50, 32);
-    let mut flush = frozen.flush(600);
-    flush.next().unwrap();
-    assert_eq!(frozen.get(b"key00049").unwrap().seq, 49);
-    assert_eq!(frozen.iter().count(), 50);
-    assert!(flush.next().is_some());
-}
-
-// Composition with existing runs.
-
-fn views(runs: &[Run<Vec<u8>>]) -> Vec<RunView<'_>> {
-    runs.iter().map(Run::view).collect()
-}
-
-fn live(runs: &[Run<Vec<u8>>]) -> Vec<(Vec<u8>, u64, Vec<u8>)> {
-    let views = views(runs);
-    let mut workspace = LogicalWorkspace::new();
-    let mut cursor = RunSet::new(&views).cursor(&mut workspace);
-    let mut out = Vec::new();
-    while let Some(record) = cursor.next_record().unwrap() {
-        out.push((record.key.to_vec(), record.seq, record.value.to_vec()));
-    }
-    out
-}
-
-#[test]
-fn flushing_twice_yields_copies_that_logical_reads_count_once() {
-    let frozen = numbered(30, 16);
-    let mut runs: Vec<_> = frozen.flush(TARGET_RUN_LEN).collect();
-    runs.extend(frozen.flush(300));
-    assert_eq!(live(&runs).len(), 30);
-}
-
 // Reference model.
 
 use crate::test_support::{Rng, edge_keys, near};
@@ -569,47 +413,11 @@ fn assert_table_matches(
     assert!(memory.charged <= memory.budget);
 }
 
-/// Flushed runs read the latest state of every update: by scan, lookup of
-/// every pool key, and seeks near them.
-fn assert_runs_match(runs: &[Run<Vec<u8>>], history: &Model, pool: &[Vec<u8>], rng: &mut Rng) {
-    let mut expected: Vec<(Vec<u8>, u64, Vec<u8>)> = history
-        .iter()
-        .filter_map(|(key, (seq, value))| Some((key.clone(), *seq, value.clone()?)))
-        .collect();
-    expected.sort();
-    assert_eq!(live(runs), expected);
-
-    let views = views(runs);
-    let set = RunSet::new(&views);
-    let mut workspace = LogicalWorkspace::new();
-    for key in pool {
-        let found = set
-            .get(key, &mut workspace)
-            .unwrap()
-            .map(|live| (live.seq, live.value.to_vec()));
-        let wanted = history
-            .get(key)
-            .and_then(|(seq, value)| Some((*seq, value.clone()?)));
-        assert_eq!(found, wanted);
-    }
-    let mut cursor = set.cursor(&mut workspace);
-    for _ in 0..8 {
-        let probe = near(rng, pool);
-        cursor.seek(&probe).unwrap();
-        let at = expected.partition_point(|entry| entry.0 < probe);
-        for want in &expected[at..(at + 6).min(expected.len())] {
-            let record = cursor.next_record().unwrap().unwrap();
-            let found = (record.key.to_vec(), record.seq, record.value.to_vec());
-            assert_eq!(&found, want, "seek {probe:02x?}");
-        }
-    }
-}
-
-/// Several generations of updates over edge keys, each frozen and flushed,
-/// checked after every operation against maps maintained only by this test:
-/// lookups, scans and seeks of the table, the frozen table and the runs, and
-/// the charge, with every refusal reached.
-fn updates_across_flushes(base: u64, seeds: u64) {
+/// Several generations of updates over edge keys, each frozen, checked after
+/// every operation against a map maintained only by this test: lookups, scans
+/// and seeks of the table and the frozen table, and the charge, with every
+/// refusal reached.
+fn updates_across_tables(base: u64, seeds: u64) {
     const GENERATIONS: usize = 4;
     const OPERATIONS: usize = 250;
 
@@ -621,12 +429,10 @@ fn updates_across_flushes(base: u64, seeds: u64) {
     for seed in (0..seeds).map(|i| base.wrapping_add(i)) {
         let mut rng = Rng(seed);
         let pool = key_pool(&mut rng);
-        let mut history = Model::new();
-        let mut runs: Vec<Run<Vec<u8>>> = Vec::new();
         let mut last = None;
         let mut next_seq = 0u64;
 
-        for generation in 0..GENERATIONS {
+        for _ in 0..GENERATIONS {
             let budget = [600, 2_000, 8_000, 40_000, 200_000][rng.below(5)];
             let mut table = Memtable::new(budget, last);
             let mut model = Model::new();
@@ -673,9 +479,7 @@ fn updates_across_flushes(base: u64, seeds: u64) {
                         accepted += 1;
                         arena_bytes += key.len() + value.map_or(0, <[u8]>::len);
                         arena_bytes += usize::from(model.contains_key(key)) * REPLACING;
-                        let update = (seq, value.map(<[u8]>::to_vec));
-                        model.insert(key.to_vec(), update.clone());
-                        history.insert(key.to_vec(), update);
+                        model.insert(key.to_vec(), (seq, value.map(<[u8]>::to_vec)));
                         last = Some(seq);
                     }
                     Err(error) => *rejected.entry(kind(error)).or_insert(0) += 1,
@@ -692,16 +496,6 @@ fn updates_across_flushes(base: u64, seeds: u64) {
                 let at = sorted.partition_point(|entry| entry.0 < probe);
                 assert_eq!(entries_from(&frozen, &probe), sorted[at..], "seed {seed}");
             }
-            let target = [1, 256, 4096, TARGET_RUN_LEN][generation];
-            let flushed: Vec<_> = frozen.flush(target).collect();
-            let mut in_runs = Vec::new();
-            for run in &flushed {
-                Run::new(run.as_bytes().to_vec()).unwrap();
-                in_runs.extend(run_contents(run));
-            }
-            assert_eq!(in_runs, sorted_entries(&model));
-            runs.extend(flushed);
-            assert_runs_match(&runs, &history, &pool, &mut rng);
         }
     }
 
@@ -713,14 +507,14 @@ fn updates_across_flushes(base: u64, seeds: u64) {
 }
 
 #[test]
-fn a_table_keeps_the_newest_update_per_key_in_order_across_flushes() {
-    updates_across_flushes(0, 24);
+fn a_table_keeps_the_newest_update_per_key_in_order() {
+    updates_across_tables(0, 24);
 }
 
 #[test]
 #[ignore = "long memtable model campaign"]
-fn long_a_table_keeps_the_newest_update_per_key_in_order_across_flushes() {
-    updates_across_flushes(crate::test_support::campaign_seed(0), 400);
+fn long_a_table_keeps_the_newest_update_per_key_in_order() {
+    updates_across_tables(crate::test_support::campaign_seed(0), 400);
 }
 
 fn entries_from(table: &FrozenMemtable, start: &[u8]) -> Vec<Entry> {

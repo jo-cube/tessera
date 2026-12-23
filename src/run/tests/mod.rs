@@ -1,20 +1,20 @@
-//! The run format and its readers: physical, merged, logical, seeking and
-//! ranged reads.
+//! The run format and its readers.
 
 pub(super) mod dictionary;
 mod format;
-mod logical;
 mod merge;
 mod model;
 mod ranges;
 mod seek;
-mod sequences;
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::block::{MAX_KEY_LEN, Record, Value};
-use crate::run::{Codec, Encoding, Run, RunBuilder, SharedDictionary};
+use crate::run::{
+    Codec, Encoding, MergeCursor, MergeWorkspace, Run, RunBuilder, RunList, SharedDictionary,
+};
 use crate::test_support::{Rng, edge_keys};
 
 /// A record as the models hold it: key, sequence and value, or `None` for a
@@ -27,6 +27,49 @@ fn owned_record(record: Record<'_>) -> Owned {
         Value::Tombstone => None,
     };
     (record.key.to_vec(), record.seq, value)
+}
+
+/// Records with the keys `key:00000` upward and one short value.
+fn numbered(range: Range<usize>) -> Vec<Owned> {
+    let record = |i| {
+        (
+            format!("key:{i:05}").into_bytes(),
+            0,
+            Some(b"value".to_vec()),
+        )
+    };
+    range.map(record).collect()
+}
+
+/// Builds `records`, which must be in internal order, in blocks of about
+/// `target` raw bytes.
+fn build(codec: Codec, records: &[Owned], target: usize) -> Run<Vec<u8>> {
+    build_with(RunBuilder::with_raw_block_target(codec, target), records)
+}
+
+/// Runs a merge can address by position.
+#[derive(Debug)]
+pub(super) struct Runs(pub(super) Vec<Run<Vec<u8>>>);
+
+impl RunList for Runs {
+    fn run(&self, position: usize) -> &Run<Vec<u8>> {
+        &self.0[position]
+    }
+}
+
+impl Runs {
+    /// A merge of `groups` of runs with disjoint keys.
+    pub(super) fn merge<'a, I>(
+        &'a self,
+        groups: I,
+        workspace: &'a mut MergeWorkspace,
+    ) -> MergeCursor<'a>
+    where
+        I: IntoIterator<Item = Range<usize>>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        MergeCursor::grouped(self, groups, workspace)
+    }
 }
 
 /// Keys for one model case, from [`edge_keys`]: usually short, sometimes

@@ -44,18 +44,6 @@ pub(super) struct GroupCursor<'a> {
 }
 
 impl<'a> GroupCursor<'a> {
-    /// A group of the one run `cursor` reads, at `position`.
-    #[cfg(test)]
-    pub(super) fn one(cursor: RunCursor<'a>, position: usize) -> Self {
-        Self {
-            cursor,
-            runs: None,
-            members: position..position + 1,
-            current: position,
-            closed: false,
-        }
-    }
-
     /// A group of the runs of `runs` at `members`, which must not be empty,
     /// before its first record.
     pub(super) fn many(
@@ -76,14 +64,6 @@ impl<'a> GroupCursor<'a> {
     /// The position of the run being read.
     pub(super) fn position(&self) -> usize {
         self.current
-    }
-
-    /// Positions at the first record at or above `target`, without a bound.
-    #[cfg(test)]
-    pub(super) fn seek(&mut self, target: &[u8]) -> Result<(), CorruptRun> {
-        self.enter(target);
-        self.closed = false;
-        self.cursor.seek(target)
     }
 
     /// Positions at the first record at or above `target` and reads only

@@ -1,11 +1,9 @@
 //! Split blocks: lengths and keys decode alone, and values only when wanted.
 use super::*;
 use crate::run::codec::{Compressor, Layout};
-use crate::run::tests::dictionary::trained;
-use crate::run::{
-    LogicalCursor, LogicalWorkspace, MergeCursor, MergeWorkspace, RunBuilder, SharedDictionary,
-    frame,
-};
+use crate::run::tests::{Runs, dictionary::trained};
+use crate::run::{MergeWorkspace, RunBuilder, SharedDictionary, frame};
+use std::ops::Bound;
 
 fn dictionary() -> Arc<SharedDictionary> {
     trained(3, Arc::default())
@@ -46,12 +44,18 @@ fn build(
     seq: u64,
     value: fn(u32) -> Vec<u8>,
 ) -> Run<Vec<u8>> {
-    let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 16 << 10);
-    builder.set_dictionary(Some(dictionary));
+    let mut builder = split_builder(dictionary);
     for i in keys {
         builder.add(&key(i), seq, Value::Bytes(&value(i))).unwrap();
     }
     builder.finish()
+}
+
+/// A builder whose blocks are split where keys are few beside the values.
+fn split_builder(dictionary: &Arc<SharedDictionary>) -> RunBuilder<'_> {
+    let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 16 << 10);
+    builder.set_dictionary(Some(dictionary));
+    builder
 }
 
 /// Asserts that every block but the last, which may be short, is split.
@@ -171,92 +175,70 @@ fn blocks_are_split_only_where_the_keys_are_a_small_part() {
 fn a_merge_decodes_values_only_in_blocks_that_give_a_record() {
     const RUNS: u32 = 16;
     let dictionary = dictionary();
-    let runs: Vec<_> = (0..RUNS)
-        .map(|r| build(&dictionary, (0..400).map(|i| i * RUNS + r), 0, value))
-        .collect();
-    runs.iter().for_each(assert_split);
+    let run = |r| build(&dictionary, (0..400).map(|i| i * RUNS + r), 0, value);
+    let mut runs = Runs((0..RUNS).map(run).collect());
+    runs.0.iter().for_each(assert_split);
+    let groups = || (0..RUNS as usize).map(|r| r..r + 1);
     let mut workspace = MergeWorkspace::new();
-    let mut merge = MergeCursor::new(runs.iter().map(Run::view), &mut workspace);
-    merge.seek(&key(100 * RUNS)).unwrap();
+    let mut merge = runs.merge(groups(), &mut workspace);
+    merge
+        .seek_range(&key(100 * RUNS), Bound::Unbounded, None)
+        .unwrap();
     for i in 0..4 {
-        let record = merge.next_record().unwrap().unwrap();
+        assert!(merge.advance().unwrap());
+        let record = merge.current().unwrap().unwrap();
         assert_eq!(record.key, key(100 * RUNS + i));
         assert_eq!(record.value, Value::Bytes(&value(100 * RUNS + i)));
     }
-    drop(merge);
     assert_eq!(workspace.blocks_loaded(), u64::from(RUNS));
     assert_eq!(workspace.values_loaded(), 4);
 
     // One run gives every record, so its blocks are decoded whole at once.
     let mut workspace = MergeWorkspace::new();
-    let mut merge = MergeCursor::new([runs[0].view()], &mut workspace);
-    merge.seek(&key(0)).unwrap();
-    let mut records = 0;
-    while merge.next_record().unwrap().is_some() {
-        records += 1;
+    let mut merge = runs.merge(std::iter::once(0..1), &mut workspace);
+    merge.seek_range(&key(0), Bound::Unbounded, None).unwrap();
+    for i in 0..400 {
+        assert!(merge.advance().unwrap());
+        assert_eq!(merge.current().unwrap().unwrap().key, key(i * RUNS));
     }
-    drop(merge);
-    assert_eq!(records, 400);
-    let raw: usize = (0..runs[0].block_count())
-        .map(|block| runs[0].view().frame(block).unwrap().decoded_len)
+    assert!(!merge.advance().unwrap());
+    let raw: usize = (0..runs.0[0].block_count())
+        .map(|block| runs.0[0].view().frame(block).unwrap().decoded_len)
         .sum();
     assert_eq!(workspace.decoded_bytes(), raw as u64);
 
     // An unfiltered bottom run decodes whole from its first block instead of
     // decoding its keys twice when it yields a record, while filtered upper
     // runs still decode only their keys.
-    let mut views: Vec<_> = runs.iter().map(Run::view).collect();
-    views[0].filtered = false;
-    let bottom = views[0];
+    let mut builder = split_builder(&dictionary);
+    builder.limit_filter_build_bytes(0);
+    for i in 0..400 {
+        let i = i * RUNS;
+        builder.add(&key(i), 0, Value::Bytes(&value(i))).unwrap();
+    }
+    runs.0[0] = builder.finish();
     let mut workspace = MergeWorkspace::new();
-    let mut merge = MergeCursor::new(views, &mut workspace);
-    merge.seek(&key(100 * RUNS)).unwrap();
-    let record = merge.next_record().unwrap().unwrap();
+    let mut merge = runs.merge(groups(), &mut workspace);
+    merge
+        .seek_range(&key(100 * RUNS), Bound::Unbounded, None)
+        .unwrap();
+    assert!(merge.advance().unwrap());
+    let record = merge.current().unwrap().unwrap();
     assert_eq!(record.key, key(100 * RUNS));
     assert_eq!(record.value, Value::Bytes(&value(100 * RUNS)));
-    drop(merge);
     assert_eq!(workspace.blocks_loaded(), u64::from(RUNS));
     assert_eq!(workspace.values_loaded(), 1);
-    let mut expected = bottom
-        .frame(bottom.locate(&key(100 * RUNS)).unwrap().unwrap())
-        .unwrap()
-        .decoded_len as u64;
-    for run in &runs[1..] {
-        let view = run.view();
-        let frame = view
-            .frame(view.locate(&key(100 * RUNS)).unwrap().unwrap())
-            .unwrap();
+    let frame = |run: usize| {
+        let view = runs.0[run].view();
+        let block = view.locate(&key(100 * RUNS)).unwrap().unwrap();
+        view.frame(block).unwrap()
+    };
+    let keys = |run| {
         let mut probe = ReadWorkspace::new();
-        expected += probe.open(&frame, true).unwrap().values_start() as u64;
-    }
-    assert_eq!(workspace.decoded_bytes(), expected);
-}
-
-#[test]
-fn a_scan_decodes_no_value_of_a_replaced_version() {
-    let dictionary = dictionary();
-    let old = build(&dictionary, 0..300, 1, value);
-    let new = build(&dictionary, 0..300, 2, |i| value(i + 1000));
-    let mut workspace = LogicalWorkspace::default();
-    let mut scan = LogicalCursor::over([old.view(), new.view()], &mut workspace);
-    scan.seek(&key(0)).unwrap();
-    for i in 0..300 {
-        let record = scan.next_record().unwrap().unwrap();
-        assert_eq!((record.seq, record.value), (2, &value(i + 1000)[..]));
-    }
-    assert!(scan.next_record().unwrap().is_none());
-    drop(scan);
-    let last_is_whole = u64::from(
-        !old.view()
-            .frame(old.block_count() - 1)
-            .unwrap()
-            .layout
-            .is_split(),
-    );
-    assert_eq!(
-        workspace.values_loaded(),
-        new.block_count() as u64 + last_is_whole
-    );
+        probe.open(&frame(run), true).unwrap().values_start()
+    };
+    let expected = frame(0).decoded_len + (1..RUNS as usize).map(keys).sum::<usize>();
+    assert_eq!(workspace.decoded_bytes(), expected as u64);
 }
 
 #[test]
@@ -499,20 +481,18 @@ fn damage_is_reported_before_anything_derived_from_it() {
             let error = workspace.get(view, &key(2), 0, None).unwrap_err();
             assert_eq!(error.kind, RunCorruption::CorruptPayload);
         }
-        // A merge reports it once the record is wanted, and from then on.
-        let other = build(&dictionary, [1], 0, value);
+        // A cursor that wants keys alone reports it once a value is wanted.
         let filtered = RunView {
             filtered: true,
             ..view
         };
-        let mut workspace = MergeWorkspace::new();
-        let mut merge = MergeCursor::new([filtered, other.view()], &mut workspace);
-        assert_eq!(merge.seek(&key(1)).is_ok(), keys_read);
-        assert_eq!(merge.next_record().is_ok(), keys_read);
-        for _ in 0..2 {
-            let error = merge.next_record().unwrap_err();
-            assert_eq!(error.kind, RunCorruption::CorruptPayload);
-        }
+        let mut workspace = ReadWorkspace::new();
+        let mut cursor = filtered.cursor(&mut workspace);
+        cursor.expect_values(false);
+        let head = cursor.seek(&key(2)).and_then(|()| cursor.fill_head());
+        assert_eq!(head.is_ok(), keys_read);
+        let error = head.and_then(|()| cursor.load_value()).unwrap_err();
+        assert_eq!(error.kind, RunCorruption::CorruptPayload);
         assert!(
             Run::recover_with_dictionary(
                 bytes.clone(),

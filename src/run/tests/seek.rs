@@ -6,40 +6,20 @@
 //! advancing fails an assertion instead of exhausting memory. Blocks are kept
 //! small so most operations cross them.
 
-use crate::block::{Record, Value};
-use crate::run::{
-    Codec, CorruptRun, ReadWorkspace, Run, RunBuilder, RunCorruption, RunCursor, RunView,
-};
-
-type Owned = (Vec<u8>, u64, Option<Vec<u8>>);
+use super::*;
+use crate::run::{CorruptRun, ReadWorkspace, RunCorruption, RunCursor, RunView};
 
 const CODECS: [Codec; 2] = [Codec::None, Codec::Zstd];
 const COMPRESSED: [Codec; 1] = [Codec::Zstd];
 const RECORD_BOUND: usize = 200_000;
 /// Bounds retained bytes too, since keys can be 64 KiB long.
 const RETAINED_BOUND: usize = 64 << 20;
-/// About 30 small records, which is more than one restart interval.
-const SMALL_BLOCK: usize = 1024;
+/// More than one restart interval of small records, and few enough that 100
+/// of them take several blocks.
+const SMALL_BLOCK: usize = 512;
 
 fn rec(key: &[u8], seq: u64, value: Option<&[u8]>) -> Owned {
     (key.to_vec(), seq, value.map(<[u8]>::to_vec))
-}
-
-fn owned(record: Record<'_>) -> Owned {
-    let value = match record.value {
-        Value::Bytes(bytes) => Some(bytes.to_vec()),
-        Value::Tombstone => None,
-    };
-    (record.key.to_vec(), record.seq, value)
-}
-
-fn build(codec: Codec, records: &[Owned], target: usize) -> Run<Vec<u8>> {
-    let mut builder = RunBuilder::with_raw_block_target(codec, target);
-    for (key, seq, value) in records {
-        let value = value.as_deref().map_or(Value::Tombstone, Value::Bytes);
-        builder.add(key, *seq, value).unwrap();
-    }
-    builder.finish()
 }
 
 fn rest(cursor: &mut RunCursor<'_>) -> Result<Vec<Owned>, CorruptRun> {
@@ -47,7 +27,7 @@ fn rest(cursor: &mut RunCursor<'_>) -> Result<Vec<Owned>, CorruptRun> {
     let mut retained = 0;
     while let Some(record) = cursor.next_record()? {
         retained += record.key.len();
-        records.push(owned(record));
+        records.push(owned_record(record));
         assert!(
             records.len() <= RECORD_BOUND && retained <= RETAINED_BOUND,
             "cursor did not terminate"
@@ -56,22 +36,9 @@ fn rest(cursor: &mut RunCursor<'_>) -> Result<Vec<Owned>, CorruptRun> {
     Ok(records)
 }
 
-/// Keys `key:0000` upward, enough for several small blocks.
-fn numbered(count: usize) -> Vec<Owned> {
-    (0..count)
-        .map(|i| {
-            rec(
-                format!("key:{i:04}").as_bytes(),
-                i as u64 + 1,
-                Some(b"value"),
-            )
-        })
-        .collect()
-}
-
 #[test]
 fn traversal_loads_each_block_once() {
-    let records = numbered(300);
+    let records = numbered(0..300);
     for codec in CODECS {
         let run = build(codec, &records, SMALL_BLOCK);
         let blocks = run.block_count() as u64;
@@ -91,7 +58,7 @@ fn traversal_loads_each_block_once() {
 
 #[test]
 fn seeks_load_only_blocks_they_need() {
-    let records = numbered(300);
+    let records = numbered(0..300);
     for codec in CODECS {
         let run = build(codec, &records, SMALL_BLOCK);
         let view = run.view();
@@ -109,10 +76,10 @@ fn seeks_load_only_blocks_they_need() {
         let mut cursor = run.cursor(&mut workspace);
         cursor.seek(&records[first].0).unwrap();
         cursor.seek(&records[first + 2].0).unwrap();
-        let found = owned(cursor.next_record().unwrap().unwrap());
+        let found = owned_record(cursor.next_record().unwrap().unwrap());
         assert_eq!(found, records[first + 2]);
         cursor.seek(&records[first + 1].0).unwrap();
-        let found = owned(cursor.next_record().unwrap().unwrap());
+        let found = owned_record(cursor.next_record().unwrap().unwrap());
         assert_eq!(found, records[first + 1]);
         assert_eq!(workspace.blocks_loaded(), 1, "reseeks within the block");
 
@@ -125,12 +92,16 @@ fn seeks_load_only_blocks_they_need() {
 
 #[test]
 fn prefix_scans_stop_without_loading_later_blocks() {
-    let records = numbered(300);
+    let records = numbered(0..300);
     for codec in CODECS {
         let run = build(codec, &records, SMALL_BLOCK);
         let view = run.view();
         let index = |key: &[u8]| view.locate(key).unwrap().unwrap();
-        let block = index(&records[100].0);
+        // A block whose last key and the next one differ in their last byte
+        // alone, so that no shorter separator fits between them.
+        let ends = |i: &usize| index(&records[*i].0) != index(&records[*i + 1].0);
+        let last = (100..299).filter(ends).find(|i| i % 10 != 9).unwrap();
+        let block = index(&records[last].0);
         let interior = records.iter().position(|r| index(&r.0) == block).unwrap() + 1;
 
         let mut workspace = ReadWorkspace::new();
@@ -141,7 +112,6 @@ fn prefix_scans_stop_without_loading_later_blocks() {
 
         // The last key of a block ends its prefix there, and finding that out
         // takes the next block's first record.
-        let last = records.iter().rposition(|r| index(&r.0) == block).unwrap();
         let before = workspace.blocks_loaded();
         let mut cursor = run.cursor(&mut workspace);
         cursor.seek_prefix(&records[last].0).unwrap();
@@ -168,7 +138,7 @@ fn prefix_scans_stop_without_loading_later_blocks() {
 
 #[test]
 fn a_walk_parses_each_block_header_once() {
-    let records = numbered(300);
+    let records = numbered(0..300);
     for codec in CODECS {
         let run = build(codec, &records, SMALL_BLOCK);
         let mut workspace = ReadWorkspace::new();
@@ -196,7 +166,7 @@ fn frame_starts(bytes: &[u8]) -> Vec<usize> {
 
 #[test]
 fn a_corrupt_frame_fails_a_seek_until_a_later_seek_succeeds() {
-    let records = numbered(300);
+    let records = numbered(0..300);
     for codec in COMPRESSED {
         let run = build(codec, &records, SMALL_BLOCK);
         let mut bytes = run.as_bytes().to_vec();
@@ -223,7 +193,10 @@ fn a_corrupt_frame_fails_a_seek_until_a_later_seek_succeeds() {
         assert_eq!(cursor.next_record(), Err(expected));
 
         cursor.seek(&records[0].0).unwrap();
-        assert_eq!(owned(cursor.next_record().unwrap().unwrap()), records[0]);
+        assert_eq!(
+            owned_record(cursor.next_record().unwrap().unwrap()),
+            records[0]
+        );
     }
 }
 
@@ -231,7 +204,7 @@ fn a_corrupt_frame_fails_a_seek_until_a_later_seek_succeeds() {
 /// decode may have overwritten the block the workspace was holding.
 #[test]
 fn a_failed_decode_forgets_the_block_it_overwrote() {
-    let records = numbered(300);
+    let records = numbered(0..300);
     for codec in COMPRESSED {
         let run = build(codec, &records, SMALL_BLOCK);
         let mut bytes = run.as_bytes().to_vec();
@@ -261,13 +234,16 @@ fn a_failed_decode_forgets_the_block_it_overwrote() {
         cursor.seek(&records[good].0).unwrap();
         assert!(cursor.seek(&records[bad].0).is_err());
         cursor.seek(&records[good].0).unwrap();
-        assert_eq!(owned(cursor.next_record().unwrap().unwrap()), records[good]);
+        assert_eq!(
+            owned_record(cursor.next_record().unwrap().unwrap()),
+            records[good]
+        );
     }
 }
 
 #[test]
 fn iteration_stops_at_a_corrupt_frame_it_crosses_into() {
-    let records = numbered(300);
+    let records = numbered(0..300);
     for codec in COMPRESSED {
         let run = build(codec, &records, SMALL_BLOCK);
         let mut bytes = run.as_bytes().to_vec();
@@ -284,7 +260,7 @@ fn iteration_stops_at_a_corrupt_frame_it_crosses_into() {
         let mut seen = Vec::new();
         let error = loop {
             match cursor.next_record() {
-                Ok(Some(record)) => seen.push(owned(record)),
+                Ok(Some(record)) => seen.push(owned_record(record)),
                 Ok(None) => panic!("the scan must reach the corrupt frame"),
                 Err(error) => break error,
             }
@@ -298,7 +274,7 @@ fn iteration_stops_at_a_corrupt_frame_it_crosses_into() {
 
 #[test]
 fn an_unknown_codec_fails_a_seek_in_any_run() {
-    let records = numbered(100);
+    let records = numbered(0..100);
     for codec in CODECS {
         let run = build(codec, &records, SMALL_BLOCK);
         let mut bytes = run.as_bytes().to_vec();
@@ -321,8 +297,8 @@ fn an_unknown_codec_fails_a_seek_in_any_run() {
 
 #[test]
 fn seeks_over_damaged_bytes_never_panic_or_run_away() {
-    let records = numbered(120);
-    let probes: [&[u8]; 4] = [b"", b"key:0050", b"key:0119\0", b"z"];
+    let records = numbered(0..120);
+    let probes: [&[u8]; 4] = [b"", b"key:00050", b"key:00119\0", b"z"];
     for codec in CODECS {
         let run = build(codec, &records, 512);
         let clean = run.as_bytes();
@@ -356,7 +332,7 @@ fn seeks_over_damaged_bytes_never_panic_or_run_away() {
 
 #[test]
 fn peek_reports_a_corrupt_frame_and_leaves_a_seek_able_to_recover() {
-    let records = numbered(300);
+    let records = numbered(0..300);
     for codec in COMPRESSED {
         let run = build(codec, &records, SMALL_BLOCK);
         let mut bytes = run.as_bytes().to_vec();
@@ -370,23 +346,29 @@ fn peek_reports_a_corrupt_frame_and_leaves_a_seek_able_to_recover() {
         let mut workspace = ReadWorkspace::new();
         let mut cursor = view.cursor(&mut workspace);
         for expected in &records[..bad] {
-            assert_eq!(&owned(cursor.next_record().unwrap().unwrap()), expected);
+            assert_eq!(
+                &owned_record(cursor.next_record().unwrap().unwrap()),
+                expected
+            );
         }
         assert!(cursor.peek().is_err());
         cursor.seek(&records[0].0).unwrap();
-        assert_eq!(owned(cursor.peek().unwrap().unwrap()), records[0]);
+        assert_eq!(owned_record(cursor.peek().unwrap().unwrap()), records[0]);
     }
 }
 
 #[test]
 fn a_finished_prefix_reads_nothing_further_however_often_it_is_polled() {
-    let records = numbered(300);
+    let records = numbered(0..300);
     let run = build(Codec::Zstd, &records, SMALL_BLOCK);
     assert!(run.block_count() > 2);
     let mut workspace = ReadWorkspace::new();
     let mut cursor = run.cursor(&mut workspace);
     cursor.seek_prefix(&records[0].0).unwrap();
-    assert_eq!(owned(cursor.next_record().unwrap().unwrap()), records[0]);
+    assert_eq!(
+        owned_record(cursor.next_record().unwrap().unwrap()),
+        records[0]
+    );
     for _ in 0..2 * records.len() {
         assert_eq!(cursor.peek().unwrap(), None);
         assert_eq!(cursor.next_record().unwrap(), None);
@@ -396,11 +378,11 @@ fn a_finished_prefix_reads_nothing_further_however_often_it_is_polled() {
 
 #[test]
 fn an_oversized_prefix_discards_a_peeked_record() {
-    let records = numbered(10);
+    let records = numbered(0..10);
     let run = build(Codec::Zstd, &records, SMALL_BLOCK);
     let mut workspace = ReadWorkspace::new();
     let mut cursor = run.cursor(&mut workspace);
-    assert_eq!(owned(cursor.peek().unwrap().unwrap()), records[0]);
+    assert_eq!(owned_record(cursor.peek().unwrap().unwrap()), records[0]);
     cursor
         .seek_prefix(&vec![b'k'; crate::block::MAX_KEY_LEN + 1])
         .unwrap();
@@ -410,13 +392,19 @@ fn an_oversized_prefix_discards_a_peeked_record() {
 
 #[test]
 fn seeking_to_the_first_key_reuses_a_first_block_already_held() {
-    let records = numbered(100);
+    let records = numbered(0..100);
     let run = build(Codec::Zstd, &records, SMALL_BLOCK);
     let mut workspace = ReadWorkspace::new();
     let mut cursor = run.cursor(&mut workspace);
-    assert_eq!(owned(cursor.next_record().unwrap().unwrap()), records[0]);
+    assert_eq!(
+        owned_record(cursor.next_record().unwrap().unwrap()),
+        records[0]
+    );
     cursor.seek(&records[0].0).unwrap();
-    assert_eq!(owned(cursor.next_record().unwrap().unwrap()), records[0]);
+    assert_eq!(
+        owned_record(cursor.next_record().unwrap().unwrap()),
+        records[0]
+    );
     assert_eq!(workspace.blocks_loaded(), 1);
 }
 

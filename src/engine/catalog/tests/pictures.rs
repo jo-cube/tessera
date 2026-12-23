@@ -416,3 +416,51 @@ fn pictures_read_like_the_newest_updates_while_jobs_change_their_files() {
 fn long_pictures_read_like_the_newest_updates_while_jobs_change_their_files() {
     pictures(campaign_seed(0x7069_6374), 1500);
 }
+
+#[test]
+fn a_scan_decodes_no_value_of_a_replaced_update() {
+    let pool = ChunkPool::new(0);
+    let dictionary = dictionary(pool.ledger());
+    let policy = Policy {
+        encoding: Codec::Zstd.into(),
+        dictionary: Some(&dictionary),
+        block: MAX_BLOCK_SIZE,
+        prefix: PrefixFilter::None,
+    };
+    // Too random to compress as far as the keys do, so that blocks keep the
+    // two apart.
+    let value = |i: u32, id: u64| {
+        let mut rng = Rng(u64::from(i) << 8 | id);
+        let mut value = text(i as usize, 440);
+        value.extend((0..64).map(|_| rng.next() as u8));
+        value
+    };
+    // A bottom file has no key filter and decodes its blocks whole, so the
+    // two rows with the same keys lie above one with a later key.
+    let mut catalog = Catalog::new(&pool, 1);
+    let mut blocks = 0;
+    for (id, keys) in [(1, 2000..2001u32), (2, 0..2000), (3, 0..2000)] {
+        let mut builder = policy.builder(&pool, id == 1);
+        for i in keys {
+            builder
+                .add_catalog(&i.to_be_bytes(), id, Value::Bytes(&value(i, id)))
+                .unwrap();
+        }
+        let run = builder.finish();
+        blocks = run.block_count() as u64;
+        let batch = Batch::packed(&pool, vec![run]);
+        catalog.flush(1, id, None, batch).unwrap();
+    }
+    let (mut merge, mut spare) = (MergeWorkspace::default(), read::Scratch::default());
+    let end = End::Range(Bound::Unbounded);
+    let mut scan = Scan::new(&catalog.current, &[], end, None, &mut merge, &mut spare).unwrap();
+    while scan.advance().unwrap() {
+        let record = scan.record().unwrap();
+        let i = u32::from_be_bytes(record.key.try_into().unwrap());
+        let newest = if i < 2000 { 3 } else { 1 };
+        assert_eq!(record.value, Value::Bytes(&value(i, newest)));
+    }
+    drop(scan);
+    assert_eq!(merge.blocks_loaded(), 2 * blocks + 1);
+    assert_eq!(merge.values_loaded(), blocks + 1);
+}

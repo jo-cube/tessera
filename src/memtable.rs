@@ -1,8 +1,8 @@
-//! Bounded mutable storage and its conversion into immutable runs.
+//! Bounded mutable storage.
 //!
 //! A [`Memtable`] accepts updates. [`Memtable::freeze`] consumes it and returns
-//! a [`FrozenMemtable`], which has no way to change, and
-//! [`FrozenMemtable::flush_with`] builds compressed runs from it.
+//! a [`FrozenMemtable`], which has no way to change and lends its records to
+//! the flush that writes them to files.
 //!
 //! # Versions
 //!
@@ -53,10 +53,6 @@ use std::sync::Arc;
 use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Record, Value, Version};
 use crate::chunk::ChunkPool;
 
-#[cfg(test)]
-use crate::run::TARGET_BLOCK_COMPRESSED;
-#[cfg(test)]
-use crate::run::{Encoding, Run, RunBuilder};
 mod arena;
 mod slots;
 mod tree;
@@ -77,14 +73,8 @@ mod tests;
 /// allocator rounding.
 pub const ENTRY_OVERHEAD: usize = 80;
 
-/// Input per output run suggested for [`FrozenMemtable::flush_with`].
+/// Input per packed file of a flush, a fold or an ingestion.
 pub const TARGET_RUN_LEN: usize = 64 << 20;
-
-#[cfg(test)]
-pub use crate::run::MAX_TARGET_RUN_LEN;
-
-#[cfg(test)]
-const FLUSHABLE: &str = "frozen records are ordered and fit";
 
 /// A key as a table stores it: a prefix, such as a keyspace's, followed
 /// by the caller's key. Comparisons treat it as the two concatenated,
@@ -723,40 +713,6 @@ impl FrozenMemtable {
     pub(crate) fn retained_credit(&self) -> credit::RetainedCredit {
         self.table.tree.0.credit().retained()
     }
-
-    /// Returns an iterator that builds this table's runs one at a time, with
-    /// the default codec and block length, as [`Self::flush_with`] does.
-    #[cfg(test)]
-    pub fn flush(&self, target_run_len: usize) -> Flush<'_> {
-        self.flush_with(target_run_len, Encoding::default(), TARGET_BLOCK_COMPRESSED)
-    }
-
-    /// Returns an iterator that builds this table's runs one at a time, with
-    /// `encoding` and an estimated compressed target of `target_block_compressed` bytes
-    /// (see [`RunBuilder::with_target_block_compressed`]).
-    ///
-    /// A run ends once its records reach `target_run_len` bytes of input,
-    /// reduced to [`MAX_TARGET_RUN_LEN`] if larger, so runs hold disjoint key
-    /// ranges. An empty table produces no runs. Every tombstone is written.
-    ///
-    /// The table is only borrowed. A caller that cannot use a run can drop the
-    /// iterator and flush again, which produces identical runs. The table and
-    /// the runs built so far coexist until the caller drops the table.
-    #[cfg(test)]
-    pub fn flush_with(
-        &self,
-        target_run_len: usize,
-        encoding: impl Into<Encoding>,
-        target_block_compressed: usize,
-    ) -> Flush<'_> {
-        Flush {
-            records: self.iter(),
-            pool: ChunkPool::new(0),
-            target: target_run_len.min(MAX_TARGET_RUN_LEN),
-            encoding: encoding.into(),
-            target_block_compressed,
-        }
-    }
 }
 
 /// Iterates a frozen table's latest updates in ascending key order. Holds a
@@ -791,50 +747,5 @@ impl Records<'_> {
 impl fmt::Debug for Records<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Records").finish_non_exhaustive()
-    }
-}
-
-/// The runs of a [`FrozenMemtable`], built as they are requested.
-#[cfg(test)]
-pub struct Flush<'a> {
-    pool: ChunkPool,
-    records: Records<'a>,
-    target: usize,
-    encoding: Encoding,
-    target_block_compressed: usize,
-}
-
-#[cfg(test)]
-impl Iterator for Flush<'_> {
-    type Item = Run<Vec<u8>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let mut record = self.records.next()?;
-        let mut builder =
-            RunBuilder::in_pool(self.encoding, self.target_block_compressed, &self.pool);
-        let mut input = 0;
-        loop {
-            builder
-                .add(record.key, record.seq, record.value)
-                .expect(FLUSHABLE);
-            input += crate::run::input_len(record.key, record.value);
-            if input >= self.target {
-                break;
-            }
-            let Some(next) = self.records.next() else {
-                break;
-            };
-            record = next;
-        }
-        Some(builder.finish())
-    }
-}
-
-#[cfg(test)]
-impl fmt::Debug for Flush<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Flush")
-            .field("target", &self.target)
-            .finish_non_exhaustive()
     }
 }

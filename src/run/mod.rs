@@ -133,8 +133,6 @@ pub(crate) use filter::take_prefix_hashes_built;
 pub(crate) use filter::{MAX_FILTER_BYTES, MAX_PREFIX_FILTER_BYTES, PrefixProbe};
 pub(crate) use group::RunList;
 pub(crate) use logical::ReadError;
-#[cfg(test)]
-pub(crate) use logical::latest_in;
 pub use logical::{LiveRecord, LiveValue, LogicalWorkspace};
 pub(crate) use merge::Groups;
 pub use merge::{MergeCursor, MergeWorkspace};
@@ -149,10 +147,6 @@ pub(crate) use dictionary::DICTIONARY_MULTIPLE;
 pub(crate) use dictionary::dictionary_size;
 pub(crate) use dictionary::{DictionaryContext, SharedDictionary, Trained};
 pub(crate) use dictionary::{MAX_DICTIONARY, MIN_DICTIONARY, MIN_STORED, SAMPLE_CHUNK};
-#[cfg(test)]
-pub(crate) use logical::ConflictingCopies;
-#[cfg(test)]
-pub use logical::{LogicalCursor, RunSet};
 #[cfg(test)]
 pub use reader::RunCursor;
 pub(crate) use reader::{LookupWorkspace, PersistedFilters, ReadWorkspace};

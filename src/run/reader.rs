@@ -49,8 +49,6 @@ pub use diagnostics::{
 };
 #[cfg(feature = "diagnostics")]
 use diagnostics::{LOOKUP_SINK, observer};
-#[cfg(test)]
-pub(crate) use lookup::Found;
 pub(crate) use lookup::LookupWorkspace;
 pub(crate) use recover::PersistedFilters;
 #[cfg(test)]
@@ -391,13 +389,6 @@ impl<B: AsRef<[u8]>> Run<B> {
     /// if it has none. No record in the run is newer.
     pub fn max_seq(&self) -> u64 {
         self.seqs.max
-    }
-
-    /// Returns the smallest sequence number of any record in the run, or 0
-    /// if it has none. No record in the run is older.
-    #[cfg(test)]
-    pub(crate) fn min_seq(&self) -> u64 {
-        self.seqs.min
     }
 
     /// Returns the bytes of the run's key filter, held beside the stored
