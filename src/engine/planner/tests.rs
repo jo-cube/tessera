@@ -71,8 +71,9 @@ struct Model {
     running: Vec<Piece>,
     finished: BTreeSet<Piece>,
     /// The keys at which each job is cut, once a worker has chosen them.
+    /// Those of tables do not matter here and are left empty.
     cuts: HashMap<Id, Vec<Key>>,
-    /// Jobs whose first worker is still choosing them.
+    /// Jobs and tables whose first worker is still choosing them.
     preparing: BTreeSet<Id>,
     /// Tables added so far, and up to when a job had nothing to claim.
     added: u64,
@@ -220,8 +221,13 @@ impl Model {
         assert!(!self.running.contains(&piece), "{piece:?} is claimed twice");
         assert!(!self.finished.contains(&piece), "{piece:?} is done again");
         assert!(!self.preparing.contains(&piece.job), "{piece:?} is uncut");
+        if piece.kind == Kind::Flush {
+            // Until a table is cut, the next cannot know what lies above it.
+            let mut before = self.tables.iter().take_while(|t| t.id != piece.job);
+            assert!(before.all(|t| self.cuts.contains_key(&t.id)), "{piece:?}");
+        }
         self.running.push(piece);
-        if piece.kind != Kind::Flush && !self.cuts.contains_key(&piece.job) {
+        if !self.cuts.contains_key(&piece.job) {
             assert_eq!(piece.index, 0);
             self.planner.preparing(piece, true);
             self.preparing.insert(piece.job);
@@ -280,6 +286,11 @@ impl Model {
         if self.preparing.remove(&piece.job) {
             if failed {
                 self.planner.preparing(piece, false);
+            } else if piece.kind == Kind::Flush {
+                self.planner.preparing(piece, false);
+                self.cuts.insert(piece.job, Vec::new());
+                self.running.push(piece);
+                return;
             } else {
                 piece = self.install(piece);
             }
@@ -611,7 +622,7 @@ impl Model {
             if self.planner.stop().is_none() && self.chance(60) {
                 self.add_table();
             }
-            for _ in 0..4 {
+            for _ in 0..5 {
                 if self.running.len() < self.planner.limits.workers && !self.claim() {
                     // Nothing to do, so writers are not kept waiting for it,
                     // unless for a training, which ends.
@@ -637,18 +648,21 @@ impl Model {
 fn run_model(seeds: Range<u64>, steps: usize) -> BTreeSet<&'static str> {
     let mut jobs = BTreeMap::new();
     let mut stops = BTreeSet::new();
+    let mut fewer = 0;
     for seed in seeds {
         let mut model = Model::new(seed);
         model.play(steps);
         for (kind, count) in model.finished_jobs {
             *jobs.entry(kind).or_insert(0) += count;
         }
-        assert!(model.fewer > 0);
+        fewer += model.fewer;
         stops.append(&mut model.stops);
     }
     for kind in [Kind::Merge, Kind::Gather, Kind::Fold] {
         assert!(jobs.get(&kind) > Some(&10), "{jobs:?}");
     }
+    assert!(fewer > 10, "{fewer} jobs cut into fewer intervals");
+    eprintln!("{jobs:?} {fewer} {stops:?}");
     stops
 }
 

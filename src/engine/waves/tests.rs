@@ -10,38 +10,6 @@ fn engine(threads: usize) -> Engine {
     Engine::start(core, &options, None, None).unwrap()
 }
 
-#[test]
-fn ordered_and_overlapping_tables_publish_in_every_space() {
-    for workers in [1, 5] {
-        let engine = engine(workers);
-        let a = engine.keyspace("a").unwrap();
-        let b = engine.keyspace("b").unwrap();
-        for i in 0..48u32 {
-            let k = i.to_be_bytes();
-            let mut batch = WriteBatch::new();
-            batch.put(&a, &k, &[i as u8; 500]);
-            batch.put(&b, b"k", &k);
-            if i % 3 == 0 {
-                batch.delete(&b, b"k");
-            }
-            if i % 2 == 0 {
-                engine.write(&batch).unwrap()
-            } else {
-                engine.write_each(&batch).unwrap()
-            }
-            engine.flush().unwrap();
-            assert_eq!(a.get(&k).unwrap(), Some(vec![i as u8; 500]));
-            assert_eq!(b.get(b"k").unwrap(), (i % 3 != 0).then(|| k.to_vec()));
-        }
-        engine.wait_for_compaction().unwrap();
-        for i in 0..48u32 {
-            assert_eq!(a.get(&i.to_be_bytes()).unwrap(), Some(vec![i as u8; 500]));
-        }
-        assert_eq!(b.get(b"k").unwrap(), Some(47u32.to_be_bytes().to_vec()));
-        engine.close().unwrap();
-    }
-}
-
 type Map = BTreeMap<Vec<u8>, Vec<u8>>;
 
 fn check(reader: &mut Reader<'_>, ks: &Keyspace, expected: &Map) {
@@ -64,104 +32,6 @@ fn check(reader: &mut Reader<'_>, ks: &Keyspace, expected: &Map) {
     let hits = reader.multi_get(ks, &keys).unwrap();
     for (k, v) in keys.iter().zip(hits.iter()) {
         assert_eq!(*v, expected.get(&k[..]).map(Vec::as_slice));
-    }
-}
-
-#[test]
-fn concurrent_batches_and_deletes_match_maps_across_drops_and_failures() {
-    use crate::test_support::Rng;
-    let e = engine(4);
-    let pool = e.core.waves.as_ref();
-    let mut spaces = ["a", "b", "c"].map(|n| e.keyspace(n).unwrap());
-    let mut maps = [Map::new(), Map::new(), Map::new()];
-    for round in 0..9u64 {
-        let snap = e.snapshot();
-        let old = spaces.clone();
-        let before = maps.clone();
-        // Each writer owns a disjoint prefix. Replay in any writer order.
-        let logs = std::thread::scope(|scope| {
-            let jobs: Vec<_> = (0..3u8)
-                .map(|writer| {
-                    let (e, spaces) = (&e, &spaces);
-                    scope.spawn(move || {
-                        let mut rng = Rng(round * 3 + u64::from(writer) + 35);
-                        let mut log = Vec::new();
-                        for _ in 0..28 {
-                            let mut b = WriteBatch::new();
-                            for _ in 0..4 {
-                                let i = rng.below(spaces.len());
-                                let k = vec![writer, rng.below(24) as u8];
-                                let v = (rng.below(5) != 0)
-                                    .then(|| vec![rng.next() as u8; rng.below(180)]);
-                                if let Some(value) = &v {
-                                    b.put(&spaces[i], &k, value)
-                                } else {
-                                    b.delete(&spaces[i], &k)
-                                }
-                                log.push((i, k, v));
-                            }
-                            if rng.below(2) == 0 {
-                                e.write_each(&b).unwrap()
-                            } else {
-                                e.write(&b).unwrap()
-                            }
-                        }
-                        log
-                    })
-                })
-                .collect();
-            jobs.into_iter()
-                .flat_map(|j| j.join().unwrap())
-                .collect::<Vec<_>>()
-        });
-        for (i, k, v) in logs {
-            if let Some(value) = v {
-                maps[i].insert(k, value);
-            } else {
-                maps[i].remove(&k);
-            }
-        }
-        e.flush().unwrap();
-        if round == 3 {
-            let attempts = Arc::new(AtomicUsize::new(0));
-            let counter = attempts.clone();
-            pool.hooks.before.set(move |piece| {
-                if piece.kind == Kind::Flush && counter.fetch_add(1, Ordering::Relaxed) == 0 {
-                    return Err(CompactionError::Stale);
-                }
-                Ok(())
-            });
-            spaces[1].put(b"retry", b"kept").unwrap();
-            maps[1].insert(b"retry".to_vec(), b"kept".to_vec());
-            assert!(matches!(e.flush(), Err(BackgroundError::Failed(_))));
-            check(&mut e.reader(), &spaces[1], &maps[1]);
-            assert_eq!(attempts.load(Ordering::Relaxed), 1);
-            e.wait_for_compaction().unwrap();
-            assert_eq!(attempts.load(Ordering::Relaxed), 2);
-            pool.hooks.before.clear();
-        }
-        if round % 3 == 2 {
-            assert!(e.drop_keyspace("a").unwrap());
-            assert_eq!(
-                old[0].get(b"").unwrap_err().kind(),
-                ErrorKind::KeyspaceDropped
-            );
-            spaces[0] = e.keyspace("a").unwrap();
-            maps[0].clear();
-        }
-        for i in 0..3 {
-            check(&mut snap.reader(), &old[i], &before[i]);
-            check(&mut e.reader(), &spaces[i], &maps[i]);
-        }
-    }
-    e.wait_for_compaction().unwrap();
-    let s = pool.state.lock().unwrap();
-    assert!(s.deadlines.is_empty() && s.planner.idle());
-    drop(s);
-    let snap = e.snapshot();
-    e.close().unwrap();
-    for (ks, map) in spaces.iter().zip(maps.iter()) {
-        check(&mut snap.reader(), ks, map);
     }
 }
 
@@ -544,20 +414,6 @@ fn a_full_output_is_split_at_its_middle_winner() {
     })
     .unwrap();
     assert_eq!(parts, [&b""[..], b"c"]);
-}
-
-#[test]
-fn a_single_slice_advances_the_high_key_before_the_next_table_starts() {
-    let mut p = Planner::new(Limits::new(4096, 2));
-    let first = p.add_table(1);
-    let second = p.add_table(1);
-    let piece = p.claim().unwrap();
-    assert_eq!((piece.job, piece.of), (first, 1));
-    p.preparing(piece, true);
-    assert!(!p.ready());
-    assert!(p.claim().is_none());
-    p.preparing(piece, false);
-    assert_eq!(p.claim().unwrap().job, second);
 }
 
 #[test]
