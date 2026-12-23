@@ -383,7 +383,7 @@ fn diagnostics_warm_pooled_lookups_make_no_global_shared_writes() {
 }
 
 #[test]
-fn an_idle_reader_releases_an_oversized_snapshot_value() {
+fn an_idle_reader_releases_an_oversized_value_of_a_snapshot_or_a_scan() {
     let engine = engine();
     let ks = engine.keyspace("rows").unwrap();
     let big = vec![7; RETAINED_BYTES + 1];
@@ -394,6 +394,19 @@ fn an_idle_reader_releases_an_oversized_snapshot_value() {
         Some(big.as_slice())
     );
     assert!(engine.reader().buffers.retained_bytes() < RETAINED_BYTES);
+
+    // Keys in order are packed at once, others wait beside their values.
+    for earlier in [b"a", b"z"] {
+        ks.put(earlier, b"small").unwrap();
+        ks.put(b"big", &big).unwrap();
+        engine.flush().unwrap();
+        let mut reader = engine.reader();
+        let mut scan = reader.range(&ks, &b"big"[..]..);
+        assert_eq!(scan.next().unwrap(), Some((&b"big"[..], &big[..])));
+        drop(scan);
+        drop(reader);
+        assert!(engine.reader().buffers.retained_bytes() < RETAINED_BYTES);
+    }
 }
 
 #[test]

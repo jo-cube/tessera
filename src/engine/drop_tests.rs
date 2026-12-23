@@ -140,7 +140,13 @@ fn a_drop_returns_while_a_compaction_build_is_paused() {
 }
 
 #[test]
-fn a_drop_returns_while_a_flush_build_is_paused() {
+fn a_drop_returns_while_a_flush_is_paused_before_or_after_its_build() {
+    for built in [false, true] {
+        drop_beside_a_flush(built);
+    }
+}
+
+fn drop_beside_a_flush(built: bool) {
     let engine = Engine::in_memory(Options::default()).unwrap();
     let doomed = engine.keyspace("doomed").unwrap();
     let kept = engine.keyspace("kept").unwrap();
@@ -151,14 +157,19 @@ fn a_drop_returns_while_a_flush_build_is_paused() {
     kept.put(b"k", b"kept").unwrap();
     let mut cached = engine.reader();
     assert_eq!(cached.get(&doomed, b"a").unwrap(), Some(&b"in memory"[..]));
-    let build = engine.core.hooks.before_flush_build.stop();
+    let hook = if built {
+        &engine.core.waves.hooks.before_flush_publish
+    } else {
+        &engine.core.hooks.before_flush_build
+    };
+    let stop = hook.stop();
     std::thread::scope(|scope| {
         let flush = scope.spawn(|| engine.flush());
-        build.reached();
+        stop.reached();
         assert!(engine.drop_keyspace("doomed").unwrap());
-        assert!(!flush.is_finished(), "the drop returned before the build");
+        assert!(!flush.is_finished(), "the drop returned before the flush");
         assert_invisible(&engine, &doomed, &mut cached);
-        build.release();
+        stop.release();
         flush.join().unwrap().unwrap();
     });
     assert_settled(&engine, &retired);
