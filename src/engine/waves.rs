@@ -1168,7 +1168,7 @@ impl Pool {
         #[cfg(any(test, feature = "diagnostics"))]
         let (input_bytes, output_bytes) = output.work(&core.chunks);
         #[cfg(test)]
-        core.hooks.after_build.run(());
+        core.hooks.after_build.run(piece);
         let mut s = self.lock();
         #[cfg(test)]
         self.hooks.under_lock.run(());

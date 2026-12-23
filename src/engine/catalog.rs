@@ -32,8 +32,6 @@ mod sampling;
 pub(super) use sampling::Holding;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-pub(super) use tests::REPEAT_CUT;
 
 type Packed = Run;
 

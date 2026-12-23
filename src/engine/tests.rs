@@ -293,7 +293,7 @@ fn concurrent_operations_obey_global_lock_order() {
         let comp_release = Arc::new(Barrier::new(2));
         let (cp, cr) = (Arc::clone(&comp_paused), Arc::clone(&comp_release));
         let comp_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        engine.core.hooks.after_build.set(move |()| {
+        engine.core.hooks.after_build.set(move |_| {
             if !comp_fired.swap(true, Ordering::SeqCst) {
                 cp.wait();
                 cr.wait();
@@ -479,7 +479,7 @@ fn concurrent_gets_across_flush_compaction_and_drop_keyspace() {
     let go = Arc::new(Barrier::new(3));
     let (p, g) = (Arc::clone(&paused), Arc::clone(&go));
     let fired = Arc::new(AtomicBool::new(false));
-    engine.core.hooks.after_build.set(move |()| {
+    engine.core.hooks.after_build.set(move |_| {
         if !fired.swap(true, Ordering::SeqCst) {
             p.wait();
             g.wait();

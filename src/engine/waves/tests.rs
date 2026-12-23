@@ -1556,9 +1556,9 @@ fn recovery_resumes_the_remaining_gather_and_fold_intervals() {
     }
 }
 
-/// Writes the same few keys again and again, until a job over them has more
-/// intervals than keys. The last write opens the merge, and the next settling
-/// the gather or the fold.
+/// Writes the same few keys again and again, until a job over them is divided.
+/// The last write opens the merge, and the next settling the gather or the
+/// fold.
 fn few_large_keys(e: &Engine, kind: Kind, keys: u8, bottom: bool, model: &mut Map) {
     let ks = e.ks();
     for version in 0..8 + u8::from(!bottom) - u8::from(kind == Kind::Gather) {
@@ -1587,10 +1587,8 @@ fn few_large_keys(e: &Engine, kind: Kind, keys: u8, bottom: bool, model: &mut Ma
 /// must reopen from a checkpoint.
 fn reopen_between_intervals(kind: Kind) {
     use crate::test_support::{HANG_GUARD, Rng, Scratch, wait_until};
-    use std::cell::Cell;
     use std::collections::BTreeSet;
     use std::sync::mpsc;
-    thread_local!(static PIECE: Cell<Option<Piece>> = const { Cell::new(None) });
     let mut rng = Rng(5);
     let mut stepped = BTreeSet::new();
     for first in 0..4 {
@@ -1599,24 +1597,17 @@ fn reopen_between_intervals(kind: Kind) {
         let e = engine(64);
         let ks = e.ks();
         let pool = e.core.waves.as_ref();
-        // Every interval of a job with more than two waits to be published.
+        // Every interval of a divided job waits to be published.
         let (tx, built) = mpsc::channel();
         let settled = tx.clone();
-        pool.hooks.before.set(|piece| {
-            // Reproduce directories with repeated cuts, including every
-            // possible first publication of an empty interval.
-            catalog::REPEAT_CUT.set(piece.index == 0 && piece.of > 2);
-            PIECE.set(Some(piece));
-            Ok(())
-        });
-        e.core.hooks.after_build.set(move |()| {
-            let piece = PIECE.get().unwrap();
+        e.core.hooks.after_build.set(move |piece| {
             let (publish, turn) = mpsc::channel::<()>();
-            if piece.of > 2 && tx.send(Some((piece, publish))).is_ok() {
+            if piece.of > 1 && tx.send(Some((piece, publish))).is_ok() {
                 let _ = turn.recv();
             }
         });
-        let keys = 2 + rng.below(2) as u8;
+        // Two keys in a file offer no place to cut it.
+        let keys = 3 + rng.below(2) as u8;
         few_large_keys(&e, kind, keys, rng.below(2) == 0, &mut model);
         let scratch = Scratch::new("intervals");
         let options = Options {

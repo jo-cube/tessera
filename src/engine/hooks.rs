@@ -57,7 +57,7 @@ impl<A, R> Hook<A, R> {
 pub(super) struct Hooks {
     pub(super) before_dictionary: Hook,
     /// Between building the output of a compaction and publishing it.
-    pub(super) after_build: Hook,
+    pub(super) after_build: Hook<Piece>,
     /// Before a get records what it read in the record cache.
     pub(super) before_record: Hook,
     pub(super) before_flush_build: Hook,

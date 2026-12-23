@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 // Exercise saved jobs whose last cut was repeated to fill every requested slot.
 thread_local! {
-    pub(in crate::engine) static REPEAT_CUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static REPEAT_CUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 type Records = BTreeMap<u32, (u64, Option<Vec<u8>>)>;

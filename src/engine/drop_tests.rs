@@ -145,7 +145,7 @@ fn a_drop_returns_while_a_compaction_build_is_paused() {
         release,
         calls: builds,
     } = pause_first();
-    engine.core.hooks.after_build.set(move |()| hook());
+    engine.core.hooks.after_build.set(move |_| hook());
     let (doomed, kept) = fill_runs(&engine);
     let retired = retirements(&engine, doomed.id());
     let mut cached = engine.reader();
