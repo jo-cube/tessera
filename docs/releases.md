@@ -25,8 +25,8 @@ Tessera follows [Semantic Versioning](https://semver.org). Until 1.0 the followi
   format or the minimum Rust version (called out in the changelog).
 - a patch release (`0.x.y` → `0.x.z`) preserves all three.
 
-The `diagnostics` and `tools-memory` features are unstable internal tools, not
-part of the public API.
+The `diagnostics` and `tools-memory` features are internal tools outside
+the stable API.
 
 ### Checkpoint format
 
@@ -42,8 +42,8 @@ upgrading or rolling back.
 
 Tessera 0.8.0 cannot open checkpoints from 0.7.0 or earlier. Opening a
 0.7.0 checkpoint returns `ErrorKind::Corruption` with the reason
-`unsupported manifest version 6`. The engine leaves the checkpoint files in place. There is no in-place
-conversion. A directory without `CURRENT` [opens empty](guide.md#opening-and-backups),
+`unsupported manifest version 6`. The engine leaves the checkpoint files
+in place. There is no in-place conversion. A directory without `CURRENT` [opens empty](guide.md#opening-and-backups),
 so check that the old executable sees the expected state before exporting.
 
 1. Pause writes. Checkpoint with the old release and record the matching
@@ -70,7 +70,7 @@ so check that the old executable sees the expected state before exporting.
 
 | Platform | CI runner | Verified by CI |
 | --- | --- | --- |
-| Linux x86-64 | `ubuntu-24.04` | `just all`, tests, release build, MSRV |
+| Linux x86-64 | `ubuntu-24.04` | standard checks, long tests, release build, MSRV |
 | Linux arm64 | `ubuntu-24.04-arm` | tests, release build |
 | macOS arm64 | `macos-15` | tests, release build |
 | macOS x86-64 | `macos-15-intel` | tests, release build |
