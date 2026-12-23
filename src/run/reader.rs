@@ -42,7 +42,7 @@ mod view;
 use cursor::EndBound;
 pub use cursor::RunCursor;
 pub(crate) use decode::ReadWorkspace;
-use decode::{decode, loaded_bytes, open_decoded};
+use decode::{Decoder, loaded_bytes, open_decoded};
 #[cfg(feature = "diagnostics")]
 pub use diagnostics::{
     BlockDecode, LookupBlock, SegmentSample, with_block_observer, with_lookup_observer,

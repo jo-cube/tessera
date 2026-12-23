@@ -35,12 +35,7 @@ pub(crate) struct LookupWorkspace {
     /// [`ABSENT_STREAK`], the next lookup starts with a split block's keys
     /// alone; a present key resets it, as whole-block decode is cheaper then.
     absent_streak: u8,
-    decompressor: Decompressor,
-    blocks_loaded: u64,
-    values_loaded: u64,
-    decoded_bytes: u64,
-    #[cfg(feature = "diagnostics")]
-    crc_bytes: u64,
+    decoder: Decoder,
 }
 
 /// The block a lookup buffer holds.
@@ -141,29 +136,29 @@ impl LookupWorkspace {
     /// heap.
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub(crate) fn context_bytes(&self) -> usize {
-        self.decompressor.context_bytes()
+        self.decoder.context_bytes()
     }
 
     /// Returns how many blocks lookups through this workspace have loaded.
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub(crate) fn blocks_loaded(&self) -> u64 {
-        self.blocks_loaded
+        self.decoder.blocks_loaded
     }
 
     /// Returns how many times they decoded a block's values.
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub(crate) fn values_loaded(&self) -> u64 {
-        self.values_loaded
+        self.decoder.values_loaded
     }
 
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub(crate) fn decoded_bytes(&self) -> u64 {
-        self.decoded_bytes
+        self.decoder.decoded_bytes
     }
 
     #[cfg(feature = "diagnostics")]
     pub(crate) fn crc_bytes(&self) -> u64 {
-        self.crc_bytes
+        self.decoder.crc_bytes
     }
 
     /// Returns the sequence number and location of the newest version of
@@ -177,24 +172,7 @@ impl LookupWorkspace {
         buffer: usize,
         cache: Option<&BlockCache>,
     ) -> Result<Option<(u64, Found<'a>)>, CorruptRun> {
-        let scratch = &mut self.buffers[buffer];
-        let gathered = &mut self.gathered[buffer];
-        let found = view.find_located(
-            target,
-            scratch,
-            gathered,
-            &mut self.memo[buffer],
-            self.absent_streak >= ABSENT_STREAK,
-            cache,
-            &mut self.decompressor,
-            &mut self.blocks_loaded,
-            &mut self.values_loaded,
-            &mut self.decoded_bytes,
-            #[cfg(feature = "diagnostics")]
-            buffer,
-            #[cfg(feature = "diagnostics")]
-            &mut self.crc_bytes,
-        )?;
+        let found = view.find_located(target, self, buffer, cache)?;
         if !view.filtered {
             if found.is_none() {
                 self.absent_streak = self.absent_streak.saturating_add(1);
@@ -259,46 +237,24 @@ impl<'a> RunView<'a> {
     where
         'a: 'r,
     {
-        let ReadWorkspace {
-            scratch,
-            gathered,
-            decompressor,
-            blocks_loaded,
-            values_loaded,
-            decoded_bytes,
-            #[cfg(feature = "diagnostics")]
-            crc_bytes,
-            ..
-        } = workspace;
-        let mut slot = DecodeSlot {
-            owned: std::mem::take(scratch),
-            shared: None,
+        let mut lookup = LookupWorkspace {
+            decoder: std::mem::take(&mut workspace.decoder),
+            ..Default::default()
         };
-        let result = self.find_located(
-            target,
-            &mut slot,
-            gathered,
-            &mut None,
-            false,
-            None,
-            decompressor,
-            blocks_loaded,
-            values_loaded,
-            decoded_bytes,
-            #[cfg(feature = "diagnostics")]
-            0,
-            #[cfg(feature = "diagnostics")]
-            crc_bytes,
-        );
-        *scratch = std::mem::take(slot.scratch());
+        lookup.buffers[0].owned = std::mem::take(&mut workspace.scratch);
+        lookup.gathered[0] = std::mem::take(&mut workspace.gathered);
+        let result = self.find_located(target, &mut lookup, 0, None);
+        workspace.decoder = lookup.decoder;
+        workspace.scratch = std::mem::take(&mut lookup.buffers[0].owned);
+        workspace.gathered = std::mem::take(&mut lookup.gathered[0]);
         let Some((seq, located)) = result? else {
             return Ok(None);
         };
         let value = match located {
             Located::Tombstone => Value::Tombstone,
             Located::Stored(bytes) => Value::Bytes(bytes),
-            Located::Decoded(start, end) => Value::Bytes(&scratch[start..end]),
-            Located::Gathered(len) => Value::Bytes(gathered.as_slice(usize::from(len))),
+            Located::Decoded(start, end) => Value::Bytes(&workspace.scratch[start..end]),
+            Located::Gathered(len) => Value::Bytes(workspace.gathered.as_slice(usize::from(len))),
         };
         Ok(Some(Version { seq, value }))
     }
@@ -382,22 +338,17 @@ impl<'a> RunView<'a> {
     /// Point lookup returning a value located directly in the run (for
     /// uncompressed frames) or at an offset inside `scratch` (for compressed
     /// frames), without scanning physical pieces.
-    #[allow(clippy::too_many_arguments)]
     fn find_located(
         self,
         target: &[u8],
-        scratch: &mut DecodeSlot,
-        gathered: &mut ValueBuffer,
-        memo: &mut Option<Memo>,
-        expects_absent: bool,
+        workspace: &mut LookupWorkspace,
+        buffer: usize,
         cache: Option<&BlockCache>,
-        decompressor: &mut Decompressor,
-        blocks_loaded: &mut u64,
-        values_loaded: &mut u64,
-        decoded_bytes: &mut u64,
-        #[cfg(feature = "diagnostics")] buffer: usize,
-        #[cfg(feature = "diagnostics")] crc_bytes: &mut u64,
     ) -> Result<Option<(u64, Located<'a>)>, CorruptRun> {
+        let scratch = &mut workspace.buffers[buffer];
+        let memo = &mut workspace.memo[buffer];
+        let gathered = &mut workspace.gathered[buffer];
+        let decoder = &mut workspace.decoder;
         if target < self.min_key || self.slice.is_some_and(|r| target < r.min || target > r.max) {
             return Ok(None);
         }
@@ -446,7 +397,7 @@ impl<'a> RunView<'a> {
             }
         });
         if crate::COUNT_WORK && held.is_none() {
-            *blocks_loaded += 1;
+            decoder.blocks_loaded += 1;
             #[cfg(feature = "diagnostics")]
             observer::record(
                 self.storage_id,
@@ -455,23 +406,6 @@ impl<'a> RunView<'a> {
                 frame.codec != Codec::None,
             );
         }
-        let mut load = |scratch: &mut DecodeSlot, keys_only: bool, verified: bool| {
-            // A shared block is let go before anything can fail.
-            let bytes = scratch.scratch();
-            if frame.codec != Codec::None && !verified {
-                #[cfg(feature = "diagnostics")]
-                {
-                    *crc_bytes += 8 + frame.stored.len() as u64;
-                }
-                frame.verify_checksum()?;
-            }
-            let decoded = decode(&frame, keys_only, bytes, decompressor)?;
-            if crate::COUNT_WORK {
-                *decoded_bytes += decoded as u64;
-                *values_loaded += u64::from(!keys_only);
-            }
-            Ok::<_, CorruptRun>(decoded)
-        };
         let retained = frame.codec != Codec::None
             && self.cache_id != 0
             && frame.decoded_len <= crate::run::RETAINED_BUFFER_BYTES;
@@ -484,8 +418,10 @@ impl<'a> RunView<'a> {
                 // takes whole blocks.
                 let keys_only = admit.is_none()
                     && (raw_values.is_some()
-                        || (expects_absent && !self.filtered && frame.layout.is_split()));
-                decoded = load(scratch, keys_only, false)?;
+                        || (workspace.absent_streak >= ABSENT_STREAK
+                            && !self.filtered
+                            && frame.layout.is_split()));
+                decoded = decoder.decode(scratch.scratch(), &frame, keys_only, false)?;
                 if let Some(cache) = admit {
                     cache.admit_run(
                         self.cache_id,
@@ -514,7 +450,7 @@ impl<'a> RunView<'a> {
         {
             let layout = view.layout();
             *memo = None;
-            load(scratch, false, held.is_none())?;
+            decoder.decode(scratch.scratch(), &frame, false, held.is_none())?;
             *memo = retained.then_some(whole);
             layout.view(loaded_bytes(scratch.bytes(), &frame))
         } else {

@@ -126,6 +126,11 @@ impl<'a> Frame<'a> {
         Ok(*self.header)
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn checksummed_len(&self) -> usize {
+        CHECKSUMMED_LEN + self.stored.len()
+    }
+
     pub(super) fn verify_checksum(&self) -> Result<(), CorruptRun> {
         if checksum(&self.header[..CHECKSUMMED_LEN], self.stored) == read_u32(self.header, 4) {
             Ok(())

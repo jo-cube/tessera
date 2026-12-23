@@ -19,7 +19,7 @@ fn memo_keys_distinguish_backings_blocks_and_clones() {
     let key = 0u32.to_be_bytes();
     let (_, found) = workspace.get(first.view(), &key, 0, None).unwrap().unwrap();
     assert_eq!(workspace.value(found), Value::Bytes(&[1; 1024]));
-    let loaded = workspace.blocks_loaded;
+    let loaded = workspace.blocks_loaded();
     let copy = first.clone();
     assert_eq!(
         workspace
@@ -29,17 +29,17 @@ fn memo_keys_distinguish_backings_blocks_and_clones() {
             .0,
         0
     );
-    assert_eq!(workspace.blocks_loaded, loaded);
+    assert_eq!(workspace.blocks_loaded(), loaded);
     workspace
         .get(first.view(), &255u32.to_be_bytes(), 0, None)
         .unwrap();
-    assert_eq!(workspace.blocks_loaded, loaded + 1);
+    assert_eq!(workspace.blocks_loaded(), loaded + 1);
     let (_, found) = workspace
         .get(second.view(), &key, 0, None)
         .unwrap()
         .unwrap();
     assert_eq!(workspace.value(found), Value::Bytes(&[2; 1024]));
-    assert_eq!(workspace.blocks_loaded, loaded + 2);
+    assert_eq!(workspace.blocks_loaded(), loaded + 2);
     assert!(first.backing.cache_id < second.backing.cache_id);
 }
 
@@ -54,7 +54,7 @@ fn failed_decode_clears_the_previous_memo_identity() {
     assert!(workspace.get(broken.view(), &key, 0, None).is_err());
     assert!(workspace.memo[0].is_none());
     workspace.get(good.view(), &key, 0, None).unwrap();
-    assert_eq!(workspace.blocks_loaded, 3);
+    assert_eq!(workspace.blocks_loaded(), 3);
 }
 
 #[test]
@@ -342,4 +342,17 @@ fn byte_planed_blocks_memoize_and_share_without_redecoding() {
     assert_eq!(ws.capacity(), 0);
     assert_eq!(ws.retained_bytes(), 0);
     assert_eq!(ws.value(hit), Value::Bytes(&expected(1, 42)));
+}
+
+#[cfg(feature = "diagnostics")]
+#[test]
+fn diagnostics_count_only_bytes_covered_by_the_frame_checksum() {
+    let run = run(&[7; 128], 32);
+    let frame = run.view().frame(0).unwrap();
+    let covered = 4 + frame.stored.len() as u64;
+    let mut point = LookupWorkspace::default();
+    point.get(run.view(), &0u32.to_be_bytes(), 0, None).unwrap();
+    let mut scan = ReadWorkspace::new();
+    run.cursor(&mut scan).next_record().unwrap();
+    assert_eq!((point.crc_bytes(), scan.crc_bytes()), (covered, covered));
 }

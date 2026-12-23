@@ -14,7 +14,7 @@ use super::*;
 #[derive(Default)]
 pub struct ReadWorkspace {
     pub(super) scratch: Vec<u8>,
-    pub(super) decompressor: Decompressor,
+    pub(super) decoder: Decoder,
     pub(super) position: BlockPosition,
     pub(super) gathered: ValueBuffer,
     pub(super) prefix: Vec<u8>,
@@ -23,6 +23,11 @@ pub struct ReadWorkspace {
     pub(super) end_bound: EndBound,
     /// Consecutive empty blocks in unfiltered runs; see [`super::lookup::ABSENT_STREAK`].
     pub(super) absent_streak: u8,
+}
+
+#[derive(Default)]
+pub(super) struct Decoder {
+    decompressor: Decompressor,
     pub(super) blocks_loaded: u64,
     pub(super) values_loaded: u64,
     pub(super) decoded_bytes: u64,
@@ -56,7 +61,7 @@ impl ReadWorkspace {
     /// been read.
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub fn context_bytes(&self) -> usize {
-        self.decompressor.context_bytes()
+        self.decoder.context_bytes()
     }
 
     /// Returns how many blocks reads through this workspace have loaded, each
@@ -65,26 +70,26 @@ impl ReadWorkspace {
     /// A lookup or a seek that needs no block does not count.
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub fn blocks_loaded(&self) -> u64 {
-        self.blocks_loaded
+        self.decoder.blocks_loaded
     }
 
     /// Returns how many of those blocks had their values decoded too, or
     /// were stored uncompressed.
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub fn values_loaded(&self) -> u64 {
-        self.values_loaded
+        self.decoder.values_loaded
     }
 
     /// Raw bytes decoded by loads through this workspace.
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub fn decoded_bytes(&self) -> u64 {
-        self.decoded_bytes
+        self.decoder.decoded_bytes
     }
 
     /// Bytes verified by CRC-32 across compressed frames loaded through this workspace.
     #[cfg(feature = "diagnostics")]
     pub fn crc_bytes(&self) -> u64 {
-        self.crc_bytes
+        self.decoder.crc_bytes
     }
 
     /// Returns a frame's block, decoding and verifying it if it is compressed.
@@ -93,9 +98,10 @@ impl ReadWorkspace {
         frame: &Frame<'r>,
     ) -> Result<&'r [u8], CorruptRun> {
         if crate::COUNT_WORK {
-            self.blocks_loaded += 1;
+            self.decoder.blocks_loaded += 1;
         }
-        self.decode(frame, false, false)?;
+        self.decoder
+            .decode(&mut self.scratch, frame, false, false)?;
         Ok(loaded_bytes(&self.scratch, frame))
     }
 
@@ -108,39 +114,20 @@ impl ReadWorkspace {
         keys_only: bool,
     ) -> Result<BlockView<'r>, CorruptRun> {
         if crate::COUNT_WORK {
-            self.blocks_loaded += 1;
+            self.decoder.blocks_loaded += 1;
         }
-        let decoded = self.decode(frame, keys_only, false)?;
+        let decoded = self
+            .decoder
+            .decode(&mut self.scratch, frame, keys_only, false)?;
         open_decoded(frame, loaded_bytes(&self.scratch, frame), decoded)
     }
 
     /// Decodes the whole of a block [`open`](Self::open) decoded the keys of,
     /// whose checksum has already been verified.
     pub(super) fn load_values(&mut self, frame: &Frame<'_>) -> Result<(), CorruptRun> {
-        self.decode(frame, false, true).map(|_| ())
-    }
-
-    /// Verifies (unless `verified`) and decodes a frame, returning the bytes
-    /// decoded.
-    fn decode(
-        &mut self,
-        frame: &Frame<'_>,
-        keys_only: bool,
-        verified: bool,
-    ) -> Result<usize, CorruptRun> {
-        if frame.codec != Codec::None && !verified {
-            #[cfg(feature = "diagnostics")]
-            {
-                self.crc_bytes += 8 + frame.stored.len() as u64;
-            }
-            frame.verify_checksum()?;
-        }
-        let decoded = decode(frame, keys_only, &mut self.scratch, &mut self.decompressor)?;
-        if crate::COUNT_WORK {
-            self.decoded_bytes += decoded as u64;
-            self.values_loaded += u64::from(!keys_only);
-        }
-        Ok(decoded)
+        self.decoder
+            .decode(&mut self.scratch, frame, false, true)
+            .map(|_| ())
     }
 
     /// Releases a decoding buffer larger than `bytes`.
@@ -151,11 +138,41 @@ impl ReadWorkspace {
     }
 }
 
+impl Decoder {
+    pub(super) fn context_bytes(&self) -> usize {
+        self.decompressor.context_bytes()
+    }
+
+    /// Verifies (unless `verified`) and decodes a frame, returning the bytes
+    /// decoded.
+    pub(super) fn decode(
+        &mut self,
+        scratch: &mut Vec<u8>,
+        frame: &Frame<'_>,
+        keys_only: bool,
+        verified: bool,
+    ) -> Result<usize, CorruptRun> {
+        if frame.codec != Codec::None && !verified {
+            #[cfg(feature = "diagnostics")]
+            {
+                self.crc_bytes += frame.checksummed_len() as u64;
+            }
+            frame.verify_checksum()?;
+        }
+        let decoded = decode(frame, keys_only, scratch, &mut self.decompressor)?;
+        if crate::COUNT_WORK {
+            self.decoded_bytes += decoded as u64;
+            self.values_loaded += u64::from(!keys_only);
+        }
+        Ok(decoded)
+    }
+}
+
 /// Decodes a frame whose checksum has been verified into the front of
 /// `scratch`, which grows to the block's length, and returns the bytes
 /// decoded: the whole block, or with `keys_only`, for a split frame, its
 /// lengths and keys. An uncompressed block is read in place.
-pub(super) fn decode(
+fn decode(
     frame: &Frame<'_>,
     keys_only: bool,
     scratch: &mut Vec<u8>,
