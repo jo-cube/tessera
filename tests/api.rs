@@ -86,6 +86,13 @@ fn empty_inverted_and_owned_ranges() {
         collect(reader.range(&ks, first.clone()..=first.clone())).len(),
         1
     );
+    // A stored endpoint distinguishes the one-sided range forms.
+    assert_eq!(collect(reader.range(&ks, &first..)), model);
+    assert!(collect(reader.range(&ks, ..&first)).is_empty());
+    assert_eq!(
+        collect(reader.range(&ks, ..=&first)),
+        Model::from([(first.clone(), model[&first].clone())])
+    );
     // A scan that has ended keeps ending.
     let mut scan = reader.range(&ks, &b"f"[..]..);
     assert_eq!(scan.next().unwrap(), None);
