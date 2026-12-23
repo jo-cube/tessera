@@ -274,6 +274,34 @@ fn a_block_admitted_by_one_workspace_is_shared_with_another_without_decoding() {
     assert!(workspace.buffers[0].shared.is_none() && workspace.memo[0].is_none());
 }
 
+#[cfg(feature = "diagnostics")]
+#[test]
+fn lookup_observer_distinguishes_shared_hits_from_local_memo_hits() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let run = run(&[5; 1024], 32);
+    let cache = BlockCache::new(1 << 20, 64 << 10, &crate::ledger::Ledger::new());
+    let hits = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&hits);
+    crate::run::with_lookup_observer(
+        Box::new(move |block| sink.borrow_mut().push(block.memo_hit)),
+        || {
+            for _ in 0..3 {
+                let mut reader = LookupWorkspace::default();
+                for i in 0..2u32 {
+                    reader
+                        .get(run.view(), &i.to_be_bytes(), 0, Some(&cache))
+                        .unwrap()
+                        .unwrap();
+                }
+            }
+        },
+    );
+    assert_eq!(cache.stats().hits, 1);
+    assert_eq!(*hits.borrow(), [false, true, false, true, false, true]);
+}
+
 fn distinct_fixed_run(seed: u8, records: u32) -> Run<Vec<u8>> {
     let mut builder = RunBuilder::with_target_block_compressed(Codec::Zstd, 1024);
     for i in 0..records {

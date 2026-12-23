@@ -358,6 +358,19 @@ impl<'a> RunView<'a> {
         let mut held = memo.filter(|memo| {
             self.cache_id != 0 && (memo.cache_id, memo.block) == (self.cache_id, block)
         });
+        #[cfg(feature = "diagnostics")]
+        LOOKUP_SINK.with(|s| {
+            if let Some(sink) = &mut *s.borrow_mut() {
+                sink(LookupBlock {
+                    cache_id: self.cache_id,
+                    block,
+                    decoded_bytes: frame.decoded_len,
+                    compressed: frame.codec != Codec::None,
+                    buffer,
+                    memo_hit: held.is_some(),
+                });
+            }
+        });
         // Uncompressed values borrow from the run, so only decoded blocks
         // are shared.
         let cache = cache.filter(|cache| {
@@ -377,19 +390,6 @@ impl<'a> RunView<'a> {
                 Some((_, Probe::Miss)) | None => {}
             }
         }
-        #[cfg(feature = "diagnostics")]
-        LOOKUP_SINK.with(|s| {
-            if let Some(sink) = &mut *s.borrow_mut() {
-                sink(LookupBlock {
-                    cache_id: self.cache_id,
-                    block,
-                    decoded_bytes: frame.decoded_len,
-                    compressed: frame.codec != Codec::None,
-                    buffer,
-                    memo_hit: held.is_some(),
-                });
-            }
-        });
         if crate::COUNT_WORK && held.is_none() {
             decoder.blocks_loaded += 1;
             #[cfg(feature = "diagnostics")]
