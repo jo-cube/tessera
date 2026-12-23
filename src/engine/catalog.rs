@@ -349,10 +349,6 @@ impl Row {
 
     /// Positions of the files that reach into a span.
     fn touched(&self, span: Span<'_>) -> Range<usize> {
-        // A resumed job may have repeated cuts.
-        if span.is_empty() {
-            return 0..0;
-        }
         let start = self.files.partition_point(|f| f.bounds().1 < span.lo);
         let end = span.hi.map_or(self.files.len(), |hi| {
             self.files.partition_point(|f| f.bounds().0 < hi)

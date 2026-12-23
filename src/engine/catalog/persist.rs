@@ -282,17 +282,14 @@ impl Schedule {
                 return None;
             }
             // Every visible endpoint must be on the proper side of the
-            // frontier. A retained file may cross several unfinished cuts,
-            // and finished intervals that are empty: those divide no file.
+            // frontier. A retained file may cross several unfinished cuts.
             for row in &rows[at..=end] {
                 let output = row.id == plan.id;
                 for file in row.files.iter() {
                     let (lo, hi) = file.bounds();
                     let start = job.cuts.partition_point(|k| k.as_slice() <= lo);
                     let stop = job.cuts.partition_point(|k| k.as_slice() <= hi);
-                    if (start..=stop)
-                        .any(|i| active.done[i] != output && (output || !job.span(i).is_empty()))
-                    {
+                    if (start..=stop).any(|i| active.done[i] != output) {
                         return None;
                     }
                 }
