@@ -140,14 +140,16 @@ impl<'d> Compressor<'d> {
         }
     }
 
-    /// Encodes `block`, whose first `keys_len` bytes are its lengths and keys,
-    /// into `out` without its implied headers.
-    pub(super) fn encode(&mut self, block: &[u8], keys_len: usize, out: &mut Vec<u8>) -> Layout {
+    /// Returns the layout and the start of the payload in `out`.
+    /// The bytes before it hold headers implied by the run.
+    pub(super) fn encode_zstd(
+        &mut self,
+        block: &[u8],
+        keys_len: usize,
+        out: &mut Vec<u8>,
+    ) -> (Layout, usize) {
+        let ctx = self.zstd.as_mut().expect("Zstandard encoder");
         out.clear();
-        let Some(ctx) = &mut self.zstd else {
-            out.extend_from_slice(block);
-            return Layout::default();
-        };
         out.reserve(zstd_safe::compress_bound(block.len()));
         let split = if keys_len < block.len() && block.len() <= BLOCK_SIZE_MAX {
             // Series planes may become a raw final block, readable in
@@ -175,13 +177,32 @@ impl<'d> Compressor<'d> {
                 (None, FRAME_HEADER_LEN)
             }
         };
-        let single = strip_block_header(out, last);
-        let implied = if keys.is_some() { BLOCK_HEADER_LEN } else { 0 };
-        out.drain(..FRAME_HEADER_LEN + implied);
-        Layout { single, keys }
+        let (header, rest) = BlockHeader::read(&out[last..]).expect("an encoded block");
+        let single = header.last && header.kind == COMPRESSED && header.size == rest.len();
+        let mut start = FRAME_HEADER_LEN;
+        if keys.is_some() {
+            start += BLOCK_HEADER_LEN;
+            if single {
+                // Close the gap by moving just the bounded key part.
+                out.copy_within(start..last, start + BLOCK_HEADER_LEN);
+            }
+        }
+        if single {
+            start += BLOCK_HEADER_LEN;
+        }
+        (Layout { single, keys }, start)
+    }
+
+    /// Diagnostics and format fixtures need an owned payload.
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) fn encode(&mut self, block: &[u8], keys_len: usize, out: &mut Vec<u8>) -> Layout {
+        let (layout, start) = self.encode_zstd(block, keys_len, out);
+        out.drain(..start);
+        layout
     }
 
     /// Encodes a sample block, unsplit.
+    #[cfg(feature = "diagnostics")]
     pub(super) fn compress(&mut self, block: &[u8], out: &mut Vec<u8>) {
         self.encode(block, block.len(), out);
     }
@@ -346,18 +367,6 @@ impl BlockHeader {
         let word = ((self.size as u32) << 3) | (self.kind << 1) | u32::from(self.last);
         out.extend_from_slice(&word.to_le_bytes()[..BLOCK_HEADER_LEN]);
     }
-}
-
-/// Removes the block header at `at` if it opens one last, compressed block
-/// that ends `out`, because the stored length determines it then. Returns
-/// whether it was removed.
-fn strip_block_header(out: &mut Vec<u8>, at: usize) -> bool {
-    let (header, rest) = BlockHeader::read(&out[at..]).expect("an encoded block");
-    let single = header.last && header.kind == COMPRESSED && header.size == rest.len();
-    if single {
-        out.drain(at..at + BLOCK_HEADER_LEN);
-    }
-    single
 }
 
 fn write_frame_header(decoded_len: usize, out: &mut Vec<u8>) {

@@ -6,7 +6,7 @@ use super::*;
 use crate::block::{BlockBuilder, MAX_VALUE_LEN};
 use crate::chunk::{CHUNK_BYTES, Chunk};
 use crate::run::{
-    codec::{Compressor, Decompressor},
+    codec::{Compressor, Decompressor, Layout},
     frame::{self, Frame},
 };
 use std::collections::HashMap;
@@ -260,14 +260,21 @@ impl<'d> Flush<'d> {
         }
         // A value that fills a page can be encoded from the table itself.
         let raw = singleton.unwrap_or(&self.raw);
-        let layout = self.encoder.encode(raw, raw.len(), &mut self.compressed);
-        if self.encoder.codec() == Codec::Zstd {
+        let codec = self.encoder.codec();
+        let (layout, stored) = if codec == Codec::Zstd {
+            let (layout, start) = self
+                .encoder
+                .encode_zstd(raw, raw.len(), &mut self.compressed);
+            let stored = &self.compressed[start..];
             self.compressed_raw += raw.len();
-            self.short_pages &= self.compressed.len() * 8 > raw.len();
-        }
-        let hdr = frame::header(self.encoder.codec(), layout, raw.len(), &self.compressed);
+            self.short_pages &= stored.len() * 8 > raw.len();
+            (layout, stored)
+        } else {
+            (Layout::default(), raw)
+        };
+        let hdr = frame::header(codec, layout, raw.len(), stored);
         data.extend_from_slice(&hdr);
-        data.extend_from_slice(&self.compressed);
+        data.extend_from_slice(stored);
         ends.push(u32::try_from(data.len()).map_err(|_| BuildError::RunFull)?);
         self.raw.clear();
         Ok(())

@@ -682,7 +682,7 @@ impl<'d> RunBuilder<'d> {
         let projected = self.block.encoded_len();
         let codec = self.compressor.codec();
         let calibrate = adapt && !self.calibrated && self.block.len() > 1;
-        let layout = if codec == Codec::Zstd {
+        let (layout, stored) = if codec == Codec::Zstd {
             if self.hint_len == 0 || calibrate {
                 self.compressor.begin_segment(self.block_target);
                 self.hint_len = self.block_target;
@@ -693,21 +693,17 @@ impl<'d> RunBuilder<'d> {
                 self.hint_len = self.block_target;
             }
             self.block.seal_packed(self.compressor.dictionary.is_some());
-            self.compressor.encode(
+            let (layout, start) = self.compressor.encode_zstd(
                 self.block.sealed(),
                 self.block.sealed_keys_len(),
                 &mut self.frames,
-            )
+            );
+            (layout, &self.frames[start..])
         } else {
             self.block.seal();
-            Layout::default()
+            (Layout::default(), self.block.sealed())
         };
         let len = self.block.sealed().len();
-        let stored = if codec == Codec::Zstd {
-            &self.frames[..]
-        } else {
-            self.block.sealed()
-        };
         let frame_len = frame::HEADER_LEN + stored.len();
         if calibrate {
             self.calibrated = true;

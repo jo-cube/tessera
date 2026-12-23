@@ -164,8 +164,8 @@ pub(crate) fn dictionary_size(
         .map(|block| {
             let block = block.as_ref();
             encoder.set_hint(block.len());
-            encoder.compress(block, &mut out);
-            out.len()
+            let (_, start) = encoder.encode_zstd(block, block.len(), &mut out);
+            out.len() - start
         })
         .sum()
 }
