@@ -516,11 +516,14 @@ impl BlockBuilder {
     /// Give a calibration pass the sealed bytes while the builder
     /// starts the smaller blocks. The first bytes may be unused headroom.
     pub(crate) fn take_sealed(&mut self) -> (Vec<u8>, usize) {
+        // Reuse the space budget of the probe for its replacements.
+        // Growing from zero would reallocate at each of the first cuts.
+        let next = Vec::with_capacity(self.sealed().len());
         if self.sealed_in_values {
             self.sealed_in_values = false;
-            (std::mem::take(&mut self.values), self.sealed_start)
+            (std::mem::replace(&mut self.values, next), self.sealed_start)
         } else {
-            (std::mem::take(&mut self.sealed), 0)
+            (std::mem::replace(&mut self.sealed, next), 0)
         }
     }
 
