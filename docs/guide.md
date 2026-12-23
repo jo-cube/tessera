@@ -116,8 +116,8 @@ Allow space for the new files alongside their inputs.
 ### Retrying independent operations
 
 Use `write_each` only when a checkpoint may include a subset of the
-operations. A single-partition batch or one charged at least half the
-configured memtable size takes the atomic path. Smaller batches spanning
+operations. A single-partition batch or one charged at least
+`memtable_size / 2` (rounded down) takes the atomic path, even when unsorted. Smaller batches spanning
 partitions can stop partway through. Keep the original events in batch
 order. A failure can leave a **non-contiguous** set of zero-based positions
 to retry. Retry only if intervening updates cannot be overwritten incorrectly.
@@ -238,6 +238,11 @@ frozen tables, an overlapping bulk write or memory relief. A bulk write
 may have to drain earlier frozen tables, overlapping active keys and
 pending extensions of packed files. Readers can use the published inputs
 while new files are built. See [write visibility](../ARCHITECTURE.md#from-a-call-to-a-visible-write).
+
+#### Checking a wave catalog
+
+A quiet worker pool can still have deferred work. For diagnostic builds,
+see [how to check the catalog after a flush](../tools/README.md#checking-a-wave-catalog).
 
 ### Caches
 
@@ -361,17 +366,17 @@ a failed `write_each` did not apply, `source()` can expose an underlying
 | `Stopped` | engine was closed | stop using the handle |
 | `Background` | a worker failed, the writer applying a group panicked, or an earlier panic stopped background work | report a bug |
 
-The first `Engine::close` reports a worker panic as `Background` or an
-outstanding compaction failure as `Corruption`. The inputs of a failed
-build stay readable.
-The next writer can resume the pool. A repeated panic can reach that
-writer as `Background`. A damaged input gives `Corruption`. Discard a failed scan.
+After a failed build its inputs stay readable. The next writer can
+resume the pool. A repeated panic can reach that writer as `Background`.
+A damaged input gives `Corruption`. Discard a failed scan. The first
+`Engine::close` reports a worker panic as `Background` or an outstanding
+compaction failure as `Corruption`.
 
 A panic in the middle of a scheduling step stops background work for good.
 New data writes and checkpoints that reach this check fail with
-`Background`. Reads continue. A panic while
-holding another state lock can poison it. Later calls needing the lock
-may panic. Discard the affected engine and recover from a checkpoint.
+`Background`. Reads continue. A panic while holding another state lock
+can poison it. Later calls needing the lock may panic. Discard the
+affected engine and recover from a checkpoint.
 
 ### Limits
 
