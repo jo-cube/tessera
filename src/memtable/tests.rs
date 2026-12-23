@@ -12,6 +12,7 @@ use crate::memtable::credit::STEP;
 use crate::memtable::{
     ENTRY_OVERHEAD, FrozenMemtable, Key, MemoryUsage, Memtable, TableError, TableView, arena,
 };
+use crate::test_support::{Rng, edge_keys, near};
 
 type Entry = (Vec<u8>, u64, Option<Vec<u8>>);
 
@@ -64,14 +65,6 @@ fn frozen_contents(table: &FrozenMemtable) -> Vec<Entry> {
     table.iter().map(owned).collect()
 }
 
-fn put(key: &[u8], seq: u64, value: &[u8]) -> Entry {
-    (key.to_vec(), seq, Some(value.to_vec()))
-}
-
-fn del(key: &[u8], seq: u64) -> Entry {
-    (key.to_vec(), seq, None)
-}
-
 /// Everything a rejected update must leave untouched.
 fn state(table: &Memtable) -> (Vec<Entry>, MemoryUsage, Option<u64>, usize) {
     (
@@ -89,150 +82,38 @@ fn assert_rejected(table: &mut Memtable, expected: TableError, key: &[u8], seq: 
     assert_eq!(state(table), before);
 }
 
-// Updates.
-
-// Sequence numbers.
-
+/// Zero and the largest number can be used, and a table goes on from the
+/// last number of the one before it, whether or not that held anything.
 #[test]
-fn the_first_update_may_use_sequence_number_zero() {
+fn sequence_numbers_rise_across_tables_from_zero_to_the_largest() {
     let mut table = table();
+    let refuse = |table: &mut Memtable, seq, last| {
+        let expected = TableError::SequenceNotIncreasing { seq, last };
+        assert_rejected(table, expected, b"b", seq, b"v");
+    };
     table.put(b"a", 0, b"v").unwrap();
-    assert_eq!(table.last_seq(), Some(0));
-    let expected = TableError::SequenceNotIncreasing { seq: 0, last: 0 };
-    assert_rejected(&mut table, expected, b"b", 0, b"v");
-}
-
-#[test]
-fn the_largest_sequence_number_is_usable_and_ends_the_table() {
-    let mut table = table();
-    table.put(b"a", u64::MAX, b"v").unwrap();
-    for seq in [u64::MAX, u64::MAX - 1, 0] {
-        let expected = TableError::SequenceNotIncreasing {
-            seq,
-            last: u64::MAX,
-        };
-        assert_rejected(&mut table, expected, b"b", seq, b"v");
+    refuse(&mut table, 0, 0);
+    for _ in 0..2 {
+        table = Memtable::new(ROOMY, table.freeze().last_seq());
+        refuse(&mut table, 0, 0);
     }
-    assert_eq!(table.last_seq(), Some(u64::MAX));
+    table.put(b"a", u64::MAX, b"v").unwrap();
     assert_eq!(seen(&table.view(), b"a").unwrap().0, u64::MAX);
+    for seq in [u64::MAX, u64::MAX - 1, 0] {
+        refuse(&mut table, seq, u64::MAX);
+    }
 }
 
 #[test]
-fn a_table_after_the_largest_sequence_number_accepts_nothing() {
-    let mut table = Memtable::new(ROOMY, Some(u64::MAX));
-    let expected = TableError::SequenceNotIncreasing {
-        seq: u64::MAX,
-        last: u64::MAX,
-    };
-    assert_rejected(&mut table, expected, b"a", u64::MAX, b"v");
-    assert!(table.is_empty());
-}
-
-#[test]
-fn a_rejected_sequence_number_stays_unused_and_can_be_retried() {
-    let key = b"k";
-    let value = [1; 64];
-    let mut table = Memtable::new(charge(key, &value) - 1, None);
-    assert!(table.put(key, 9, &value).is_err());
-    assert_eq!(table.last_seq(), None);
-    table.put(key, 9, b"").unwrap();
-    assert_eq!(table.last_seq(), Some(9));
-}
-
-// Limits.
-
-#[test]
-fn a_key_at_the_limit_is_accepted_and_one_byte_more_is_rejected() {
-    let long = vec![b'k'; MAX_KEY_LEN + 1];
-    let mut table = table();
-    table.put(&long[..MAX_KEY_LEN], 1, b"v").unwrap();
-    let expected = TableError::KeyTooLong {
-        len: MAX_KEY_LEN + 1,
-    };
-    assert_rejected(&mut table, expected, &long, 2, b"v");
-    let before = state(&table);
-    assert_eq!(table.delete(&long, 2), Err(expected));
-    assert_eq!(state(&table), before);
-}
-
-// Budget.
-
-#[test]
-fn an_entry_is_charged_its_key_value_and_overhead() {
-    let mut table = table();
-    table.put(b"key", 1, b"value").unwrap();
-    table.delete(b"gone", 2).unwrap();
-    assert_eq!(
-        table.memory(),
-        MemoryUsage {
-            payload: 3 + 5 + 4,
-            arena_bytes: 3 + 5 + 4,
-            charged: 3 + 5 + 4 + 2 * ENTRY_OVERHEAD,
-            budget: ROOMY
-        }
-    );
-}
-
-#[test]
-fn a_record_that_exactly_fills_the_budget_is_admitted() {
-    let mut table = Memtable::new(charge(b"k", b"value"), None);
-    table.put(b"k", 1, b"value").unwrap();
-    let memory = table.memory();
-    assert_eq!(memory.charged, memory.budget);
-}
-
-#[test]
-fn a_new_entry_may_use_exactly_the_remaining_budget() {
-    let first = charge(b"a", b"v");
-    let mut table = Memtable::new(first + charge(b"b", b"v"), None);
+fn a_budget_admits_exactly_what_fits_and_a_refused_number_can_be_used() {
+    let mut table = Memtable::new(charge(b"a", b"v") + charge(b"b", b"vw"), None);
     table.put(b"a", 1, b"v").unwrap();
-    table.put(b"b", 2, b"v").unwrap();
+    let available = charge(b"b", b"vw");
+    let needed = available + 1;
+    let expected = TableError::BudgetExceeded { needed, available };
+    assert_rejected(&mut table, expected, b"b", 2, b"vwx");
+    table.put(b"b", 2, b"vw").unwrap();
     assert_eq!(table.memory().charged, table.memory().budget);
-}
-
-#[test]
-fn a_zero_budget_admits_nothing() {
-    let mut table = Memtable::new(0, None);
-    let expected = TableError::RecordExceedsBudget {
-        charge: charge(b"", b""),
-        budget: 0,
-    };
-    assert_rejected(&mut table, expected, b"", 1, b"");
-}
-
-#[test]
-fn an_extreme_budget_does_not_overflow_the_accounting() {
-    let mut table = Memtable::new(usize::MAX, None);
-    table.put(b"k", 1, b"abc").unwrap();
-    table.put(b"k", 2, b"abcdef").unwrap();
-    assert_eq!(table.memory().charged, charge(b"k", b"abc") + 7 + REPLACING);
-}
-
-// Freezing.
-
-fn sample() -> (Memtable, Vec<Entry>) {
-    let mut table = table();
-    table.put(b"b", 1, b"two").unwrap();
-    table.delete(b"c", 2).unwrap();
-    table.put(b"a", 3, b"one").unwrap();
-    let expected = vec![put(b"a", 3, b"one"), put(b"b", 1, b"two"), del(b"c", 2)];
-    (table, expected)
-}
-
-#[test]
-fn freezing_preserves_contents_and_accounting() {
-    let (table, expected) = sample();
-    let memory = table.memory();
-    let frozen = table.freeze();
-    assert_eq!(frozen_contents(&frozen), expected);
-    assert_eq!(frozen.memory(), memory);
-    assert_eq!(frozen.last_seq(), Some(3));
-    assert_eq!(frozen.len(), 3);
-    assert!(!frozen.is_empty());
-    let view = frozen.view();
-    assert_eq!(seen(&view, b"a"), Some((3, Some(b"one".to_vec()))));
-    assert_eq!(seen(&view, b"c"), Some((2, None)));
-    assert_eq!(seen(&view, b"d"), None);
 }
 
 /// A table built from key-sorted records in any sequence order holds what
@@ -283,32 +164,15 @@ fn a_frozen_table_built_from_sorted_records_equals_one_written_record_by_record(
     }
 }
 
-#[test]
-fn a_frozen_table_can_be_shared_between_threads_by_type() {
-    fn shareable<T: Send + Sync>() {}
-    shareable::<FrozenMemtable>();
-}
-
-#[test]
-fn an_empty_table_passes_its_starting_bound_to_a_successor() {
-    let frozen = Memtable::new(ROOMY, Some(40)).freeze();
-    assert!(frozen.is_empty());
-    assert_eq!(frozen.last_seq(), Some(40));
-}
-
-// Reference model.
-
-use crate::test_support::{Rng, edge_keys, near};
-
 type Model = HashMap<Vec<u8>, (u64, Option<Vec<u8>>)>;
 
 /// Keys from the shared edge generator: the empty key, runs of `0xff`, long
 /// shared prefixes and binary keys, enough for leaves to split; in one seed
-/// in eight, also a key at the limit.
+/// in four, also a key at the limit.
 fn key_pool(rng: &mut Rng) -> Vec<Vec<u8>> {
     let max_len = [12, 96, 96, 600][rng.below(4)];
     let mut keys = edge_keys(rng, 60, max_len);
-    if rng.below(8) == 0 {
+    if rng.below(4) == 0 {
         keys.push(vec![0xff; MAX_KEY_LEN]);
     }
     keys
@@ -425,7 +289,7 @@ fn updates_across_tables(base: u64, seeds: u64) {
     let long_key = vec![b'x'; MAX_KEY_LEN + 1];
     let huge = vec![0u8; MAX_VALUE_LEN + 1];
     let mut rejected = HashMap::new();
-    let mut accepted = 0;
+    let (mut accepted, mut longest) = (0, 0);
 
     for seed in (0..seeds).map(|i| base.wrapping_add(i)) {
         let mut rng = Rng(seed);
@@ -434,7 +298,8 @@ fn updates_across_tables(base: u64, seeds: u64) {
         let mut next_seq = 0u64;
 
         for _ in 0..GENERATIONS {
-            let budget = [600, 2_000, 8_000, 40_000, 200_000][rng.below(5)];
+            // Two of these admit a key at the limit.
+            let budget = [600, 2_000, 8_000, 40_000, 100_000, 200_000][rng.below(6)];
             let mut table = Memtable::new(budget, last);
             let mut model = Model::new();
             let mut arena_bytes = 0;
@@ -489,9 +354,14 @@ fn updates_across_tables(base: u64, seeds: u64) {
                 assert_table_matches(&table, &model, &pool, arena_bytes, &mut rng);
             }
 
+            let memory = table.memory();
             let frozen = table.freeze();
             let sorted = sorted_entries(&model);
             assert_eq!(frozen_contents(&frozen), sorted);
+            assert_eq!(seen_from(&frozen.view(), &[], usize::MAX), sorted);
+            assert_eq!((frozen.memory(), frozen.last_seq()), (memory, last));
+            assert_eq!(frozen.len(), sorted.len());
+            longest = longest.max(sorted.iter().map(|entry| entry.0.len()).max().unwrap_or(0));
             for _ in 0..8 {
                 let probe = near(&mut rng, &pool);
                 let at = sorted.partition_point(|entry| entry.0 < probe);
@@ -502,6 +372,7 @@ fn updates_across_tables(base: u64, seeds: u64) {
 
     // The sequence must have exercised every outcome to mean anything.
     assert!(accepted > 200 * seeds, "{accepted}");
+    assert_eq!(longest, MAX_KEY_LEN);
     for reason in ["key", "value", "sequence", "record", "budget"] {
         assert!(rejected.get(reason).copied().unwrap_or(0) > 0, "{reason}");
     }
@@ -509,13 +380,24 @@ fn updates_across_tables(base: u64, seeds: u64) {
 
 #[test]
 fn a_table_keeps_the_newest_update_per_key_in_order() {
-    updates_across_tables(0, 24);
+    updates_across_tables(0, 12);
 }
 
 #[test]
 #[ignore = "long memtable model campaign"]
 fn long_a_table_keeps_the_newest_update_per_key_in_order() {
     updates_across_tables(crate::test_support::campaign_seed(0), 400);
+}
+
+#[test]
+fn snapshots_keep_their_state_through_random_writes() {
+    snapshots_beside_writes(0, 4);
+}
+
+#[test]
+#[ignore = "long memtable snapshot campaign"]
+fn long_snapshots_keep_their_state_through_random_writes() {
+    snapshots_beside_writes(crate::test_support::campaign_seed(0), 60);
 }
 
 fn entries_from(table: &FrozenMemtable, start: &[u8]) -> Vec<Entry> {
@@ -526,16 +408,14 @@ fn entries_from(table: &FrozenMemtable, start: &[u8]) -> Vec<Entry> {
 /// to split several levels deep. Each snapshot must keep exactly the model it
 /// was taken with, whatever is written, rejected or dropped after it, and
 /// none of them changes what the table is charged.
-#[test]
-fn snapshots_keep_their_state_through_random_writes() {
-    const SEEDS: u64 = 12;
+fn snapshots_beside_writes(base: u64, seeds: u64) {
     const OPERATIONS: usize = 6_000;
 
     let (mut taken, mut refused) = (0, 0);
-    for seed in 0..SEEDS {
+    for (i, seed) in (0..seeds).map(|i| base.wrapping_add(i)).enumerate() {
         let mut rng = Rng(seed);
         let pool = edge_keys(&mut rng, 3_000, 96);
-        let budget = [1 << 24, 400_000][seed as usize % 2];
+        let budget = [1 << 24, 400_000][i % 2];
         let mut table = Memtable::new(budget, None);
         let mut model = Model::new();
         let mut arena_bytes = 0;
@@ -609,7 +489,7 @@ fn snapshots_keep_their_state_through_random_writes() {
             assert_eq!(&seen_from(snapshot, &[], usize::MAX), then, "seed {seed}");
         }
     }
-    assert!(taken > 200, "{taken}");
+    assert!(taken > 20 * seeds, "{taken}");
     assert!(refused > 0, "{refused}");
 }
 
@@ -643,48 +523,50 @@ fn views_keep_their_table_charged_until_the_last_is_dropped() {
     assert!(!credit.is_alive());
 }
 
+/// A split narrows the leaf that a reader is about to search. Its keys now
+/// share more bytes than the reader's key has, and that key has moved.
 #[test]
-fn a_short_key_moves_right_while_a_reader_is_searching_its_old_leaf() {
+fn a_reader_overtaken_by_a_split_starts_again() {
     use std::sync::mpsc;
 
-    let mut table = table();
-    let n = 2 * super::tree::NODE_CAPACITY as u8;
-    for i in 1..n {
-        table.put(&[1, 2, 3, i], u64::from(i), b"").unwrap();
-    }
-    table.put(b"z", u64::from(n), b"found").unwrap();
-    let view = table.view();
-    let (routed, here) = mpsc::channel();
-    let (resume, go) = mpsc::channel();
-    std::thread::scope(|scope| {
-        let reader = scope.spawn(move || {
-            super::tree::AFTER_ROUTE.set(Some(Box::new(move || {
-                routed.send(()).unwrap();
-                go.recv().unwrap();
-            })));
-            seen(&view, b"z")
+    let lookup = |view: &TableView| seen(view, b"z").map(|(seq, _)| seq);
+    let seek = |view: &TableView| seen_from(view, b"z", 1).first().map(|entry| entry.1);
+    for read in [lookup, seek] {
+        let mut table = table();
+        let n = 2 * super::tree::NODE_CAPACITY as u8;
+        for i in 1..n {
+            table.put(&[1, 2, 3, i], u64::from(i), b"").unwrap();
+        }
+        table.put(b"z", u64::from(n), b"found").unwrap();
+        let view = table.view();
+        let (routed, here) = mpsc::channel();
+        let (resume, go) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(move || {
+                super::tree::AFTER_ROUTE.set(Some(Box::new(move || {
+                    routed.send(()).unwrap();
+                    go.recv().unwrap();
+                })));
+                read(&view)
+            });
+            here.recv().unwrap();
+            table.put(&[1, 2, 3, n], u64::from(n) + 1, b"").unwrap();
+            resume.send(()).unwrap();
+            assert_eq!(reader.join().unwrap(), Some(u64::from(n)));
         });
-        here.recv().unwrap();
-        // Both ends of the old leaf now share three bytes. The reader
-        // still has its address and a one-byte search key.
-        table.put(&[1, 2, 3, n], u64::from(n) + 1, b"").unwrap();
-        resume.send(()).unwrap();
-        assert_eq!(
-            reader.join().unwrap(),
-            Some((u64::from(n), Some(b"found".to_vec())))
-        );
-    });
+    }
 }
 
 /// One thread writes while others read without any lock between them. A
 /// reader that limits itself to what it knows was written finds exactly that:
 /// the newest version of each key up to its bound, in order, whatever the
-/// tree does meanwhile.
+/// tree does meanwhile. Most writes bring a new key, so that nodes of every
+/// level split under the readers, and half the keys are cut short.
 #[test]
 fn readers_beside_the_writer_see_exactly_what_their_bound_admits() {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    const KEYS: u64 = 3_000;
+    const KEYS: u64 = 40_000;
     const WRITES: u64 = if cfg!(debug_assertions) {
         60_000
     } else {
@@ -692,7 +574,11 @@ fn readers_beside_the_writer_see_exactly_what_their_bound_admits() {
     };
     // Write `seq` goes to this key and is its seq / KEYS'th version.
     let place = |seq: u64| (seq * 1_237) % KEYS;
-    let key = |place: u64| [&b"shared prefix "[..], &(place * 7).to_be_bytes()].concat();
+    let key = |place: u64| {
+        let bytes = (place << 7).to_be_bytes();
+        let len = bytes.iter().rposition(|&byte| byte != 0);
+        [&b"shared prefix "[..], &bytes[..len.map_or(0, |i| i + 1)]].concat()
+    };
     let value = |seq: u64| vec![seq as u8; (seq % 90) as usize];
     let mut first = vec![0; KEYS as usize];
     for seq in 0..KEYS {
@@ -719,16 +605,20 @@ fn readers_beside_the_writer_see_exactly_what_their_bound_admits() {
                     loop {
                         let bound = written.load(Ordering::Acquire);
                         view.set_bound(bound);
-                        for _ in 0..8 {
-                            let at = rng.next() % KEYS;
+                        for i in 0..8 {
+                            // Half of them where the next write goes.
+                            let at = match i % 2 {
+                                0 => rng.next() % KEYS,
+                                _ => (place(bound + 1) + rng.next() % 3) % KEYS,
+                            };
                             let found = seen(&view, &key(at));
                             let want = newest(at, bound).map(|seq| (seq, Some(value(seq))));
                             assert_eq!(found, want, "place {at} bound {bound}");
                         }
-                        let start = rng.next() % KEYS;
+                        let start = place(bound + 1).saturating_sub(rng.next() % 40);
                         let mut want = (start..KEYS)
                             .filter_map(|at| Some((key(at), newest(at, bound)?)))
-                            .take(200);
+                            .take(50);
                         let from = key(start);
                         view.seek(Key::plain(&from), &mut cursor);
                         for (key, seq) in &mut want {

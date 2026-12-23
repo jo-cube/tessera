@@ -55,8 +55,4 @@ impl FrozenMemtable {
     pub fn iter_from(&self, start: &[u8]) -> Records<'_> {
         self.iter_from_in(Key::plain(start))
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.table.len == 0
-    }
 }
