@@ -1,5 +1,6 @@
-//! Batched lookups: one index sort, table passes, then one ordered pass per
-//! run group. Values and metadata use reusable arenas; no per-key allocation.
+//! Group equal keys by input index, check the tables and then probe
+//! unresolved keys in order. Reuse buffers and return answers in input order.
+
 use super::*;
 use crate::run::{ReadWorkspace, waiting};
 use records::RecordCache;

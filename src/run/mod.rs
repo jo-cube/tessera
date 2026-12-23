@@ -1,4 +1,4 @@
-//! Self-contained, immutable sorted runs of independently compressed blocks.
+//! Immutable sorted runs of independently decodable blocks.
 //!
 //! A run stores one value or tombstone per key across many [blocks](crate::block).
 //! A sparse index holds upper separators between blocks. [`RunBuilder`] consumes
@@ -6,45 +6,22 @@
 //!
 //! # Reading and ownership
 //!
-//! Scans and batches use one [`ReadWorkspace`] per active input. Point reads
-//! use a [`LookupWorkspace`] with two slots shared across inputs. Each value
-//! borrows immutable bytes or reader scratch until the next read. A value
-//! stored in planes or with a shared suffix needs assembly even in a raw block.
+//! Scans reuse a [`ReadWorkspace`] per active group. A point reader has
+//! two [`LookupWorkspace`] slots across inputs. A lookup finds the first
+//! separator at or above its key. Only that block can contain the key.
+//! A split frame can be decoded first for keys and then in full on a hit.
+//! A raw block may still require assembling a value stored in byte planes
+//! or with a shared suffix.
 //!
-//! # Trust
-//!
-//! Four concerns are kept apart:
-//!
-//! - **Structural validation** is [`Run::recover_persisted`], for checkpoint bytes.
-//!   It verifies every checksum, decompresses every block and walks every
-//!   record, using memory for one decoded block at a time.
-//! - **Trusted runs** come from [`RunBuilder::finish`], which is not walked
-//!   again. Reads of any [`Run`] never scan it.
-//! - **Integrity** is a CRC-32 over each frame's header fields and stored
-//!   bytes. Decompressing a frame verifies it first, at a small cost relative
-//!   to decompression. An uncompressed frame is read in place, where a checksum
-//!   would turn a lookup into a read of the whole block, so recovery
-//!   verifies it. A checksum shows bytes are unchanged. It cannot show that
-//!   whoever wrote them produced a valid run.
-//!   External trained dictionaries are verified once during recovery and
-//!   shared immutably by their runs, like validated run structure.
-//! - **Checked decoding** is what [`RunView`] reads do on every path: they are
-//!   panic free and report whatever malformed structure they touch, through
-//!   [`CorruptRun`], whether or not the run was validated. Memory corruption
-//!   of a validated compressed run is a reportable event, so reads on [`Run`]
-//!   are fallible too.
-//!
-//! A point lookup binary searches restart keys and scans at most one
-//! restart interval for the first separator at or above the key. Only that
-//! frame can decide the key. A split frame may be decoded first for keys
-//! and then in full on a live hit.
+//! [`Run::recover_persisted`] checks the index, frames and record order
+//! when opening a checkpoint. A new run from [`RunBuilder::finish`] needs
+//! no such pass. Decoding checks the frame CRC before decompression.
+//! Raw blocks can be read in place without repeating the recovery check.
+//! Reads report damage they detect through [`CorruptRun`].
 //!
 //! # Format version 8
 //!
-//! All integers are little-endian. A given record sequence, encoding, target
-//! block length and dictionary always encode to the same bytes. A run
-//! contains no process pointers.
-//!
+//! The following fields are little-endian.
 //! A run stores independently decodable blocks, the sparse block index, keys
 //! and footer. It refers to at most one external immutable dictionary.
 //!
@@ -60,11 +37,11 @@
 //! and the upper 29 bits are the decoded length. Layout 0 stores the block
 //! uncompressed. Layout 1 stores the blocks of a Zstandard frame without its
 //! frame header; layout 2 also omits the header of the last, compressed
-//! Zstandard block. A store holds no byte the frame header or the index
-//! determines: the omitted frame header is a zero descriptor and a window of
+//! Zstandard block. The omitted frame header has a zero
+//! descriptor and a window of
 //! the decoded length rounded up to a power of two, at least 1 KiB; the
 //! omitted block header marks the last block, which fills the rest of the
-//! payload. Frames carry no content size, checksum or dictionary ID.
+//! payload. Zstandard adds no content size, checksum or dictionary ID.
 //! Dictionary ID zero means no dictionary. The frame CRC covers its first four
 //! bytes and stored payload. The index CRC covers the dictionary ID followed by
 //! table and keys.
@@ -80,9 +57,7 @@
 //! next bit, and its stored length in the upper 10. `codec.rs` decides which
 //! blocks are split.
 //!
-//! The CRC is checked before either part is decoded, so changed bytes are
-//! reported whichever part they lie in. A reader that decodes only the keys
-//! does not notice values that were written wrongly under a valid CRC.
+//! The CRC covers both parts even when a lookup decodes just the keys.
 //! Recovery decodes both parts.
 //!
 //! Prepared compression and decompression tables live in the shared dictionary.

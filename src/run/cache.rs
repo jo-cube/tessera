@@ -1,13 +1,8 @@
-//! The block cache: decoded blocks shared by every reader of an engine, so
-//! that a block one thread decompressed serves point lookups on the others.
-//! See `ARCHITECTURE.md`, "Block cache".
-//!
-//! An entry is keyed by its run backing's never-reused identity and block
-//! index, so it is a pure function of its key and never goes stale; entries
-//! leave after their backing is finally dropped. A block enters
-//! on its second request, and eviction is CLOCK: a hit marks an entry, and
-//! the hand evicts the first unmarked entry it meets, unmarking those it
-//! passes. Decompression and copying happen outside the shard locks.
+//! Shared decoded blocks for point lookups. The immutable backing identity
+//! and block index identify an entry. A remembered probe can admit a later
+//! request if the block fits and the ledger allows it. CLOCK eviction marks
+//! hits, clears marks on a sweep and chooses an unmarked entry.
+//! Decompression and copying happen outside the shard locks.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};

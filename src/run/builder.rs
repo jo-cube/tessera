@@ -1,7 +1,7 @@
 //! Sorted-run encoding with bounded raw buffers and adaptive block cuts.
 //! A builder captures one immutable dictionary for its entire run.
-//! Buffered blocks are re-cut using real compression observations; compatible
-//! settled input frames can be copied with their checksums unchanged.
+//! The builder adjusts cuts to measured compression. It can copy an eligible
+//! oversized singleton frame with its checksum unchanged.
 
 use super::codec::{Codec, Compressor, Encoding, KeysPart, Layout, SPLIT_SHARE};
 use super::dictionary::{SAMPLE_CHUNK, SharedDictionary};

@@ -1,7 +1,7 @@
 //! Each source holds up to 1024 frames. The low sixteen address bits
-//! select a frame and one of its 64 slots. Small flush slices start exact.
-//! A key merge moves them into chunks once one of its files fills a chunk.
-//! No shared append cursor or partly filled chunk per range.
+//! select a frame and one of its 64 slots.
+//! A key merge can regroup encoded page ranges. Groups filling at least
+//! seven eighths of a chunk can use the pool.
 use super::*;
 use crate::block::{BlockBuilder, MAX_VALUE_LEN};
 use crate::chunk::{CHUNK_BYTES, Chunk};
@@ -109,10 +109,8 @@ impl Source {
     }
 }
 
-/// Values loose in allocations of a flush slice each are gathered in chunks
-/// once a file refers to enough of them to fill one. The file copies only the
-/// pages it refers to, so a neighbour sharing a slice keeps no second copy,
-/// and a chunk never spans more keys than the file it was filled for.
+/// Group page ranges from eligible unpooled sources for one output file.
+/// A neighbouring file can still hold the original backing.
 pub(super) fn pool_pages(pool: &ChunkPool, sources: &mut [Source], used: &[Range<usize>]) {
     const FULL: usize = CHUNK_BYTES * 7 / 8;
     let loose: Vec<_> = sources

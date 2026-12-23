@@ -3,9 +3,9 @@
 //!
 //! Filters share the checksum of their checkpoint file. Hashing
 //! is fixed: FNV-1a followed by the MurmurHash3 finalizer. The checkpoint
-//! format fixes the blocked layout and probe sequence below. Every record,
-//! including a tombstone, contributes its key and extracted prefix. A negative
-//! is exact.
+//! format fixes the blocked layout and probe sequence below. A filter
+//! covers tombstones too. A negative rules out a match only for the keys or
+//! prefix levels covered. A missing filter cannot exclude a run.
 
 use crate::PrefixFilter;
 use std::fmt;

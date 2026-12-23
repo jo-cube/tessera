@@ -555,8 +555,9 @@ enum Source<'a> {
 /// the current thread's pool for this engine, even after a move. Memory
 /// pressure, engine drop or thread exit can release idle buffers.
 ///
-/// A reader can reuse up to two decoded packed blocks across single-key
-/// lookups. Blocks larger than 1 MiB bypass this local reuse.
+/// A reader has two slots for reusing decoded packed blocks across single-key
+/// lookups. It can remember a block it decoded itself up to 1 MiB, or hold
+/// a reference to a hit in the shared block cache.
 ///
 /// ```compile_fail,E0277
 /// fn shared<T: Sync>(_: &T) {}

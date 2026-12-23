@@ -106,7 +106,8 @@ impl Groups {
 /// different codecs and block sizes.
 ///
 /// Records are yielded in key order, including tombstones. Ties are
-/// ordered by input position, earliest first. The caller gives the inputs newest first and takes the first record of a key.
+/// ordered by input position, earliest first. A fold supplies inputs newest
+/// first and takes the first record of a key.
 ///
 /// This is a lending cursor like [`RunCursor`](super::reader::RunCursor).
 /// Each input holds its head, the next record it would yield, decoded in its

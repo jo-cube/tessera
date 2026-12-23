@@ -1,6 +1,6 @@
-//! The record cache: what lookups that missed the memtables read from a
-//! directory, tagged with that directory's generation and used only by
-//! readers of the same directory. See `ARCHITECTURE.md`, "Record cache".
+//! Cache catalog answers, including misses, after checking the memtables.
+//! A reader can reuse an entry for the same stored key and generation.
+//! Rewriting rows without publishing new updates preserves the generation.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};

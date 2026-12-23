@@ -1,6 +1,6 @@
-//! Restart groups are checksummed independently. The index and its restart
-//! keys are constructed in memory, like the filter. Only the encoded byte
-//! stream is parsed by readers.
+//! Each restart group has its own checksum. Checkpoints store the encoded
+//! stream, restart index and filters together. Readers seek to a restart
+//! before decoding keys.
 use super::*;
 use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, common_prefix_len};
 use crate::run::filter::{KeyHashes, PrefixHashes};
