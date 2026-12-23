@@ -750,22 +750,6 @@ fn incremental_checkpoints_write_only_new_runs_and_gc_keeps_two_commits() {
     assert_eq!(fifth.bytes_reused, fourth.bytes_reused);
     assert_eq!(manifest(&dir).runs, third_manifest.runs);
     assert_eq!(state(&recovered), state(&engine));
-    for (name, report) in [
-        ("first", first),
-        ("second", second),
-        ("third", third),
-        ("fourth", fourth),
-        ("recovered", fifth),
-    ] {
-        eprintln!(
-            "{name}: written={} reused={} runs_written={} runs_reused={} deleted={}",
-            report.bytes_written,
-            report.bytes_reused,
-            report.runs_written,
-            report.runs_reused,
-            report.files_deleted
-        );
-    }
     recovered.close().unwrap();
     engine.close().unwrap();
     fs::remove_dir_all(dir).unwrap();
@@ -892,6 +876,12 @@ fn metadata_follows_the_commit_point_at_each_fault() {
         assert_eq!(error.checkpoint_committed(), reported, "{fault:?}");
         let shown: &[u8] = if reported { b"two" } else { b"one" };
         assert_eq!(engine.metadata().as_deref(), Some(shown), "{fault:?}");
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::diagnostics::EngineDiagnostics;
+            let last = engine.last_checkpoint().unwrap().generation;
+            assert_eq!(last, if reported { 2 } else { 1 }, "{fault:?}");
+        }
         let expected: &[u8] = if committed { b"two" } else { b"one" };
         engine.ks().put(b"c", b"three").unwrap();
         engine.checkpoint().unwrap();
@@ -1183,42 +1173,5 @@ fn an_engine_full_to_its_memory_limit_reopens_under_the_same_limit() {
         let engine = Engine::open(&dir.0, options).unwrap();
         assert_eq!(state(&engine).len() as u64, written);
         engine.close().unwrap();
-    }
-}
-
-#[cfg(all(test, feature = "diagnostics"))]
-mod diagnostics_tests {
-    use super::*;
-    use crate::Engine;
-    use crate::diagnostics::EngineDiagnostics;
-
-    #[test]
-    fn diagnostic_report_tracks_committed_rename_error() {
-        let dir = std::env::temp_dir().join(format!(
-            "tessera-committed-rename-report-{:032x}",
-            new_run_id()
-        ));
-        let engine = Engine::open(&dir, Options::default()).unwrap();
-        let ks = engine.keyspace("data").unwrap();
-        ks.put(b"k", b"old").unwrap();
-        engine.checkpoint_with(b"one").unwrap();
-        let first = engine.last_checkpoint().unwrap().generation;
-
-        ks.put(b"k", b"new").unwrap();
-        let result = failing_rename(&dir, RenameFault::FailsAfterEffect, || {
-            engine.checkpoint_with(b"two")
-        });
-        let error = result.unwrap_err();
-        let reported = engine.last_checkpoint().unwrap().generation;
-        let manifest = manifest(&dir);
-        let metadata = engine.metadata();
-
-        drop(ks);
-        engine.close().unwrap();
-        fs::remove_dir_all(&dir).unwrap();
-        assert!(error.checkpoint_committed());
-        assert_eq!(metadata.as_deref(), Some(b"two".as_slice()));
-        assert_eq!(manifest.generation, first + 1);
-        assert_eq!(reported, manifest.generation);
     }
 }

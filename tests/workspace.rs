@@ -13,7 +13,7 @@ use tessera::{Engine, Options};
 struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
-/// The largest build workspace charged while a compaction's workspace is held.
+
 fn grew(bytes: usize) {
     let live = LIVE.fetch_add(bytes, SeqCst) + bytes;
     PEAK.fetch_max(live, SeqCst);

@@ -571,7 +571,7 @@ impl Model {
 }
 
 /// Runs `steps` random steps under `options` and checks (a)-(d) after
-/// each; then releases everything and checks that writes succeed again. A
+/// each; then releases everything and checks that writes succeed again.
 fn memory_model(seed: u64, steps: usize, options: Options) -> Reached {
     let scratch = Scratch::new(&format!("memory-model-{seed}"));
     let engine = Engine::open(&scratch.0, options).unwrap();

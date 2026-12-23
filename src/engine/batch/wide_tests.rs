@@ -2,7 +2,6 @@ use super::*;
 use crate::test_support::HANG_GUARD;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Instant;
 
 fn setup() -> (Engine, Keyspace, Vec<Vec<u8>>) {
     let engine = Engine::in_memory(Options {
@@ -134,7 +133,7 @@ fn reads_beside_a_half_written_batch_neither_wait_nor_see_it() {
 }
 
 #[test]
-fn wide_snapshot_cannot_cut_a_helper_group() {
+fn a_snapshot_cannot_cut_a_helper_group() {
     let (engine, ks, keys) = setup();
     let (leader, follower) = (batch(&ks, &keys, 1), batch(&ks, &keys, 2));
     engine.write(&leader).unwrap();
@@ -158,28 +157,17 @@ fn wide_snapshot_cannot_cut_a_helper_group() {
         let x = arrived.recv_timeout(HANG_GUARD).unwrap();
         let y = arrived.recv_timeout(HANG_GUARD).unwrap();
         assert_ne!(x, y);
-        let (started, ready) = mpsc::channel();
-        let shared = &engine;
-        let snap = scope.spawn(move || {
-            started.send(()).unwrap();
-            shared.snapshot()
-        });
-        ready.recv_timeout(HANG_GUARD).unwrap();
         for part in &engine.core.partitions {
             assert!(matches!(
                 part.state.try_read(),
                 Err(std::sync::TryLockError::WouldBlock)
             ));
         }
-        {
-            // A catalog snapshot can finish before either writer commits.
-            let pinned = snap.join().unwrap();
-            for key in &keys {
-                assert_eq!(
-                    pinned.reader().get(&ks, key).unwrap(),
-                    Some([1, 15].as_slice())
-                );
-            }
+        // A snapshot waits for neither writer.
+        let pinned = engine.snapshot();
+        for key in &keys {
+            let found = pinned.reader().get(&ks, key).unwrap().map(<[u8]>::to_vec);
+            assert_eq!(found, Some(vec![1, 15]));
         }
         resume.send(()).unwrap();
         resume.send(()).unwrap();
@@ -234,7 +222,7 @@ fn a_flush_failure_before_a_wide_group_applies_reaches_its_writers() {
 }
 
 #[test]
-fn wide_overlapping_updates_follow_returned_ranges() {
+fn overlapping_updates_follow_returned_ranges() {
     let (engine, ks, keys) = setup();
     let batches = [1, 2, 3].map(|v| batch(&ks, &keys, v));
     let (rx, release) = pause(&engine, |_| {});
@@ -263,7 +251,7 @@ fn wide_overlapping_updates_follow_returned_ranges() {
 }
 
 #[test]
-fn wide_dropped_member_consumes_no_range_or_live_update() {
+fn a_dropped_member_consumes_no_range_or_live_update() {
     let (engine, ks, keys) = setup();
     let doomed = engine.keyspace("doomed").unwrap();
     let mut rejected = batch(&ks, &keys, 9);
@@ -298,7 +286,7 @@ fn wide_dropped_member_consumes_no_range_or_live_update() {
 }
 
 #[test]
-fn wide_participant_panic_returns_all_claims_and_releases_queue() {
+fn a_participant_panic_returns_all_claims_and_releases_queue() {
     for faults in [
         &[Event::Claimed][..],
         &[Event::Published],
@@ -349,7 +337,7 @@ fn wide_participant_panic_returns_all_claims_and_releases_queue() {
 }
 
 #[test]
-fn wide_late_helper_joins_leaders_own_group_beside_a_snapshot() {
+fn a_late_helper_joins_the_group_of_its_leader_beside_a_snapshot() {
     let (engine, ks, keys) = setup();
     let (init, first, late_batch) = (
         batch(&ks, &keys, 1),
@@ -382,28 +370,17 @@ fn wide_late_helper_joins_leaders_own_group_beside_a_snapshot() {
         pub_rx.recv_timeout(HANG_GUARD).unwrap();
         let late = scope.spawn(|| engine.write_seq(&late_batch).unwrap());
         ins_rx.recv_timeout(HANG_GUARD).unwrap();
-        let (started, ready) = mpsc::channel();
-        let shared = &engine;
-        let snap = scope.spawn(move || {
-            started.send(()).unwrap();
-            shared.snapshot()
-        });
-        ready.recv_timeout(HANG_GUARD).unwrap();
         for part in &engine.core.partitions {
             assert!(matches!(
                 part.state.try_read(),
                 Err(std::sync::TryLockError::WouldBlock)
             ));
         }
-        {
-            // A catalog snapshot can finish before either writer commits.
-            let pinned = snap.join().unwrap();
-            for key in &keys {
-                assert_eq!(
-                    pinned.reader().get(&ks, key).unwrap(),
-                    Some([1, 15].as_slice())
-                );
-            }
+        // A snapshot waits for neither writer.
+        let pinned = engine.snapshot();
+        for key in &keys {
+            let found = pinned.reader().get(&ks, key).unwrap().map(<[u8]>::to_vec);
+            assert_eq!(found, Some(vec![1, 15]));
         }
         lgo_tx.send(()).unwrap();
         hgo_tx.send(()).unwrap();
@@ -432,7 +409,7 @@ fn wide_late_helper_joins_leaders_own_group_beside_a_snapshot() {
 // A leader panic fails its helpers only while none of the group is applied.
 // Once the group is applied and visible, helpers receive their sequences.
 #[test]
-fn wide_leader_panic_fails_helpers_only_before_the_group_applies() {
+fn a_leader_panic_fails_helpers_only_before_the_group_applies() {
     for fault in [Event::Grouped, Event::Applied] {
         let (engine, ks, keys) = setup();
         let (first, second, third) = (
@@ -488,18 +465,14 @@ fn wide_leader_panic_fails_helpers_only_before_the_group_applies() {
 }
 
 #[test]
-fn wide_parked_waiter_wakes_and_oversubscribed_writers_complete() {
+fn a_parked_waiter_wakes_and_oversubscribed_writers_complete() {
     // Deterministically exercise the park -> notify_one wake path on WaitSlot.
     let (sender, slot) = wait_pair();
     #[cfg(feature = "diagnostics")]
     let wakes_before = leader_wakes_this_thread();
     thread::scope(|s| {
         let waiter = s.spawn(|| slot.recv());
-        let deadline = Instant::now() + HANG_GUARD;
-        while !slot.state.lock().unwrap().parked {
-            assert!(Instant::now() < deadline, "waiter failed to park");
-            thread::yield_now();
-        }
+        crate::test_support::wait_until(|| slot.state.lock().unwrap().parked);
         assert!(sender.send(Reply::Done(Ok(42), None)));
         assert!(matches!(waiter.join().unwrap(), Ok(Reply::Done(Ok(42), _))));
     });
