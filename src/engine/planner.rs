@@ -722,7 +722,7 @@ impl Planner {
     /// Live stripes can also shed filters and share prefixes, but only fold
     /// them if writes have already paid for the entire pass.
     pub(super) fn reclaim(&mut self) {
-        let ids: Vec<_> = self
+        let mut ids: Vec<_> = self
             .spaces
             .iter()
             .filter_map(|(&id, space)| {
@@ -732,6 +732,7 @@ impl Planner {
                 ((hidden || stale || paid) && space.fold.is_none()).then_some(id)
             })
             .collect();
+        ids.sort_unstable();
         for id in ids {
             let space = self.spaces.get_mut(&id).unwrap();
             space.credit = space.credit.max(space.packed());

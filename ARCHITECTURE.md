@@ -477,6 +477,8 @@ runs and memtables before retained tables. A transfer during the sample
 can count a charge twice, but cannot hide it. A writer checks memory with
 the relevant partitions locked. To make room it releases those locks
 and requests relief from the pool, then reacquires them and rechecks.
+When reclaiming space, the planner considers eligible keyspaces in
+ascending ID order.
 See [wave admission](#wave-admission) for the worker reservations.
 
 Queue copies have a separate allowance of `L / 64` in input charges
