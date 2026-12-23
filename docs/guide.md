@@ -511,23 +511,21 @@ checkpoint.
   might never have been committed. Keep a separate backup.
   File access and thread startup failures give `ErrorKind::Io`.
   Table records return as frozen cohorts for background flushing.
-  The manifest must include a catalog. A missing catalog or unsupported
-  manifest version gives `ErrorKind::Corruption` with the reason. Waiting keys
-  and values occupy separate files under `runs/`.
+  A missing catalog or unsupported manifest version gives
+  `ErrorKind::Corruption` with the reason. Waiting keys and values occupy
+  separate files.
 
 ```text
 dir/
   CURRENT                      names the committed generation
   LOCK                         advisory exclusive lock while open
-  runs/<32 hex digits>         packed files, waiting keys and value pages
-  tables/<32 hex digits>       unflushed memtable records + CRC-32
-  dicts/<16 hex digits>        immutable trained dictionary + CRC-32
-  ckpt-<20 digits>/MANIFEST    keyspaces, dictionaries, file catalog, metadata
+  data/<32 hex digits>         packed runs, waiting keys, value pages, tables
+  data/<16 hex digits>         immutable trained dictionaries
+  ckpt-<20 digits>/MANIFEST    keyspaces, files, views, catalog, metadata
 ```
 
-The accepted [format versions](../ARCHITECTURE.md#checkpoints) are explicit;
-an incompatible manifest fails with
-`"unsupported manifest version N"`. See
+The [format versions](../ARCHITECTURE.md#checkpoints) for 0.8.0 exclude
+checkpoints from 0.7.0 and earlier. To upgrade, see
 [Moving to a new format](releases.md#moving-to-a-new-format).
 Durability requires a local POSIX filesystem with working file/directory
 `fsync` and atomic rename; network filesystems and external writers are

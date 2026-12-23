@@ -1,7 +1,7 @@
 //! Self-contained, immutable sorted runs of independently compressed blocks.
 //!
-//! A run stores unique keys and their values or tombstones across many [`block`](crate::block)s, with a
-//! sparse index holding upper separators between blocks. [`RunBuilder`] consumes
+//! A run stores one value or tombstone per key across many [blocks](crate::block).
+//! A sparse index holds upper separators between blocks. [`RunBuilder`] consumes
 //! records in strictly increasing key order and compresses each block as it is cut.
 //!
 //! # Reading and ownership
@@ -39,7 +39,7 @@
 //! frame can decide the key. A split frame may be decoded first for keys
 //! and then in full on a live hit.
 //!
-//! # Format
+//! # Format version 8
 //!
 //! All integers are little-endian. A given record sequence, encoding, target
 //! block length and dictionary always encode to the same bytes. A run
@@ -88,11 +88,11 @@
 //! Prepared compression and decompression tables live in the shared dictionary.
 //!
 //! The key area starts with the minimum key, then prefix-compressed separators.
-//! Each separator is at least its block maximum and below the next first key. The final key is the exact
-//! run maximum. Every sixteenth key and the final key have zero shared prefix. Shared lengths
-//! refer to the previous key and are capped at 65,535. The index CRC is
-//! verified during full validation, while trusted reads check the entries they
-//! touch. Runs must fit in `u32::MAX` bytes.
+//! Each separator is at least its block maximum and below the next first key.
+//! The final key is the exact run maximum. Every sixteenth key and the final
+//! key have zero shared prefix. Shared lengths refer to the previous key and
+//! are capped at 65,535. Full validation checks the index CRC. Trusted reads
+//! check the entries they touch. Runs must fit in `u32::MAX` bytes.
 //!
 //! Validation checks all regions, checksums, record ordering, index keys,
 //! the minimum key and record count. Empty runs contain only the footer.

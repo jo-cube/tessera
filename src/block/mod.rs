@@ -1,7 +1,8 @@
 //! Compact, immutable, sorted data blocks.
 //!
-//! A block stores one record per key in strictly increasing key order. [`BlockBuilder`] encodes records supplied in
-//! that order. [`RecordWalk`] validates every record during run recovery.
+//! A block stores one record per key in strictly increasing key order.
+//! [`BlockBuilder`] encodes records supplied in that order. [`RecordWalk`]
+//! validates every record during run recovery.
 //!
 //! # Reading
 //!
@@ -19,12 +20,12 @@
 //!
 //! The layout byte, record count, metadata length and suffix length form
 //! a 13-byte header. Bit 0 selects restarts, bit 4 a series. An empty block
-//! has layout zero. A common value tag follows when flagged. The restart directory,
-//! record metadata, key suffixes and values follow in that order. When every
-//! record holds a value of the same width in `2..=64` bytes and the block has
-//! at least 4 records, the values section is flagged and stored as byte
-//! planes: byte 0 of every value, then byte 1, and so on; otherwise values
-//! are stored contiguously. Integers are canonical unsigned LEB128 or
+//! has layout zero. A common value tag follows when flagged. The restart
+//! directory, record metadata, key suffixes and values follow in that order.
+//! When every record holds a value of the same width in `2..=64` bytes and
+//! the block has at least 4 records, the values section is flagged and stored
+//! as byte planes. Byte 0 of every value comes first, then byte 1, and so on.
+//! Other values are stored contiguously. Integers are canonical unsigned LEB128 or
 //! little-endian u32. Metadata stores shared/suffix lengths (one byte each
 //! when flagged), and value tags unless common.
 //! Tag 0 means a tombstone; other tags mean value length plus one. Restart
@@ -32,7 +33,6 @@
 //! offset unless metadata has a fixed two-byte stride, and a value offset
 //! unless values have common width. Readers validate exact region coverage,
 //! plane dimensions, restart placement and key order.
-
 //!
 //! With a shared value suffix, the common tag still describes a whole
 //! value. The values section stores each distinct front followed by the

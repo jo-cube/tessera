@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+**Checkpoint format change for 0.8.0.** Checkpoints from 0.7.0 and earlier
+cannot be opened. Keep the old executable and follow
+[Moving to a new format](docs/releases.md#moving-to-a-new-format) to
+rebuild in a fresh directory.
+
+Blocks and packed runs now hold one record per key. Packed files have a
+shorter footer and a single checksum covering the run and its filters.
+All data files share one folder. The manifest lists each file once, even
+when several ranges of a run are visible.
+
 A checkpoint refused because an earlier panic stopped background work now
 fails with `ErrorKind::Background`, as writes do, and leaves the directory
 alone. `ErrorKind::Io` is left to the file system and thread startup.
@@ -49,9 +59,9 @@ keyspace from the schedule also wakes waiting writers.
 A checkpoint could succeed and then fail to open with
 `ErrorKind::Corruption`, although its data was whole. This could happen
 when a keyspace held a few large values that were replaced often, and the
-checkpoint was taken while workers were merging them. Such checkpoints
-now open with all their data, including those written by 0.7.0. The file
-format is unchanged.
+checkpoint was taken while workers were merging them. Recovery
+now handles a partly finished merge even when its empty intervals
+finished first.
 
 `Engine::open` now syncs the parent of every folder it creates, not only
 of the last one. Before, a power loss could remove a new store whose path
@@ -80,8 +90,7 @@ It checks again when writes pause after substantial growth, so the final
 dictionary can reflect the whole load. Reopening a checkpoint prepares
 the fast compression tables for waiting pages.
 
-Dictionaries can grow to 512 KiB. Version 0.7.0 cannot open a checkpoint
-with a dictionary larger than 256 KiB.
+Dictionaries can grow to 512 KiB.
 
 Packed blocks now follow the compression ratio of several recent blocks.
 This reduces swings in block length and can save space on records of

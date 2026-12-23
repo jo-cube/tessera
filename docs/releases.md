@@ -40,9 +40,10 @@ upgrading or rolling back.
 
 ### Moving to a new format
 
-There is no converter. Opening a 0.6.0 checkpoint with 0.7.0 returns
-`ErrorKind::Corruption` with the reason `unsupported manifest version 4`.
-That reason identifies a version mismatch. Keep the old directory intact.
+Tessera 0.8.0 cannot open checkpoints from 0.7.0 or earlier. Opening a
+0.7.0 checkpoint returns `ErrorKind::Corruption` with the reason
+`unsupported manifest version 6`. The directory stays unchanged. There is
+no in-place conversion.
 
 1. Pause writes. Checkpoint with the old release and record the matching
    input position. Keep a backup and the old executable.

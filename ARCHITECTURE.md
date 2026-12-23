@@ -38,8 +38,9 @@ tables and pictures.
 
 ## Runs
 
-The [block codec](src/block/) orders records by key and descending
-sequence. Restart points bound reconstruction of prefix-compressed keys.
+Keys rise strictly within a [block](src/block/) and across a packed run.
+Each key has one value or tombstone. Restart points bound reconstruction
+of prefix-compressed keys.
 For dense series of fixed-width records, the block stores each consecutive
 range's first key and ordinal. When values increase with the keys it stores
 one value per range too. A lookup reconstructs just the requested row.
@@ -66,15 +67,15 @@ records if it can. Series and small fixed-width values stored without
 byte planes gain from length and use the stored target alone.
 The index uses shortened separators and periodic full keys. A point
 lookup searches the first block whose separator reaches the key. Only
-that block can hold the newest version. Within it, point and scan seeks
+that block can hold the key. Within it, point and scan seeks
 compare suffixes from a restart. A scan rebuilds the first matching key
 using the prefix it shares with the seek target.
 
 A scan can skip individual end checks when the separator stays in
-bounds. Once the separator passes the end, only the current block
-can still contain matches. At an inclusive end, equality leaves room
-for older versions in later blocks. A separator inside a prefix can
-also leave the next block undecided.
+bounds. Every separator lies strictly below the next block's first key.
+When it reaches the end, even an inclusive end, the scan can finish in
+the current block. A separator inside a prefix can still leave the next
+block undecided.
 
 Checksummed frames can split off the keys so a merge can compare candidates
 before decoding the winning value. If the final Zstandard block holds
@@ -137,9 +138,9 @@ result and samples again. A call already in Zstandard runs to completion.
 
 ### Waiting files and value pages
 
-A waiting flush produces a prefix-compressed key stream with a filter and
-checksummed restart groups. Neither the stream nor its value pages store
-sequences.
+A waiting flush writes one record per key in strictly increasing order.
+The prefix-compressed stream has a filter and checksummed restart groups.
+Neither the stream nor its value pages store sequences.
 Merges and gathers take adjacent rows oldest first. Within a row files
 are disjoint, so the last input containing a key always wins.
 Four-byte values and eight-byte values with either four-byte half all
@@ -211,7 +212,7 @@ A gather streams winners directly into the ordinary run builder. It keeps
 up to 40 MiB of ordinary pages in the same rotating cache, reused across
 consecutive gather intervals and released when leaving gathers or going idle,
 enough for a page per table in a full wave plus some overlap between slices.
-Packed stripes store zero sequences. Their groups enter scans and folds
+Packed stripes omit sequences. Their groups enter scans and folds
 newest first. A fold into the bottom can copy a winning singleton larger
 than the raw block cap after checking its checksum, if the dictionary
 matches and no prefix hashes are needed. The key can still require a
@@ -500,10 +501,17 @@ its link to the next one. Nodes live as long as the table.
 
 ## Checkpoints
 
-The [manifest](src/engine/checkpoint/manifest.rs) uses version 6 with a
-required catalog. Packed files use [run format](src/run/mod.rs) 7 and
-[table files](src/engine/checkpoint/tables.rs) use version 2. Recovery
-rejects unsupported versions and missing catalogs.
+Tessera 0.8.0 requires [manifest](src/engine/checkpoint/manifest.rs)
+version 7 with a catalog, [run format](src/run/mod.rs) 8 and
+[table format](src/engine/checkpoint/tables.rs) 2. Recovery checks the
+manifest magic and version before interpreting the rest of the header.
+For earlier releases see [Moving to a new format](docs/releases.md#moving-to-a-new-format).
+
+One file list gives each file's kind, ID, length, CRC-32 and fields
+specific to its kind. A packed file's checksum covers the run, both
+filters and their trailer. Each view names a packed file by its position
+among the packed entries, with a row number and optional inclusive limits.
+Opening checks the file once even when several views share it.
 
 Each keyspace records its high key, row order and visible ranges. A
 partial job saves its cuts, completed intervals, remaining inputs and
@@ -532,9 +540,8 @@ the shared state lock it pins the runs, the frozen cohorts not yet published
 and a view of each active table at one sequence ceiling, then writes
 files outside those locks. A data file is named by its ID and never
 changes, so later checkpoints reuse it, even when the visible range of a run
-does change. [`files.rs`](src/engine/checkpoint/files.rs) describes
-the three kinds: dictionaries, runs with their filters or waiting keys and
-values, and tables.
+does change. [All data files](src/engine/checkpoint/files.rs) share
+[one directory](docs/guide.md#durability-checkpoints-and-recovery).
 
 Memtable records go to table files. Each cohort has a `u128` ID
 from the run-ID space, taken when its tables become the active ones. For each
