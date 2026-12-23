@@ -308,6 +308,8 @@ fn every_kind_of_call_finishes_beside_a_flush_and_a_merge() {
         });
         assert_eq!(ks.get(&[b'w', round, 0]).unwrap().unwrap(), b"written");
     }
+    // The last checkpoint may have been taken before the drop beside it.
+    engine.checkpoint().unwrap();
     drop(ks);
     engine.close().unwrap();
     let engine = Engine::open(&scratch.0, options).unwrap();
