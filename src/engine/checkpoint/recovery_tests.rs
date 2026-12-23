@@ -59,7 +59,7 @@ fn a_complete_stripe_cannot_hide_the_beginning_of_its_file() {
     e.checkpoint_to(&dir.0).unwrap();
     let (path, mut image) = committed(&dir.0);
     assert_eq!(image.runs.len(), 1);
-    image.runs[0].bounds = Some((b"b".to_vec(), b"c".to_vec()));
+    image.views[0].bounds = Some((b"b".to_vec(), b"c".to_vec()));
     fs::write(&path, image.encode().unwrap()).unwrap();
     assert_eq!(refused(&dir.0, &options).kind(), ErrorKind::Corruption);
 }

@@ -147,10 +147,10 @@ fn boundary_lengths(
     manifest: &Manifest,
 ) {
     let run = &manifest.runs[0];
-    let run_path = Folder::Runs.path(&scratch.0, run.id);
+    let run_path = FileId::Data(run.id).path(&scratch.0);
     let run_original = fs::read(&run_path).unwrap();
     let table = &manifest.tables[0];
-    let table_path = Folder::Tables.path(&scratch.0, table.id);
+    let table_path = FileId::Data(table.id).path(&scratch.0);
     let table_original = fs::read(&table_path).unwrap();
 
     let check = |path: &Path, original: &[u8], bytes: &[u8], manifest_bytes: &[u8]| {
@@ -181,12 +181,9 @@ fn boundary_lengths(
         check(manifest_path, original_manifest, &bytes, &bytes);
     }
 
-    // Run file lengths across the 16-byte filter trailer boundary.
+    // Run file lengths across the 12-byte filter trailer boundary.
     for len in 0..=20 {
-        let mut bytes = vec![0; len];
-        if bytes.len() >= 4 {
-            reseal(&mut bytes);
-        }
+        let bytes = vec![0; len];
         let mut updated = Manifest::decode(original_manifest).unwrap();
         updated.runs[0].len = len as u64;
         updated.runs[0].run_len = 0;
@@ -276,8 +273,8 @@ fn mutations(iterations: usize, seed: u64) {
             for (index, entry) in manifest.runs.iter_mut().enumerate() {
                 let id = index as u128 + 1;
                 fs::rename(
-                    Folder::Runs.path(&scratch.0, entry.id),
-                    Folder::Runs.path(&scratch.0, id),
+                    FileId::Data(entry.id).path(&scratch.0),
+                    FileId::Data(id).path(&scratch.0),
                 )
                 .unwrap();
                 entry.id = id;
@@ -285,12 +282,12 @@ fn mutations(iterations: usize, seed: u64) {
             // Table files carry their ID, so a renamed one is resealed.
             for (index, entry) in manifest.tables.iter_mut().enumerate() {
                 let id = (manifest.runs.len() + index) as u128 + 1;
-                let old = Folder::Tables.path(&scratch.0, entry.id);
+                let old = FileId::Data(entry.id).path(&scratch.0);
                 let mut bytes = fs::read(&old).unwrap();
                 bytes[8..24].copy_from_slice(&id.to_le_bytes());
                 reseal(&mut bytes);
                 fs::remove_file(old).unwrap();
-                fs::write(Folder::Tables.path(&scratch.0, id), &bytes).unwrap();
+                fs::write(FileId::Data(id).path(&scratch.0), &bytes).unwrap();
                 entry.id = id;
                 // A table's entry holds the CRC-32 its file ends with.
                 entry.sum = crc(&[&bytes[..bytes.len() - 4]]);
@@ -301,7 +298,10 @@ fn mutations(iterations: usize, seed: u64) {
             fs::write(&manifest_path, manifest.encode().unwrap()).unwrap();
             assert!(!manifest.runs.is_empty() && !manifest.tables.is_empty());
             assert_eq!(
-                manifest.runs.iter().any(|r| r.len > r.run_len + 16),
+                manifest
+                    .runs
+                    .iter()
+                    .any(|r| r.len > u64::from(r.run_len) + 12),
                 filters
             );
             let current_path = scratch.0.join(CURRENT);
@@ -320,52 +320,35 @@ fn mutations(iterations: usize, seed: u64) {
                 (64, 4),
                 (68, 4),
                 (72, 8),
-                (80, 8),
-                (88, 4),
-                (92, 4),
-                // The keyspace: ID, marker, active dictionary, dictionaries,
-                // name length.
+                (80, 4),
+                (84, 4),
                 (MANIFEST_HEADER_LEN, 4),
-                (MANIFEST_HEADER_LEN + 4, 4),
-                (MANIFEST_HEADER_LEN + 8, 8),
-                (MANIFEST_HEADER_LEN + 16, 4),
+                (MANIFEST_HEADER_LEN + 4, 8),
+                (MANIFEST_HEADER_LEN + 12, 8),
                 (MANIFEST_HEADER_LEN + 20, 1),
             ];
-            // One keyspace, "test", with no dictionaries.
-            let entries = MANIFEST_HEADER_LEN + KEYSPACE_ENTRY_LEN + "test".len();
-            for index in 0..manifest.runs.len() {
-                let at = entries + index * MANIFEST_ENTRY_LEN;
-                manifest_fields.extend([
-                    (at, 8),
-                    (at + 16, 4),
-                    (at + 20, 4),
-                    (at + 24, 4),
-                    (at + 28, 8),
-                    (at + 36, 8),
-                    (at + 44, 8),
-                    (at + 52, 8),
-                    (at + 60, 4),
-                    (at + 64, 4),
-                    (at + 68, 4),
-                    (at + 72, 8),
-                ]);
+            // Walk the file kinds in this fixture, then its whole-run views.
+            let mut at = MANIFEST_HEADER_LEN + KEYSPACE_ENTRY_LEN + "test".len();
+            for _ in 0..manifest.runs.len() + manifest.waiting.len() + manifest.tables.len() {
+                let widths: &[usize] = match original_manifest[at] {
+                    1 => &[4, 8, 4],
+                    3 => &[8],
+                    4 => &[8, 8, 8, 8, 8],
+                    _ => unreachable!(),
+                };
+                for &n in [1, 8, 8, 8, 4].iter().chain(widths) {
+                    manifest_fields.push((at, n));
+                    at += n;
+                }
             }
-            let tables = entries + manifest.runs.len() * MANIFEST_ENTRY_LEN;
-            for index in 0..manifest.tables.len() {
-                let at = tables + index * TABLE_ENTRY_LEN;
-                manifest_fields.extend([
-                    (at, 8),
-                    (at + 16, 8),
-                    (at + 32, 8),
-                    (at + 40, 8),
-                    (at + 48, 8),
-                    (at + 56, 8),
-                    (at + 64, 4),
-                ]);
+            for view in &manifest.views {
+                assert!(view.bounds.is_none());
+                manifest_fields.extend([(at, 4), (at + 4, 8), (at + 12, 1)]);
+                at += 13;
             }
             for iteration in 0..iterations {
                 let entry = &manifest.runs[rng.below(manifest.runs.len())];
-                let run_path = Folder::Runs.path(&scratch.0, entry.id);
+                let run_path = FileId::Data(entry.id).path(&scratch.0);
                 let run_file = fs::read(&run_path).unwrap();
                 let run_len = entry.run_len as usize;
                 // Raw validators are exercised even when outer file checksums
@@ -381,7 +364,7 @@ fn mutations(iterations: usize, seed: u64) {
                 }
                 validate_run(&raw);
                 let table = &manifest.tables[rng.below(manifest.tables.len())];
-                let table_path = Folder::Tables.path(&scratch.0, table.id);
+                let table_path = FileId::Data(table.id).path(&scratch.0);
                 let table_file = fs::read(&table_path).unwrap();
                 let (path, original, fields) = match iteration % 4 {
                     0 => (&current_path, &current, vec![(8, 8)]),
@@ -413,9 +396,6 @@ fn mutations(iterations: usize, seed: u64) {
                 }
                 if resealed && path == &run_path {
                     reseal_run(&mut mutated[..run_len], &run_file[..run_len]);
-                    let end = mutated.len() - 4;
-                    let sum = crc(&[&mutated[run_len..end]]);
-                    mutated[end..].copy_from_slice(&sum.to_le_bytes());
                     let mut updated = Manifest::decode(&original_manifest).unwrap();
                     updated
                         .runs
@@ -482,7 +462,7 @@ fn long_checkpoint_mutations() {
 }
 
 /// The fixed part of a keyspace table entry.
-const KEYSPACE_ENTRY_LEN: usize = 29;
+const KEYSPACE_ENTRY_LEN: usize = 21;
 
 /// The message of [`Damage::ORDER`].
 const ORDER: &str = "inconsistent file IDs, row order or catalog contents";
@@ -588,13 +568,13 @@ impl Saved {
     }
 
     fn run(&self) -> (PathBuf, Vec<u8>) {
-        let path = Folder::Runs.path(&self.scratch.0, self.manifest.runs[0].id);
+        let path = FileId::Data(self.manifest.runs[0].id).path(&self.scratch.0);
         let bytes = fs::read(&path).unwrap();
         (path, bytes)
     }
 
     /// Refuses `bytes`, of which `run_len` are the run, as the first run file.
-    fn refuses_run(&self, bytes: Vec<u8>, run_len: u64, message: &str) {
+    fn refuses_run(&self, bytes: Vec<u8>, run_len: u32, message: &str) {
         let manifest = self.with(|m| {
             m.runs[0].len = bytes.len() as u64;
             m.runs[0].run_len = run_len;
@@ -609,9 +589,6 @@ impl Saved {
         let run_len = self.manifest.runs[0].run_len;
         let mut bytes = self.run().1;
         change(&mut bytes);
-        let end = bytes.len() - 4;
-        let sum = crc(&[&bytes[run_len as usize..end]]);
-        bytes[end..].copy_from_slice(&sum.to_le_bytes());
         self.refuses_run(bytes, run_len, "filter");
     }
 
@@ -622,7 +599,7 @@ impl Saved {
             m.tables[0].len = bytes.len() as u64;
             m.tables[0].sum = crc(&[&bytes[..bytes.len() - 4]]);
         });
-        let table = Folder::Tables.path(&self.scratch.0, self.manifest.tables[0].id);
+        let table = FileId::Data(self.manifest.tables[0].id).path(&self.scratch.0);
         let (path, _) = committed(&self.scratch.0);
         self.refuses(&[(table, bytes), (path, manifest)], message);
     }
@@ -633,6 +610,11 @@ fn a_manifest_whose_fields_disagree_is_refused_with_the_reason() {
     let saved = Saved::keyspaces("manifest-fields");
     let fields = |message: &str, change: &dyn Fn(&mut Manifest)| {
         saved.refuses_manifest(saved.with(change), message);
+    };
+    let invalid = |change: &dyn Fn(&mut Manifest)| {
+        let bytes = saved.with(change);
+        assert_eq!(Manifest::decode(&bytes).unwrap_err(), Damage::ORDER);
+        saved.refuses_manifest(bytes, ORDER);
     };
     let bytes = |message: &str, change: &dyn Fn(&mut Vec<u8>)| {
         saved.refuses_manifest(saved.with_bytes(change), message);
@@ -660,7 +642,7 @@ fn a_manifest_whose_fields_disagree_is_refused_with_the_reason() {
     fields(KEYSPACES, &|m| m.keyspaces[0].name = "a b".into());
     fields(KEYSPACES, &|m| m.keyspaces.swap(0, 1));
     for name_len in [0, 2, 65] {
-        bytes(KEYSPACES, &|b| set(b, 100, name_len));
+        bytes(KEYSPACES, &|b| b[MANIFEST_HEADER_LEN + 20] = name_len);
     }
     bytes(KEYSPACES, &|b| set(b, 60, MAX_KEYSPACES as u32 + 1));
     // A table shorter and longer than its entries.
@@ -676,17 +658,12 @@ fn a_manifest_whose_fields_disagree_is_refused_with_the_reason() {
     let slash = 2u64 | (u64::from(b'/') << 8);
     for tag in [3, 1 << 40, slash, slash | (1 << 16) | (1 << 48)] {
         bytes(KEYSPACES, &|b| {
-            let at = MANIFEST_HEADER_LEN + 16;
+            let at = MANIFEST_HEADER_LEN + 12;
             b[at..at + 8].copy_from_slice(&u64::to_le_bytes(tag));
         });
     }
 
-    // Their dictionaries: one more than the table holds, one of ID 0, an
-    // active one that is not listed, one in two keyspaces.
-    bytes(KEYSPACES, &|b| {
-        let last = MANIFEST_HEADER_LEN + 2 * (KEYSPACE_ENTRY_LEN + 1);
-        set(b, last + 24, 1);
-    });
+    // A zero, missing or shared dictionary ID.
     let entry = |id| DictionaryEntry {
         id,
         len: 24,
@@ -703,45 +680,78 @@ fn a_manifest_whose_fields_disagree_is_refused_with_the_reason() {
     assert_eq!(Manifest::decode(&twice).unwrap_err(), Damage::ORDER);
     saved.refuses_manifest(twice, ORDER);
 
-    // The runs: reserved bits, their order, dictionary, bounds, lengths, and
-    // one listed twice.
-    let runs = MANIFEST_HEADER_LEN + table;
-    for field in [20, 24, 28] {
-        bytes(ORDER, &|b| b[runs + field] |= 1);
+    // Dictionary IDs and lengths must fit the dictionary reader. The
+    // owner of each dictionary must exist.
+    for (offset, width) in [(9, 8), (21, 4), (29, 4)] {
+        let mut bytes = saved.with(|m| m.keyspaces[0].dictionaries.push(entry(7)));
+        let at = MANIFEST_HEADER_LEN + table + 45 * saved.manifest.runs.len() + offset;
+        bytes[at..at + width].fill(255);
+        reseal(&mut bytes);
+        assert_eq!(Manifest::decode(&bytes).unwrap_err(), Damage::ORDER);
+        saved.refuses_manifest(bytes, ORDER);
     }
-    fields(ORDER, &|m| m.runs.reverse());
-    fields(ORDER, &|m| m.runs[0].dictionary = 7);
-    bytes(ORDER, &|b| set(b, runs + 64, 1));
-    fields(ORDER, &|m| m.runs[0].run_len = u64::from(u32::MAX) + 1);
-    fields(ORDER, &|m| m.runs[0].len = u64::MAX);
-    fields(ORDER, &|m| m.runs.insert(1, m.runs[0].clone()));
-
-    // The manifest checks the identity of a shared file independently of
-    // its views' rows and bounds. The catalog checks which keys they cover.
-    let views = saved.with(|m| {
-        let mut last = m.runs[0].clone();
-        m.runs[0].bounds = Some((b"a".to_vec(), b"c".to_vec()));
-        m.runs[1].keyspace = last.keyspace;
-        m.runs[1].row = last.row + 1;
-        last.row += 2;
-        last.bounds = Some((b"x".to_vec(), b"z".to_vec()));
-        m.runs[2] = last;
+    // Unknown kind, oversized payload, repeated ID and missing dictionary.
+    let runs = MANIFEST_HEADER_LEN + table;
+    bytes(ORDER, &|b| b[runs] = 255);
+    invalid(&|m| m.runs.reverse());
+    invalid(&|m| m.runs[0].dictionary = 7);
+    invalid(&|m| m.runs[0].run_len = u32::MAX);
+    invalid(&|m| m.runs[0].len = u64::MAX);
+    invalid(&|m| m.runs[1].id = m.runs[0].id);
+    // A view must name a file. First uses follow file order. Only the
+    // catalog knows which keys the views together must cover.
+    let views = runs + 45 * saved.manifest.runs.len() + 69 * saved.manifest.tables.len();
+    bytes(ORDER, &|b| b[views + 12] = 2);
+    invalid(&|m| m.views[0].run = m.runs.len());
+    invalid(&|m| m.views[0].bounds = Some((b"z".to_vec(), b"a".to_vec())));
+    invalid(&|m| {
+        m.views.pop();
     });
-    let mut views = Manifest::decode(&views).unwrap();
-    views.runs[2].sum ^= 1;
-    let inconsistent = views.encode().unwrap();
-    assert_eq!(Manifest::decode(&inconsistent).unwrap_err(), Damage::ORDER);
+    invalid(&|m| {
+        m.runs[1].keyspace = m.runs[0].keyspace;
+        m.views.insert(
+            0,
+            View {
+                run: 1,
+                row: m.views[0].row,
+                bounds: None,
+            },
+        );
+    });
+    invalid(&|m| {
+        m.runs[1].keyspace = m.runs[0].keyspace;
+        m.views[1].row = 0;
+    });
+    let views = saved.with(|m| {
+        m.views[0].bounds = Some((b"a".to_vec(), b"c".to_vec()));
+        m.runs[1].keyspace = m.runs[0].keyspace;
+        m.views[1].row = m.views[0].row + 1;
+        m.views[2].run = 0;
+        m.views[2].row = m.views[0].row + 2;
+        m.views[2].bounds = Some((b"x".to_vec(), b"z".to_vec()));
+        m.runs.pop();
+    });
+    let decoded = Manifest::decode(&views).unwrap();
+    assert_eq!(decoded.runs.len(), 2);
+    assert_eq!(decoded.views[2].run, decoded.views[0].run);
 
     // The rest: no catalog, no next ID, a table with an empty range, another
     // generation or number of records.
     bytes(ORDER, &|b| {
         let end = b.len() - 4 - lengths.metadata as usize;
         b.drain(end - lengths.catalog as usize..end);
-        set(b, 92, 0);
+        set(b, 80, 0);
     });
-    fields(ORDER, &|m| m.next_run_id = 0);
-    fields(ORDER, &|m| m.previous = m.generation);
-    fields(ORDER, &|m| m.tables[0].to = m.tables[0].from);
+    invalid(&|m| m.next_run_id = 1);
+    invalid(&|m| {
+        m.runs.clear();
+        m.views.clear();
+        m.tables.clear();
+        m.waiting.clear();
+        m.next_run_id = 0;
+    });
+    invalid(&|m| m.previous = m.generation);
+    invalid(&|m| m.tables[0].to = m.tables[0].from);
     fields("CURRENT names another generation", &|m| m.generation += 1);
     fields("the runs hold another number of records", &|m| {
         m.records += 1;
@@ -757,7 +767,7 @@ fn a_table_file_with_records_that_cannot_be_is_refused() {
     let saved = Saved::keyspaces("table-records");
     let last_seq = saved.manifest.last_seq;
     let entry = &saved.manifest.tables[0];
-    let path = Folder::Tables.path(&saved.scratch.0, entry.id);
+    let path = FileId::Data(entry.id).path(&saved.scratch.0);
     let original = fs::read(&path).unwrap();
     assert_ne!(original[59] & 0x40, 0, "a short record header");
     let short = |at| usize::from(u16::from_le_bytes([original[at], original[at + 1]]));
@@ -829,10 +839,8 @@ fn a_table_file_with_records_that_cannot_be_is_refused() {
 #[test]
 fn a_run_file_without_its_whole_filter_trailer_is_refused() {
     let saved = Saved::keyspaces("run-trailer");
-    for len in 4..16 {
-        let mut bytes = vec![0; len];
-        reseal(&mut bytes);
-        saved.refuses_run(bytes, 0, ORDER);
+    for len in 0..12 {
+        saved.refuses_run(vec![0; len], 0, ORDER);
     }
     let run_len = saved.manifest.runs[0].run_len;
     let (path, mut bytes) = saved.run();
@@ -864,16 +872,16 @@ fn filters_that_disagree_with_their_run_or_rule_are_refused() {
     // Where the prefix filter lies in a file, between the filter of whole
     // keys and the trailer.
     let prefix = |saved: &Saved, bytes: &[u8]| {
-        let len = &bytes[bytes.len() - 8..bytes.len() - 4];
+        let len = &bytes[bytes.len() - 4..];
         let key_filter = u32::from_le_bytes(len.try_into().unwrap());
         let start = saved.manifest.runs[0].run_len as usize + key_filter as usize;
-        start..bytes.len() - 16
+        start..bytes.len() - 12
     };
 
     // A rule without a filter.
     let saved = Saved::keyspaces("filter-none");
     saved.refuses_filters(|bytes| {
-        let tag = bytes.len() - 16;
+        let tag = bytes.len() - 12;
         set(bytes, tag, 1);
     });
 
@@ -885,7 +893,7 @@ fn filters_that_disagree_with_their_run_or_rule_are_refused() {
     let slash = u64::from(b'/') << 8;
     for tag in [0, 4, 2 | slash, 3 | slash] {
         saved.refuses_filters(|bytes| {
-            let at = bytes.len() - 16;
+            let at = bytes.len() - 12;
             set(bytes, at, tag);
         });
     }
@@ -924,7 +932,7 @@ fn recovery_names_an_unsupported_manifest_version() {
         let bytes = saved.with_bytes(|b| b[8..12].copy_from_slice(&version.to_le_bytes()));
         let message = format!("unsupported manifest version {version}");
         // Whatever its length.
-        saved.refuses_manifest(bytes[..MANIFEST_HEADER_LEN / 2].to_vec(), &message);
+        saved.refuses_manifest(bytes[..12].to_vec(), &message);
         saved.refuses_manifest(bytes, &message);
     }
     let bytes = saved.with_bytes(|b| b[12..16].copy_from_slice(&2u32.to_le_bytes()));

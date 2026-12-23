@@ -519,7 +519,7 @@ fn prefix_filters_survive_checkpoints_reopen_and_rule_changes() {
     engine.close().unwrap();
 
     let run_files = || -> BTreeMap<_, _> {
-        std::fs::read_dir(dir.join("runs"))
+        std::fs::read_dir(dir.join("data"))
             .unwrap()
             .map(|entry| {
                 let path = entry.unwrap().path();

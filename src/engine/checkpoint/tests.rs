@@ -19,21 +19,21 @@ fn recovery_reports_damage_in_manifest_order_at_each_thread_count() {
     engine.close().unwrap();
     let (path, mut manifest) = committed(&dir);
     assert_eq!(manifest.runs.len(), 5);
-    let damaged = Folder::Runs.path(&dir, manifest.runs[1].id);
+    let damaged = FileId::Data(manifest.runs[1].id).path(&dir);
     let mut data = fs::read(&damaged).unwrap();
     data[0] ^= 1;
     manifest.runs[1].sum = crc(&[&data]);
     fs::write(&damaged, data).unwrap();
-    fs::remove_file(Folder::Runs.path(&dir, manifest.runs[3].id)).unwrap();
+    fs::remove_file(FileId::Data(manifest.runs[3].id).path(&dir)).unwrap();
     fs::write(dir.join(LOCK), []).unwrap();
     for assembly_error in [false, true] {
         if assembly_error {
-            manifest.runs[0].bounds = Some((vec![255], vec![255]));
+            manifest.views[0].bounds = Some((vec![255], vec![255]));
         }
         fs::write(&path, manifest.encode().unwrap()).unwrap();
         let before = files(&dir);
         let expected_path = if assembly_error {
-            Folder::Runs.path(&dir, manifest.runs[0].id)
+            FileId::Data(manifest.runs[0].id).path(&dir)
         } else {
             damaged.clone()
         };
@@ -77,7 +77,7 @@ fn an_error_about_damage_names_the_generation_before() {
         let (path, manifest) = committed(dir);
         assert_eq!(manifest.generation, generation);
         let earlier = (generation > 1).then(|| (generation - 1).to_string());
-        let table = Folder::Tables.path(dir, manifest.tables.last().unwrap().id);
+        let table = FileId::Data(manifest.tables.last().unwrap().id).path(dir);
         for path in [table, path, dir.join(CURRENT)] {
             let bytes = fs::read(&path).unwrap();
             fs::write(&path, &bytes[1..]).unwrap();
@@ -207,7 +207,7 @@ pub(super) const CRASHES: [(Step, bool); 6] = [
 /// Runs `commit` in `dir` as a process that dies at `step`: neither that
 /// step nor any later one succeeds, and a file it was writing is cut short.
 pub(super) fn crash_at<T>(dir: &Path, step: Step, commit: impl FnOnce() -> T) -> T {
-    let runs = dir.join(RUNS);
+    let runs = dir.join(DATA);
     let hook = move |at| {
         if at < step {
             return Ok(());
@@ -405,7 +405,7 @@ fn a_run_file_of_the_wrong_length_is_rewritten_at_the_next_checkpoint() {
     let first = engine.checkpoint_to(&dir).unwrap();
     assert_eq!(first.runs_written, 2);
     let runs = manifest(&dir).runs;
-    let damaged = Folder::Runs.path(&dir, runs[0].id);
+    let damaged = FileId::Data(runs[0].id).path(&dir);
     let file = OpenOptions::new().write(true).open(&damaged).unwrap();
     file.set_len(runs[0].len - 1).unwrap();
     drop(file);
@@ -417,8 +417,8 @@ fn a_run_file_of_the_wrong_length_is_rewritten_at_the_next_checkpoint() {
     assert_eq!((report.runs_written, report.runs_reused), (1, 1));
     assert_eq!(fs::metadata(&damaged).unwrap().len(), runs[0].len);
     assert!(
-        !Folder::Runs
-            .path(&dir, runs[0].id)
+        !FileId::Data(runs[0].id)
+            .path(&dir)
             .with_extension("tmp")
             .exists()
     );
@@ -536,9 +536,7 @@ fn a_crash_at_each_boundary_leaves_one_recoverable_checkpoint() {
                 CURRENT.to_owned(),
                 format!("{PREFIX}{:020}", if committed { 2 } else { 1 }),
                 format!("{PREFIX}{:020}", 3),
-                DICTS.to_owned(),
-                RUNS.to_owned(),
-                TABLES.to_owned()
+                DATA.to_owned()
             ],
             "{crash:?}"
         );
@@ -577,7 +575,7 @@ fn an_error_between_run_files_cleans_up_and_the_next_checkpoint_reuses_them() {
     assert_eq!(ids.len(), 3);
     // A directory where the last run's temporary file goes cannot be
     // removed as a file, so writing that run fails.
-    let obstacle = Folder::Runs.path(&dir, ids[2]).with_extension("tmp");
+    let obstacle = FileId::Data(ids[2]).path(&dir).with_extension("tmp");
     fs::create_dir(&obstacle).unwrap();
     fs::write(obstacle.join("inside"), b"x").unwrap();
     let error = engine.checkpoint_to(&dir).unwrap_err();
@@ -585,8 +583,8 @@ fn an_error_between_run_files_cleans_up_and_the_next_checkpoint_reuses_them() {
     assert!(!error.checkpoint_committed());
     assert_eq!(manifest(&dir).generation, 1);
     assert!(!checkpoint_dir(&dir, 2).exists());
-    assert!(Folder::Runs.path(&dir, ids[1]).exists());
-    assert!(!Folder::Runs.path(&dir, ids[2]).exists());
+    assert!(FileId::Data(ids[1]).path(&dir).exists());
+    assert!(!FileId::Data(ids[2]).path(&dir).exists());
     let expected = state(&engine);
     assert_ne!(expected, old);
     let recovered = Engine::open(&dir, Options::default()).unwrap();
@@ -652,7 +650,7 @@ fn incremental_checkpoints_write_only_new_runs_and_gc_keeps_two_commits() {
     assert_eq!((first.runs_written, first.runs_reused), (1, 0));
     assert_eq!(first.bytes_reused, 0);
     for (id, bytes) in &expected {
-        assert_eq!(&fs::read(Folder::Runs.path(&dir, *id)).unwrap(), bytes);
+        assert_eq!(&fs::read(FileId::Data(*id).path(&dir)).unwrap(), bytes);
     }
     let original = manifest(&dir);
     // Keep the overwrite as a waiting key stream and value file
@@ -692,7 +690,7 @@ fn incremental_checkpoints_write_only_new_runs_and_gc_keeps_two_commits() {
     );
     assert!(second.bytes_written < first.bytes_written / 10);
     for (id, bytes) in &expected {
-        assert_eq!(&fs::read(Folder::Runs.path(&dir, *id)).unwrap(), bytes);
+        assert_eq!(&fs::read(FileId::Data(*id).path(&dir)).unwrap(), bytes);
     }
 
     assert_eq!(second_manifest.waiting.len(), 2);
@@ -730,10 +728,10 @@ fn incremental_checkpoints_write_only_new_runs_and_gc_keeps_two_commits() {
     );
     assert_eq!(fourth.bytes_reused, third_manifest.runs[0].len);
     for entry in &second_manifest.runs {
-        assert!(!Folder::Runs.path(&dir, entry.id).exists());
+        assert!(!FileId::Data(entry.id).path(&dir).exists());
     }
     for entry in &second_manifest.waiting {
-        assert!(!Folder::Runs.path(&dir, entry.id).exists());
+        assert!(!FileId::Data(entry.id).path(&dir).exists());
     }
     // Recovery preserves IDs and the persisted filter exactly, allowing a
     // metadata-only checkpoint without rehashing any keys or rewriting files.
@@ -763,7 +761,7 @@ fn a_failed_reclaim_is_retried_after_the_next_commit() {
     let engine = Engine::in_memory(Options::default()).unwrap();
     engine.ks().put(b"a", b"1").unwrap();
     engine.checkpoint_to(&dir).unwrap();
-    let stale = dir.join(RUNS).join("f".repeat(32));
+    let stale = dir.join(DATA).join("f".repeat(32));
     fs::create_dir(&stale).unwrap();
     fs::write(stale.join("inside"), b"x").unwrap();
     for value in [b"2", b"3"] {

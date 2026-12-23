@@ -8,11 +8,15 @@ pub(crate) enum Damage {
     /// The file does not exist.
     Missing,
     /// The file is shorter or longer than its format or the manifest says.
-    Length { expected: u64, found: u64 },
+    Length {
+        expected: u64,
+        found: u64,
+    },
     /// The checksum does not match the bytes.
     Checksum,
     /// A manifest version or flags this build does not read.
-    Unsupported { version: u32, flags: u32 },
+    Unsupported(u32),
+    Flags(u32),
     /// A packed run breaks a rule of its format.
     Run(CorruptRun),
     /// The file breaks another rule of its format, or contradicts the
@@ -37,10 +41,10 @@ impl fmt::Display for Damage {
                 write!(f, "length {found} bytes where {expected} are expected")
             }
             Self::Checksum => f.write_str("checksum mismatch"),
-            Self::Unsupported { version, .. } if *version != MANIFEST_VERSION => {
+            Self::Unsupported(version) => {
                 write!(f, "unsupported manifest version {version}")
             }
-            Self::Unsupported { flags, .. } => {
+            Self::Flags(flags) => {
                 write!(f, "unsupported manifest flags {flags:#x}")
             }
             Self::Run(error) => write!(f, "invalid run: {error}"),
@@ -50,7 +54,12 @@ impl fmt::Display for Damage {
 }
 
 pub(super) fn corrupt(path: &Path, damage: Damage) -> Error {
-    let message = format!("checkpoint file {} is damaged: {damage}", path.display());
+    let message = match damage {
+        Damage::Unsupported(_) | Damage::Flags(_) => {
+            format!("cannot open {}: {damage}", path.display())
+        }
+        _ => format!("checkpoint file {} is damaged: {damage}", path.display()),
+    };
     Error::new(ErrorKind::Corruption, message).at(path)
 }
 

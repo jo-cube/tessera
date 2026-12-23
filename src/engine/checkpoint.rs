@@ -9,7 +9,7 @@
 //!
 //! A commit reaches the disk in this order:
 //!
-//! 1. the data files that the directory lacks, folder by folder, each synced
+//! 1. the data files that the directory lacks, each synced
 //!    before it gets its name;
 //! 2. the manifest in the new folder `ckpt-<20-digit generation>`;
 //! 3. `CURRENT.tmp`, renamed over `CURRENT`, which is the commit;

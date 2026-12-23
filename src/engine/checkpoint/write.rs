@@ -206,6 +206,7 @@ impl<'a> Commit<'a> {
                 metadata: metadata.map(<[u8]>::to_vec),
                 catalog: Vec::new(),
                 waiting: Vec::new(),
+                views: Vec::new(),
                 runs: Vec::new(),
                 tables: Vec::new(),
             },
@@ -226,40 +227,31 @@ impl<'a> Commit<'a> {
         }
     }
 
-    /// Writes everything the generation consists of, each folder synced
-    /// before the next, so that nothing on disk refers to a file that a crash
-    /// can lose. The manifest comes last.
+    /// Sync the data directory before writing the manifest.
     fn write(&mut self, image: &mut Image, previous: Option<&Manifest>) -> Result<()> {
         self.manifest.catalog = image.catalog().ok_or_else(|| {
             let error = io::Error::other("inconsistent checkpoint catalog");
             write_error(self.dir)(error)
         })?;
-        for folder in Folder::ALL {
-            let path = folder.at(self.dir);
-            fs::create_dir_all(&path).map_err(write_error(&path))?;
-            match folder {
-                Folder::Dictionaries => self.dictionaries(image)?,
-                Folder::Runs => {
-                    self.runs(image)?;
-                    self.waiting(image)?;
-                }
-                Folder::Tables => self.tables(image, previous)?,
-            }
-            sync_dir(&path).map_err(write_error(&path))?;
-        }
+        let path = self.dir.join(DATA);
+        fs::create_dir_all(&path).map_err(write_error(&path))?;
+        self.dictionaries(image)?;
+        self.runs(image)?;
+        self.waiting(image)?;
+        self.tables(image, previous)?;
+        sync_dir(&path).map_err(write_error(&path))?;
         self.manifest()
     }
 
-    /// Puts data file `id` in `folder`: the one there if its length is that of
+    /// Puts data file `id` in the data folder. Use the one there if its length is that of
     /// the `known` stamp, else a new one from `fill`, which returns its stamp.
     fn file(
         &mut self,
-        folder: Folder,
-        id: u128,
+        id: FileId,
         known: Option<Stamp>,
         fill: impl FnOnce(&File) -> io::Result<Stamp>,
     ) -> Result<Stamp> {
-        let path = folder.path(self.dir, id);
+        let path = id.path(self.dir);
         let stored = match known {
             Some((len, _)) => is_stored(&path, len).map_err(write_error(&path))?,
             None => false,
@@ -275,7 +267,7 @@ impl<'a> Commit<'a> {
             (&mut report.bytes_written, &mut report.runs_written)
         };
         *bytes += stamp.0;
-        if folder == Folder::Runs {
+        if matches!(id, FileId::Data(_)) {
             *runs += 1;
             report.runs += 1;
             report.largest_run_bytes = report.largest_run_bytes.max(stamp.0 as usize);
@@ -298,11 +290,10 @@ impl<'a> Commit<'a> {
                 .collect();
             for (id, dictionary) in used {
                 let stamp = dictionary_stamp(dictionary);
-                let (len, sum) =
-                    self.file(Folder::Dictionaries, id.into(), Some(stamp), |mut out| {
-                        out.write_all(&dictionary_file(dictionary))?;
-                        Ok(stamp)
-                    })?;
+                let (len, sum) = self.file(FileId::Dictionary(id), Some(stamp), |mut out| {
+                    out.write_all(&dictionary_file(dictionary))?;
+                    Ok(stamp)
+                })?;
                 let len = len as u32;
                 self.manifest.keyspaces[at]
                     .dictionaries
@@ -314,30 +305,34 @@ impl<'a> Commit<'a> {
 
     /// The packed runs. Views of parts of one run share its file.
     fn runs(&mut self, image: &Image) -> Result<()> {
-        let mut stamps = HashMap::new();
+        let mut ordinals = HashMap::new();
         for space in &image.keyspaces {
             for (row, run) in &space.runs {
                 let (id, sum) = run.checkpoint(new_run_id);
-                let (len, sum) = match stamps.get(id) {
-                    Some(&stamp) => stamp,
-                    None => {
+                let index = match ordinals.entry(*id) {
+                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
                         let known = sum.get().map(|&sum| (run_file_len(run), sum));
-                        let stamp =
-                            self.file(Folder::Runs, *id, known, |out| encode_run(run, out))?;
-                        let _ = sum.set(stamp.1);
+                        let (len, crc) =
+                            self.file(FileId::Data(*id), known, |out| encode_run(run, out))?;
+                        let _ = sum.set(crc);
                         self.manifest.records += run.len() as u64;
-                        stamps.insert(*id, stamp);
-                        stamp
+                        let index = self.manifest.runs.len();
+                        self.manifest.runs.push(RunEntry {
+                            id: *id,
+                            len,
+                            sum: crc,
+                            keyspace: space.id,
+                            dictionary: run.dictionary().map_or(0, |d| d.id),
+                            run_len: run.stored_len() as u32,
+                        });
+                        e.insert(index);
+                        index
                     }
                 };
-                self.manifest.runs.push(RunEntry {
-                    dictionary: run.dictionary().map_or(0, |d| d.id),
-                    id: *id,
-                    keyspace: space.id,
+                self.manifest.views.push(View {
+                    run: index,
                     row: *row,
-                    len,
-                    run_len: run.stored_len() as u64,
-                    sum,
                     bounds: run.slice().map(|(a, b)| (a.to_vec(), b.to_vec())),
                 });
             }
@@ -353,7 +348,7 @@ impl<'a> Commit<'a> {
         for object in pages.chain(objects().filter(|object| object.records() != 0)) {
             let disk = object.disk();
             let known = disk.stamp.get().copied();
-            let (len, sum) = self.file(Folder::Runs, disk.id(), known, |mut out| {
+            let (len, sum) = self.file(FileId::Data(disk.id()), known, |mut out| {
                 let (header, data) = object.parts();
                 out.write_all(&header)?;
                 out.write_all(data)?;
@@ -385,7 +380,7 @@ impl<'a> Commit<'a> {
                 .filter(|entry| entry.cohort == cohort.id)
                 .collect();
             for entry in &carried {
-                let path = Folder::Tables.path(self.dir, entry.id);
+                let path = FileId::Data(entry.id).path(self.dir);
                 if !is_stored(&path, entry.len).map_err(write_error(&path))? {
                     carried.clear();
                     break;
@@ -421,7 +416,7 @@ impl<'a> Commit<'a> {
                 failed.map_or(Ok(()), Err)
             };
             let id = new_run_id();
-            let path = Folder::Tables.path(self.dir, id);
+            let path = FileId::Data(id).path(self.dir);
             let range = (from, self.manifest.last_seq);
             let entry = write_file(&path, |out| {
                 encode_table(out, id, cohort.id, range, records)
@@ -440,8 +435,10 @@ impl<'a> Commit<'a> {
         // namespace since. Recovery takes it from here.
         let counter = RUN_IDS.lock().unwrap_or_else(PoisonError::into_inner).1;
         self.manifest.next_run_id = (self.manifest.files())
-            .filter(|(folder, _)| *folder != Folder::Dictionaries)
-            .map(|(_, id)| id as u64 + 1)
+            .filter_map(|file| match file {
+                FileId::Data(id) => Some(id as u64 + 1),
+                FileId::Dictionary(_) => None,
+            })
             .fold(counter, u64::max);
         let folder = checkpoint_dir(self.dir, self.manifest.generation);
         let path = folder.join(MANIFEST);

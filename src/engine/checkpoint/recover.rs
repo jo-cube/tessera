@@ -82,7 +82,8 @@ impl Generation<'_> {
         let manifest = &self.manifest;
         let _scratch = (self.options.memory_limit.is_some()).then(|| {
             let bytes = manifest.catalog.len()
-                + manifest.runs.len() * (size_of::<RunEntry>() + size_of::<(u64, Run)>())
+                + manifest.runs.len() * (size_of::<RunEntry>() + size_of::<Run>())
+                + manifest.views.len() * (size_of::<View>() + size_of::<(u64, Run)>())
                 + manifest.waiting.len() * size_of::<WaitingEntry>()
                 + manifest.metadata.as_ref().map_or(0, Vec::len);
             (self.pool.ledger()).charge(crate::ledger::Account::BuildWorkspace, bytes)
@@ -113,7 +114,7 @@ impl Generation<'_> {
     fn dictionaries(&self) -> Result<Dictionaries> {
         let mut dictionaries = HashMap::new();
         for entry in (self.manifest.keyspaces.iter()).flat_map(|space| &space.dictionaries) {
-            let path = Folder::Dictionaries.path(self.dir, entry.id.into());
+            let path = FileId::Dictionary(entry.id).path(self.dir);
             self.room(entry.len as usize * 2)?;
             let bytes = read_file(&path, (entry.len.into(), entry.sum))?;
             let ledger = Arc::clone(self.pool.ledger());
@@ -134,35 +135,32 @@ impl Generation<'_> {
         let Manifest {
             keyspaces, runs, ..
         } = &self.manifest;
-        let mut seen = HashSet::new();
-        let files: Vec<_> = runs.iter().filter(|entry| seen.insert(entry.id)).collect();
-        let mut read = read_in_order(&files, self.threads(), |entry| {
+        let mut read = read_in_order(runs, self.threads(), |entry| {
             let run = self.read_run(entry, dictionaries.get(&entry.dictionary))?;
             let _ = run.checkpoint(|| entry.id).1.set(entry.sum);
             Ok(run)
         });
-        let mut whole: HashMap<u128, Run> = HashMap::with_capacity(files.len());
+        let mut whole = Vec::with_capacity(runs.len());
         let mut found = vec![catalog::Runs::new(); keyspaces.len()];
         let mut records = 0;
-        for entry in runs {
-            let mut run = if let Some(run) = whole.get(&entry.id) {
-                run.clone()
-            } else {
+        for view in &self.manifest.views {
+            let entry = &runs[view.run];
+            if view.run == whole.len() {
                 let run = read.next().expect("reading stops only at a failure")?;
                 records += run.len() as u64;
-                whole.insert(entry.id, run.clone());
-                run
-            };
-            if let Some((min, max)) = &entry.bounds {
+                whole.push(run);
+            }
+            let mut run = whole[view.run].clone();
+            if let Some((min, max)) = &view.bounds {
                 run.restore_slice(min.clone(), max.clone())
                     .map_err(|error| {
-                        corrupt(&Folder::Runs.path(self.dir, entry.id), Damage::Run(error))
+                        corrupt(&FileId::Data(entry.id).path(self.dir), Damage::Run(error))
                     })?;
             }
             let at = keyspaces
                 .binary_search_by_key(&entry.keyspace, |space| space.id)
                 .expect("the manifest lists each run's keyspace");
-            found[at].push((entry.row, run));
+            found[at].push((view.row, run));
         }
         Ok((found, records))
     }
@@ -172,7 +170,7 @@ impl Generation<'_> {
         entry: &RunEntry,
         dictionary: Option<&Arc<SharedDictionary>>,
     ) -> Result<Run> {
-        let path = Folder::Runs.path(self.dir, entry.id);
+        let path = FileId::Data(entry.id).path(self.dir);
         let damaged = |damage| corrupt(&path, damage);
         self.room((entry.len as usize).saturating_mul(2))?;
         let mut data = read_file(&path, (entry.len, entry.sum))?;
@@ -211,7 +209,7 @@ impl Generation<'_> {
     /// file refers to pages. Every key and value is then checked in parallel.
     fn waiting(&self, dictionaries: &Dictionaries) -> Result<Files> {
         let entries = &self.manifest.waiting;
-        let path = |entry: &WaitingEntry| Folder::Runs.path(self.dir, entry.id);
+        let path = |entry: &WaitingEntry| FileId::Data(entry.id).path(self.dir);
         let mut waiting = Files::default();
         for entry in entries {
             self.room((entry.len as usize).saturating_mul(2))?;

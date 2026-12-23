@@ -246,7 +246,7 @@ fn recovery_rejects_dictionary_file_corruption() {
     engine.checkpoint_to(&scratch.0).unwrap();
     let path = scratch
         .0
-        .join("dicts")
+        .join("data")
         .join(format!("{:016x}", dictionary.id));
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[24] ^= 1;

@@ -184,7 +184,7 @@ pub(super) fn recover_tables(
     pool: &ChunkPool,
 ) -> Result<Vec<RecoveredCohort>> {
     let (partitions, partition_key) = (options.partition_count(), options.partition_key);
-    let path = |entry: &TableEntry| Folder::Tables.path(dir, entry.id);
+    let path = |entry: &TableEntry| FileId::Data(entry.id).path(dir);
     let mut cohorts = Vec::new();
     // Published files keep no sequence numbers. Those of the tables are above
     // the last published one, which the catalog starts with, and rise from

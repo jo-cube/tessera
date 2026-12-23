@@ -29,9 +29,11 @@ fn live_shape(engine: &Engine) -> (Vec<(u32, Vec<u128>)>, usize, usize) {
 }
 
 fn table_files(dir: &Path) -> Vec<String> {
-    let mut names: Vec<_> = fs::read_dir(dir.join(TABLES))
+    let mut names: Vec<_> = fs::read_dir(dir.join(DATA))
         .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .map(|entry| entry.unwrap())
+        .filter(|entry| fs::read(entry.path()).unwrap().starts_with(b"TSRTBL"))
+        .map(|entry| entry.file_name().into_string().unwrap())
         .collect();
     names.sort();
     names

@@ -88,7 +88,7 @@ fn varied_engine() -> (Engine, Model) {
 }
 
 /// The manifest's exact run payload boundaries, excluding persisted
-/// filters: the run entries follow the 96-byte header and the keyspace table.
+/// filters: the run entries follow the 88-byte header and the keyspace table.
 fn run_payloads(dir: &Path) -> Vec<(PathBuf, usize)> {
     let current = fs::read(dir.join("CURRENT")).unwrap();
     let generation = u64::from_le_bytes(current[8..16].try_into().unwrap());
@@ -96,11 +96,12 @@ fn run_payloads(dir: &Path) -> Vec<(PathBuf, usize)> {
     let u32_at = |at: usize| u32::from_le_bytes(manifest[at..at + 4].try_into().unwrap()) as usize;
     let (table, count) = (u32_at(64), u32_at(68));
     (0..count)
+        .take_while(|i| manifest[88 + table + i * 45] == 1)
         .map(|i| {
-            let at = 96 + table + i * 80;
+            let at = 88 + table + i * 45 + 1;
             let id = u128::from_le_bytes(manifest[at..at + 16].try_into().unwrap());
-            let len = u64::from_le_bytes(manifest[at + 52..at + 60].try_into().unwrap()) as usize;
-            (dir.join("runs").join(format!("{id:032x}")), len)
+            let len = u32_at(at + 40);
+            (dir.join("data").join(format!("{id:032x}")), len)
         })
         .collect()
 }
@@ -114,7 +115,7 @@ fn a_recovered_engine_goes_on_where_its_checkpoint_was_taken() {
     assert!(report.records as usize >= model.len());
     assert!(report.runs > 1, "split at the target run length");
     let first = "ckpt-00000000000000000001";
-    let shared = ["dicts", "runs", "tables"];
+    let shared = ["data"];
     let expected = [&["CURRENT", first][..], &shared].concat();
     assert_eq!(checkpoint_dirs(&scratch.0), expected);
 
@@ -357,8 +358,8 @@ fn a_failed_checkpoint_leaves_the_engine_and_the_previous_checkpoint() {
     engine.ks().put(b"later", b"x").unwrap();
     let before = engine.engine_stats();
 
-    // A file where the run directory belongs fails the next checkpoint.
-    let runs = scratch.0.join("runs");
+    // A file where the data directory belongs fails the next checkpoint.
+    let runs = scratch.0.join("data");
     let aside = scratch.0.join("runs-aside");
     fs::rename(&runs, &aside).unwrap();
     fs::write(&runs, b"not a directory").unwrap();

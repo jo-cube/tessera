@@ -1,7 +1,7 @@
 //! Run-local Bloom filters over user keys, and over the key prefixes
 //! [`PrefixFilter`] finds in them.
 //!
-//! Filters accompany checkpoint run bytes with their own checksum. Hashing
+//! Filters share the checksum of their checkpoint file. Hashing
 //! is fixed: FNV-1a followed by the MurmurHash3 finalizer. The checkpoint
 //! format fixes the blocked layout and probe sequence below. Every record,
 //! including a tombstone, contributes its key and extracted prefix. A negative
