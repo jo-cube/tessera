@@ -4,6 +4,25 @@ use crate::PrefixFilter;
 use crate::run::{LookupWorkspace, ReadWorkspace, Run, RunBuilder};
 use std::collections::BTreeMap;
 
+impl<'a> Position<'a> {
+    pub(crate) fn allocation(&self) -> (std::sync::Weak<dyn Send + Sync>, usize, usize) {
+        let m = self.1.meta;
+        self.0.sources[m.source()].allocation(m.page())
+    }
+
+    pub(crate) fn page(&self) -> Option<(usize, usize)> {
+        let m = self.1.meta;
+        m.has_page()
+            .then(|| (self.0.sources[m.source()].id(), m.page()))
+    }
+}
+
+impl Values {
+    pub(crate) fn loads(&self) -> usize {
+        self.0.loads
+    }
+}
+
 const ALL: Span<'static> = Span { lo: &[], hi: None };
 
 /// Fixtures for every module that needs a waiting file.

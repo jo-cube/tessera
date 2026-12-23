@@ -219,22 +219,7 @@ impl Ledger {
     pub(crate) fn note_wait() {
         THREAD_WAITS.with(|w| w.set(w.get() + 1));
     }
-    #[cfg(test)]
-    pub(crate) fn thread_waits() -> usize {
-        THREAD_WAITS.with(std::cell::Cell::get)
-    }
-    /// Highest [`Ledger::within_shares`] seen after any charge grew, and
-    /// resets it to the current value.
-    #[cfg(test)]
-    pub(crate) fn take_peak(&self) -> usize {
-        self.peak.swap(self.within_shares(), SeqCst)
-    }
 
-    /// The engine-wide bound on parallel build workspace (`B`).
-    #[cfg(test)]
-    pub(crate) fn workspace_bound(&self) -> usize {
-        self.background_share.load(SeqCst)
-    }
     pub(crate) fn training_cap(&self) -> usize {
         self.training_cap.load(SeqCst)
     }
@@ -269,12 +254,6 @@ impl Ledger {
 
     fn sample(&self, load: impl FnMut(&Held) -> usize) -> Totals {
         Totals(self.held.each_ref().map(load))
-    }
-
-    /// The bytes charged to every account.
-    #[cfg(test)]
-    pub(crate) fn used(&self) -> usize {
-        self.totals().used()
     }
 
     fn add(&self, account: usize, bytes: usize) {
@@ -421,6 +400,28 @@ impl fmt::Debug for Charge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Ledger {
+        pub(crate) fn thread_waits() -> usize {
+            THREAD_WAITS.with(std::cell::Cell::get)
+        }
+
+        /// Highest [`Ledger::within_shares`] seen after any charge grew, and
+        /// resets it to the current value.
+        pub(crate) fn take_peak(&self) -> usize {
+            self.peak.swap(self.within_shares(), SeqCst)
+        }
+
+        /// The engine-wide bound on parallel build workspace (`B`).
+        pub(crate) fn workspace_bound(&self) -> usize {
+            self.background_share.load(SeqCst)
+        }
+
+        /// The bytes charged to every account.
+        pub(crate) fn used(&self) -> usize {
+            self.totals().used()
+        }
+    }
 
     #[test]
     fn admission_never_loses_a_live_charge_during_publication() {

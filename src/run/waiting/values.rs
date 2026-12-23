@@ -47,23 +47,6 @@ pub(super) struct Source {
     pub(super) skipped: usize,
 }
 impl Source {
-    #[cfg(test)]
-    pub(super) fn damage(&mut self) {
-        let b = Arc::get_mut(&mut self.backing).unwrap();
-        b.data.bytes_mut()[self.start + frame::HEADER_LEN] ^= 1;
-    }
-    #[cfg(test)]
-    /// What holds a page, its bytes, and those of the page.
-    pub(super) fn allocation(
-        &self,
-        page: usize,
-    ) -> (std::sync::Weak<dyn Send + Sync>, usize, usize) {
-        (
-            Arc::downgrade(&self.backing) as std::sync::Weak<dyn Send + Sync>,
-            self.backing_bytes(),
-            self.offset(page + 1) - self.offset(page),
-        )
-    }
     pub(super) fn dictionary(&self) -> Option<&Arc<SharedDictionary>> {
         self.pages.dictionary.as_ref()
     }
@@ -530,12 +513,6 @@ impl Decoder {
         self.cache = None;
         *charge = None;
     }
-    #[cfg(test)]
-    pub(super) fn cached_bytes(&self) -> usize {
-        self.cache
-            .as_ref()
-            .map_or(0, |c| c.pages.iter().map(|p| p.raw.capacity()).sum())
-    }
     /// Source addresses identify pages only within one pinned picture.
     /// Keep the page buffers, but forget every address before reuse.
     pub(super) fn begin_scan(&mut self) {
@@ -741,25 +718,56 @@ impl Decoder {
 }
 
 #[cfg(test)]
-#[test]
-fn flush_releases_large_frame_scratch_with_the_charge() {
-    let pool = ChunkPool::new(0);
-    let mut flush = Flush::new(Codec::Zstd, None);
-    let value = vec![42; 16 * TARGET];
-    let row = Record {
-        key: b"k",
-        seq: 1,
-        value: Value::Bytes(&value),
-    };
-    let mut files = Vec::new();
-    flush
-        .flush_streams(
-            &pool,
-            crate::PrefixFilter::None,
-            std::iter::once(row),
-            &mut files,
-        )
-        .unwrap();
-    assert_eq!(pool.ledger().held(Account::BuildWorkspace), 0);
-    assert!(flush.compressed.capacity() <= 2 * TARGET);
+mod tests {
+    use super::*;
+
+    impl Source {
+        pub(crate) fn damage(&mut self) {
+            let b = Arc::get_mut(&mut self.backing).unwrap();
+            b.data.bytes_mut()[self.start + frame::HEADER_LEN] ^= 1;
+        }
+
+        /// What holds a page, its bytes, and those of the page.
+        pub(crate) fn allocation(
+            &self,
+            page: usize,
+        ) -> (std::sync::Weak<dyn Send + Sync>, usize, usize) {
+            (
+                Arc::downgrade(&self.backing) as std::sync::Weak<dyn Send + Sync>,
+                self.backing_bytes(),
+                self.offset(page + 1) - self.offset(page),
+            )
+        }
+    }
+
+    impl Decoder {
+        pub(crate) fn cached_bytes(&self) -> usize {
+            self.cache
+                .as_ref()
+                .map_or(0, |c| c.pages.iter().map(|p| p.raw.capacity()).sum())
+        }
+    }
+
+    #[test]
+    fn flush_releases_large_frame_scratch_with_the_charge() {
+        let pool = ChunkPool::new(0);
+        let mut flush = Flush::new(Codec::Zstd, None);
+        let value = vec![42; 16 * TARGET];
+        let row = Record {
+            key: b"k",
+            seq: 1,
+            value: Value::Bytes(&value),
+        };
+        let mut files = Vec::new();
+        flush
+            .flush_streams(
+                &pool,
+                crate::PrefixFilter::None,
+                std::iter::once(row),
+                &mut files,
+            )
+            .unwrap();
+        assert_eq!(pool.ledger().held(Account::BuildWorkspace), 0);
+        assert!(flush.compressed.capacity() <= 2 * TARGET);
+    }
 }

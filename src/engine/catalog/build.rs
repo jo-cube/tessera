@@ -126,18 +126,6 @@ impl Scratch {
 }
 
 impl Work {
-    #[cfg(test)]
-    pub(in crate::engine) fn build(self, pool: &ChunkPool) -> Result<Output, waiting::Error> {
-        let mut scratch = Scratch::default();
-        self.build_with(pool, &mut scratch, crate::PrefixFilter::None, || {
-            RunBuilder::in_pool(
-                crate::run::Codec::Zstd,
-                crate::run::TARGET_BLOCK_COMPRESSED,
-                pool,
-            )
-        })
-    }
-
     pub(in crate::engine) fn build_with<'a>(
         self,
         pool: &ChunkPool,

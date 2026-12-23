@@ -218,16 +218,6 @@ impl Batch {
         let ledger = files[0]._charge.ledger().clone();
         Self(Pages::from_iter_in(files, Some(&ledger)))
     }
-    #[cfg(test)]
-    pub(super) fn waiting(pool: &ChunkPool, files: Vec<Stream>) -> Self {
-        assert!(files.iter().all(|f| f.n > 0));
-        Self::from_data(pool, files.into_iter().map(Data::Waiting))
-    }
-    #[cfg(test)]
-    pub(super) fn packed(pool: &ChunkPool, files: Vec<Packed>) -> Self {
-        assert!(files.iter().all(|f| f.key_range().is_some()));
-        Self::from_data(pool, files.into_iter().map(Data::Packed))
-    }
     pub(super) fn from_data(pool: &ChunkPool, files: impl Iterator<Item = Data>) -> Self {
         Self::new(files.map(|data| File::new(pool.ledger(), data)).collect())
     }
@@ -597,25 +587,6 @@ impl Picture {
         (files.len(), stored, logical)
     }
 
-    #[cfg(test)]
-    pub(super) fn filtered_files(&self) -> Vec<(bool, usize)> {
-        self.rows
-            .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                let n = r
-                    .files
-                    .iter()
-                    .filter(|f| match &f.data {
-                        Data::Packed(run) => run.filter().is_some(),
-                        Data::Waiting(_) => false,
-                    })
-                    .count();
-                (i == 0, n)
-            })
-            .collect()
-    }
-
     /// Uses the planner's oldest-first inputs after the first claim.
     pub(super) fn prepare(
         &self,
@@ -805,32 +776,6 @@ impl Catalog {
 
     pub(super) fn pin(&self) -> Arc<Picture> {
         self.current.clone()
-    }
-
-    #[cfg(test)]
-    pub(super) fn damage_largest_run(&mut self) {
-        let mut rows = self.current.rows.clone();
-        let (len, row, at) = rows
-            .iter()
-            .enumerate()
-            .flat_map(|(row, r)| {
-                r.files
-                    .iter()
-                    .enumerate()
-                    .filter_map(move |(at, file)| match &file.data {
-                        Data::Packed(run) => Some((run.stored_len(), row, at)),
-                        Data::Waiting(_) => None,
-                    })
-            })
-            .max()
-            .expect("a packed run");
-        let files = &mut rows[row].files;
-        let damaged = files[at].run().damaged_at(len / 2);
-        files.set(
-            at,
-            File::new(self.current._charge.ledger(), Data::Packed(damaged)),
-        );
-        self.publish(self.current.generation, rows);
     }
 
     fn publish(&mut self, generation: Id, rows: Vec<Row>) -> Arc<Picture> {

@@ -13,6 +13,78 @@ mod counts;
 mod pictures;
 mod start;
 
+impl Batch {
+    pub(in crate::engine) fn waiting(pool: &ChunkPool, files: Vec<Stream>) -> Self {
+        assert!(files.iter().all(|f| f.n > 0));
+        Self::from_data(pool, files.into_iter().map(Data::Waiting))
+    }
+
+    pub(in crate::engine) fn packed(pool: &ChunkPool, files: Vec<Packed>) -> Self {
+        assert!(files.iter().all(|f| f.key_range().is_some()));
+        Self::from_data(pool, files.into_iter().map(Data::Packed))
+    }
+}
+
+impl Picture {
+    pub(in crate::engine) fn filtered_files(&self) -> Vec<(bool, usize)> {
+        self.rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let n = r
+                    .files
+                    .iter()
+                    .filter(|f| match &f.data {
+                        Data::Packed(run) => run.filter().is_some(),
+                        Data::Waiting(_) => false,
+                    })
+                    .count();
+                (i == 0, n)
+            })
+            .collect()
+    }
+}
+
+impl Catalog {
+    pub(in crate::engine) fn damage_largest_run(&mut self) {
+        let mut rows = self.current.rows.clone();
+        let (len, row, at) = rows
+            .iter()
+            .enumerate()
+            .flat_map(|(row, r)| {
+                r.files
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(at, file)| match &file.data {
+                        Data::Packed(run) => Some((run.stored_len(), row, at)),
+                        Data::Waiting(_) => None,
+                    })
+            })
+            .max()
+            .expect("a packed run");
+        let files = &mut rows[row].files;
+        let damaged = files[at].run().damaged_at(len / 2);
+        files.set(
+            at,
+            File::new(self.current._charge.ledger(), Data::Packed(damaged)),
+        );
+        self.publish(self.current.generation, rows);
+    }
+}
+
+impl Work {
+    pub(in crate::engine) fn build(self, pool: &ChunkPool) -> Result<Output, waiting::Error> {
+        let mut scratch = Scratch::default();
+        self.build_with(pool, &mut scratch, crate::PrefixFilter::None, || {
+            RunBuilder::in_pool(
+                crate::run::Codec::Zstd,
+                crate::run::TARGET_BLOCK_COMPRESSED,
+                pool,
+            )
+        })
+    }
+}
+
 type Records = BTreeMap<u32, (u64, Option<Vec<u8>>)>;
 
 fn records(data: &Records) -> impl Iterator<Item = ([u8; 4], Value<'_>)> {
@@ -46,11 +118,11 @@ fn live(value: Value<'_>) -> Option<Vec<u8>> {
 fn check(pic: &Picture, model: &Records, start: u32) {
     let mut point = Point::default();
     for (&key, (s, v)) in model {
-        let found = point.get(pic, &key.to_be_bytes()).unwrap();
+        let found = point.lookup(pic, &key.to_be_bytes(), None).unwrap();
         let got = found.and_then(|r| live(r.value));
         assert_eq!(&got, v, "point {key}, expected update {s}, {pic:?}");
     }
-    assert!(point.get(pic, b"missing").unwrap().is_none());
+    assert!(point.lookup(pic, b"missing", None).unwrap().is_none());
     let mut workspace = MergeWorkspace::default();
     let mut spare = read::Scratch::default();
     let mut scan = Scan::new(
@@ -562,7 +634,7 @@ fn alternating_stripes_keep_both_decoded_blocks() {
     let mut point = Point::default();
     for i in 0..16u32 {
         let key = (i % 2).to_be_bytes();
-        let found = point.get(&c.current, &key).unwrap().unwrap();
+        let found = point.lookup(&c.current, &key, None).unwrap().unwrap();
         // The newer stripe has the odd key.
         let value = [[1; 128], [3; 128]][i as usize % 2];
         assert_eq!(found.value, Value::Bytes(&value));

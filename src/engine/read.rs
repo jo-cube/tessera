@@ -86,12 +86,6 @@ impl Snapshot {
     pub fn reader(&self) -> Reader<'_> {
         Reader::new(Source::Snapshot(self), &self.pool)
     }
-
-    /// The last sequence number this snapshot sees.
-    #[cfg(test)]
-    pub(crate) fn last_seq(&self) -> u64 {
-        self.view.last_seq
-    }
 }
 
 impl fmt::Debug for Snapshot {
@@ -509,13 +503,6 @@ impl Pool {
         });
     }
 
-    /// Idle buffer sets on this thread.
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.local(|slot| usize::from(slot.buffers.is_some()))
-            .unwrap_or(0)
-    }
-
     /// A writer about to refuse a write can discard idle slots. A
     /// point lookup borrows its slot in place, so skip locked slots.
     pub(super) fn reclaim_idle(&self, ceiling: usize) {
@@ -905,44 +892,6 @@ impl<'a> Reader<'a> {
             total.add_pages(values);
         }
         total
-    }
-
-    /// As [`ReaderDiagnostics::counters`](super::diagnostics::ReaderDiagnostics::counters).
-    #[cfg(test)]
-    pub(crate) fn counters(&self) -> ReaderCounters {
-        self.reader_counters()
-    }
-
-    /// This reader with fresh buffers instead of pooled ones, so that its
-    /// capacity reflects only its own reads.
-    #[cfg(test)]
-    pub(crate) fn unpooled(mut self) -> Self {
-        self.buffers = Buffers::default();
-        self.initial = ReaderCounters::default();
-        self
-    }
-
-    /// The capacity of the vector multi-get results are collected into.
-    #[cfg(test)]
-    pub(crate) fn result_capacity(&self) -> usize {
-        self.buffers.results.capacity()
-    }
-
-    /// The address of the value buffer, which pooling keeps.
-    #[cfg(test)]
-    pub(crate) fn value_buffer(&self) -> (usize, usize) {
-        (
-            self.buffers.value.as_ptr().addr(),
-            self.buffers.value.capacity(),
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_cached_dirs(&self) -> bool {
-        self.buffers
-            .dir_cache
-            .as_ref()
-            .is_some_and(|cache| cache.is_populated())
     }
 }
 

@@ -5,6 +5,19 @@ use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 use std::thread;
 
+impl WriteQueue {
+    pub(in crate::engine) fn phase(&self) -> Phase {
+        self.phase.load(Ordering::Acquire)
+    }
+
+    pub(in crate::engine) fn queued_len(&self) -> usize {
+        self.waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
 /// One partition, so every key meets the one write queue these tests watch.
 fn one_partition() -> Options {
     Options {

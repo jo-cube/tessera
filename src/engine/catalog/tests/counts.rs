@@ -66,7 +66,7 @@ fn measure(name: &str, pic: &Picture) -> (u64, u64) {
     for k in probes() {
         let key = k.to_be_bytes();
         let mut point = Point::default();
-        let found = point.get(pic, &key).unwrap().unwrap();
+        let found = point.lookup(pic, &key, None).unwrap().unwrap();
         assert!(matches!(found.value, Value::Bytes(_)));
         rows += point.rows;
         filters += point.filters;

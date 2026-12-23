@@ -622,19 +622,6 @@ impl WriteQueue {
                 .complete(Reply::Finished(Outcome::Done(Err(UpdateError::Stopped))));
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn phase(&self) -> Phase {
-        self.phase.load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
-    pub(super) fn queued_len(&self) -> usize {
-        self.waiting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
-    }
 }
 
 impl Core {

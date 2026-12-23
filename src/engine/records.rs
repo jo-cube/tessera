@@ -247,12 +247,6 @@ impl RecordCache {
         }
     }
 
-    /// Records held, read under each shard's lock.
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.shards.iter().map(|shard| shard.lock().map.len()).sum()
-    }
-
     /// Lookups that hit and missed so far.
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub(super) fn lookups(&self) -> (u64, u64) {

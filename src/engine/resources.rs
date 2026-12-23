@@ -245,11 +245,6 @@ impl Core {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn admit_unlocked(&self, kind: WriteKind<'_>) -> Result<usize, UpdateError> {
-        self.admit_sized(kind, 0)
-    }
-
     /// With no partition locks held, try relief and return the ceiling
     /// this request must still meet after reacquiring its locks.
     pub(super) fn admit_sized(

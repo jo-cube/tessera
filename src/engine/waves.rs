@@ -692,14 +692,6 @@ impl Pool {
         Picture::retained(live.values(), &past)
     }
 
-    #[cfg(test)]
-    pub(super) fn damage_largest_run(&self, id: u32) {
-        let mut s = self.lock();
-        let catalog = &mut s.spaces.get_mut(&id).unwrap().catalog;
-        catalog.damage_largest_run();
-        self.show(id, catalog);
-    }
-
     pub(super) fn remove(&self, core: &Core, id: u32) -> Option<Space> {
         let _witness = Witness(self, core);
         let mut s = self.lock();
@@ -770,18 +762,6 @@ impl Pool {
         s.verdict()
     }
 
-    /// Only explicit requests such as `quiet_now` may advance deadlines.
-    #[cfg(test)]
-    pub(super) fn freeze_time(&self) {
-        self.lock().frozen_time = Some(Instant::now());
-    }
-
-    #[cfg(test)]
-    pub(super) fn quiet_now(&self) {
-        self.lock().quiet(None, None);
-        self.work.notify_one();
-    }
-
     /// Explicit eager compaction can pay for a final fold now. Normal
     /// drain requests leave that payment on its original deadline.
     #[cfg(any(test, feature = "diagnostics"))]
@@ -799,11 +779,6 @@ impl Pool {
         drop(s);
         self.settle(core)?;
         Ok(self.lock().status.compactions > before)
-    }
-
-    #[cfg(test)]
-    pub(super) fn tidy(&self, core: &Core) {
-        while self.eager(core).unwrap() {}
     }
 
     /// Waits for the next task, or for the end.

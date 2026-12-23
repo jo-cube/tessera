@@ -372,16 +372,6 @@ pub(super) struct ReaderCache {
     reading: Mutex<()>,
 }
 
-impl ReaderCache {
-    #[cfg(test)]
-    pub(super) fn is_populated(&self) -> bool {
-        self.pins
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
-    }
-}
-
 /// The engine-wide counters every write changes. 128 bytes covers the
 /// 64-byte cache lines of most cores and the 128-byte lines (or adjacent-line
 /// prefetch) of others. Each write moves this line

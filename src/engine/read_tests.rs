@@ -1,6 +1,65 @@
 use super::*;
 use std::sync::mpsc;
 
+impl Snapshot {
+    /// The last sequence number this snapshot sees.
+    pub(in crate::engine) fn last_seq(&self) -> u64 {
+        self.view.last_seq
+    }
+}
+
+impl Pool {
+    /// Idle buffer sets on this thread.
+    pub(in crate::engine) fn len(&self) -> usize {
+        self.local(|slot| usize::from(slot.buffers.is_some()))
+            .unwrap_or(0)
+    }
+}
+
+impl<'a> Reader<'a> {
+    /// As [`ReaderDiagnostics::counters`](super::diagnostics::ReaderDiagnostics::counters).
+    pub(in crate::engine) fn counters(&self) -> ReaderCounters {
+        self.reader_counters()
+    }
+
+    /// This reader with fresh buffers instead of pooled ones, so that its
+    /// capacity reflects only its own reads.
+    pub(in crate::engine) fn unpooled(mut self) -> Self {
+        self.buffers = Buffers::default();
+        self.initial = ReaderCounters::default();
+        self
+    }
+
+    /// The capacity of the vector multi-get results are collected into.
+    pub(in crate::engine) fn result_capacity(&self) -> usize {
+        self.buffers.results.capacity()
+    }
+
+    /// The address of the value buffer, which pooling keeps.
+    pub(in crate::engine) fn value_buffer(&self) -> (usize, usize) {
+        (
+            self.buffers.value.as_ptr().addr(),
+            self.buffers.value.capacity(),
+        )
+    }
+
+    pub(in crate::engine) fn has_cached_dirs(&self) -> bool {
+        self.buffers
+            .dir_cache
+            .as_ref()
+            .is_some_and(|cache| cache.is_populated())
+    }
+}
+
+impl ReaderCache {
+    pub(in crate::engine) fn is_populated(&self) -> bool {
+        self.pins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+}
+
 fn engine() -> Engine {
     Engine::in_memory(Options::default()).unwrap()
 }

@@ -592,18 +592,6 @@ impl<'a> Position<'a> {
     pub(crate) fn weight(&self) -> u64 {
         (self.1.key.len() + self.1.meta.bytes() + crate::run::RECORD_INPUT_OVERHEAD) as u64
     }
-    #[cfg(test)]
-    pub(crate) fn allocation(&self) -> (std::sync::Weak<dyn Send + Sync>, usize, usize) {
-        let m = self.1.meta;
-        self.0.sources[m.source()].allocation(m.page())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn page(&self) -> Option<(usize, usize)> {
-        let m = self.1.meta;
-        m.has_page()
-            .then(|| (self.0.sources[m.source()].id(), m.page()))
-    }
 
     pub(crate) fn advance(&mut self) -> Result<bool, CorruptRun> {
         self.1.step()
@@ -653,10 +641,6 @@ impl Values {
     }
     pub(crate) fn reset(&mut self) {
         self.0.reset();
-    }
-    #[cfg(test)]
-    pub(crate) fn loads(&self) -> usize {
-        self.0.loads
     }
     pub(crate) fn release_cache(&mut self, charge: &mut Option<Charge>) {
         self.0.release_cache(charge);

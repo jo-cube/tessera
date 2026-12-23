@@ -139,12 +139,6 @@ impl<'a> Frame<'a> {
         }
     }
 
-    /// The header's first word.
-    #[cfg(test)]
-    pub(super) fn flags(&self) -> u32 {
-        read_u32(self.header, 0)
-    }
-
     pub(super) fn error(&self, kind: RunCorruption) -> CorruptRun {
         CorruptRun {
             offset: self.offset,
@@ -170,6 +164,13 @@ impl<'a> Frame<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl<'a> Frame<'a> {
+        /// The header's first word.
+        pub(crate) fn flags(&self) -> u32 {
+            read_u32(self.header, 0)
+        }
+    }
 
     #[test]
     fn copied_headers_keep_their_checksum_and_reject_damage() {

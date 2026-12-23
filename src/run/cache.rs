@@ -331,13 +331,6 @@ impl BlockCache {
         }
     }
 
-    /// Admits `bytes`, the decoded block `block` of backing `cache_id`, after
-    /// a [`Probe::Admit`], evicting as needed.
-    #[cfg(test)]
-    pub(crate) fn admit(&self, cache_id: u64, block: usize, bytes: &[u8]) {
-        self.insert(cache_id, block, bytes, None);
-    }
-
     pub(super) fn admit_run(
         &self,
         cache_id: u64,
@@ -432,26 +425,6 @@ impl BlockCache {
                 .sum::<usize>()
     }
 
-    #[cfg(test)]
-    pub(crate) fn retirement_queue_available(&self) -> bool {
-        self.retired.0.try_lock().is_ok()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn retirement_queued(&self, cache_id: u64) -> bool {
-        self.retired
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(id, _)| *id == cache_id)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn on_drain(&self, hook: impl FnOnce() + Send + 'static) {
-        *self.drain_hook.lock().unwrap() = Some(Box::new(hook));
-    }
-
     /// Removal visits only the retired run's words and resident blocks.
     /// Return released ledger bytes and work units (words + set bits).
     pub(crate) fn drain_retired(&self) -> (usize, usize) {
@@ -508,33 +481,6 @@ impl BlockCache {
                     bytes: sum.bytes + shard.charge.bytes(),
                 }
             })
-    }
-
-    /// Decoded bytes held, without overheads.
-    #[cfg(test)]
-    pub(crate) fn held_blocks(&self) -> usize {
-        self.held_blocks_for(|_| true)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn held_blocks_for(&self, include: impl Fn(u64) -> bool) -> usize {
-        self.shards
-            .iter()
-            .map(|shard| {
-                let shard = lock(&shard.0);
-                shard
-                    .entries
-                    .iter()
-                    .filter(|e| include(e.key.0))
-                    .map(|e| e.block.len())
-                    .sum::<usize>()
-            })
-            .sum()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn shard_count(&self) -> usize {
-        self.shards.len()
     }
 }
 
@@ -600,6 +546,55 @@ impl Shard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl BlockCache {
+        /// Admits `bytes`, the decoded block `block` of backing `cache_id`, after
+        /// a [`Probe::Admit`], evicting as needed.
+        pub(crate) fn admit(&self, cache_id: u64, block: usize, bytes: &[u8]) {
+            self.insert(cache_id, block, bytes, None);
+        }
+
+        pub(crate) fn retirement_queue_available(&self) -> bool {
+            self.retired.0.try_lock().is_ok()
+        }
+
+        pub(crate) fn retirement_queued(&self, cache_id: u64) -> bool {
+            self.retired
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, _)| *id == cache_id)
+        }
+
+        pub(crate) fn on_drain(&self, hook: impl FnOnce() + Send + 'static) {
+            *self.drain_hook.lock().unwrap() = Some(Box::new(hook));
+        }
+
+        /// Decoded bytes held, without overheads.
+        pub(crate) fn held_blocks(&self) -> usize {
+            self.held_blocks_for(|_| true)
+        }
+
+        pub(crate) fn held_blocks_for(&self, include: impl Fn(u64) -> bool) -> usize {
+            self.shards
+                .iter()
+                .map(|shard| {
+                    let shard = lock(&shard.0);
+                    shard
+                        .entries
+                        .iter()
+                        .filter(|e| include(e.key.0))
+                        .map(|e| e.block.len())
+                        .sum::<usize>()
+                })
+                .sum()
+        }
+
+        pub(crate) fn shard_count(&self) -> usize {
+            self.shards.len()
+        }
+    }
 
     fn cache(bytes: usize, shards: usize) -> (Arc<Ledger>, BlockCache) {
         let ledger = Ledger::new();

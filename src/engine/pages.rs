@@ -253,31 +253,6 @@ impl<T: Entry> Pages<T> {
         self.0.is_none()
     }
 
-    #[cfg(test)]
-    pub(super) fn allocations(&self, out: &mut std::collections::BTreeMap<usize, usize>) {
-        fn visit<T: Entry>(
-            page: &Arc<Page<T>>,
-            out: &mut std::collections::BTreeMap<usize, usize>,
-        ) {
-            let own = size_of::<Page<T>>()
-                + match &page.body {
-                    Body::Leaf(entries) => entries.capacity() * size_of::<T>(),
-                    Body::Branch(children) => children.capacity() * size_of::<Arc<Page<T>>>(),
-                };
-            if out.insert(Arc::as_ptr(page) as usize, own).is_some() {
-                return;
-            }
-            if let Body::Branch(children) = &page.body {
-                for child in children {
-                    visit(child, out);
-                }
-            }
-        }
-        if let Some(root) = &self.0 {
-            visit(root, out);
-        }
-    }
-
     pub(super) fn get(&self, at: usize) -> Option<&T> {
         if at >= self.len() {
             return None;
@@ -439,6 +414,35 @@ impl<T: Entry> ExactSizeIterator for Iter<'_, T> {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl<T: Entry> Pages<T> {
+        pub(in crate::engine) fn allocations(
+            &self,
+            out: &mut std::collections::BTreeMap<usize, usize>,
+        ) {
+            fn visit<T: Entry>(
+                page: &Arc<Page<T>>,
+                out: &mut std::collections::BTreeMap<usize, usize>,
+            ) {
+                let own = size_of::<Page<T>>()
+                    + match &page.body {
+                        Body::Leaf(entries) => entries.capacity() * size_of::<T>(),
+                        Body::Branch(children) => children.capacity() * size_of::<Arc<Page<T>>>(),
+                    };
+                if out.insert(Arc::as_ptr(page) as usize, own).is_some() {
+                    return;
+                }
+                if let Body::Branch(children) = &page.body {
+                    for child in children {
+                        visit(child, out);
+                    }
+                }
+            }
+            if let Some(root) = &self.0 {
+                visit(root, out);
+            }
+        }
+    }
 
     #[test]
     fn page_charges_follow_unique_allocations_through_shared_edits() {

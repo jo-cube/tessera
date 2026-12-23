@@ -56,15 +56,6 @@ impl Point {
         }
     }
 
-    #[cfg(test)]
-    pub(in crate::engine) fn get<'a>(
-        &'a mut self,
-        picture: &'a Picture,
-        key: &[u8],
-    ) -> Result<Option<Version<'a>>, CorruptRun> {
-        self.lookup(picture, key, None)
-    }
-
     pub(in crate::engine) fn lookup<'a>(
         &'a mut self,
         picture: &'a Picture,

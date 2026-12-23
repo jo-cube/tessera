@@ -1,5 +1,28 @@
 use super::*;
 
+impl Pool {
+    /// Only explicit requests such as `quiet_now` may advance deadlines.
+    pub(in crate::engine) fn freeze_time(&self) {
+        self.lock().frozen_time = Some(Instant::now());
+    }
+
+    pub(in crate::engine) fn quiet_now(&self) {
+        self.lock().quiet(None, None);
+        self.work.notify_one();
+    }
+
+    pub(in crate::engine) fn tidy(&self, core: &Core) {
+        while self.eager(core).unwrap() {}
+    }
+
+    pub(in crate::engine) fn damage_largest_run(&self, id: u32) {
+        let mut s = self.lock();
+        let catalog = &mut s.spaces.get_mut(&id).unwrap().catalog;
+        catalog.damage_largest_run();
+        self.show(id, catalog);
+    }
+}
+
 fn engine(threads: usize) -> Engine {
     let options = Options {
         memtable_size: 8 << 10,

@@ -4,6 +4,15 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Barrier, mpsc};
 
 impl Core {
+    pub(in crate::engine) fn admit_unlocked(
+        &self,
+        kind: WriteKind<'_>,
+    ) -> Result<usize, UpdateError> {
+        self.admit_sized(kind, 0)
+    }
+}
+
+impl Core {
     /// Writes to keyspace "test", creating it if needed: for tests of the
     /// core alone.
     fn put(&self, key: &[u8], value: &[u8]) -> Result<u64, UpdateError> {

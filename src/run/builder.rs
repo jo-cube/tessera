@@ -199,15 +199,6 @@ impl<'d> RunBuilder<'d> {
             self.block_target = self.raw_cap;
         }
     }
-    /// Fixed targets used by physical reader tests, including tiny blocks.
-    #[cfg(test)]
-    pub fn with_raw_block_target(encoding: impl Into<Encoding>, target: usize) -> Self {
-        let mut builder = Self::with_target_block_compressed(encoding, MAX_BLOCK_SIZE);
-        builder.raw_target = Some(target.clamp(1, builder.raw_cap));
-        builder.block_target = target.clamp(1, builder.raw_cap);
-        builder.calibrated = true;
-        builder
-    }
     /// The raw length to cut at next, judged by the blocks in `seen`. It is
     /// the length that reaches the stored target. A dictionary lets blocks
     /// reach that target with many times more raw bytes, all of which a hit
@@ -365,14 +356,6 @@ impl<'d> RunBuilder<'d> {
         } else {
             projected > target
         }
-    }
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.record_count
-    }
-    #[cfg(test)]
-    pub fn is_empty(&self) -> bool {
-        self.record_count == 0
     }
     /// Whether the run holds a record.
     pub(super) fn has_records(&self) -> bool {
@@ -795,6 +778,25 @@ impl fmt::Debug for RunBuilder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl<'d> RunBuilder<'d> {
+        /// Fixed targets used by physical reader tests, including tiny blocks.
+        pub(crate) fn with_raw_block_target(encoding: impl Into<Encoding>, target: usize) -> Self {
+            let mut builder = Self::with_target_block_compressed(encoding, MAX_BLOCK_SIZE);
+            builder.raw_target = Some(target.clamp(1, builder.raw_cap));
+            builder.block_target = target.clamp(1, builder.raw_cap);
+            builder.calibrated = true;
+            builder
+        }
+
+        pub(crate) fn len(&self) -> usize {
+            self.record_count
+        }
+
+        pub(crate) fn is_empty(&self) -> bool {
+            self.record_count == 0
+        }
+    }
 
     const LIMIT: usize = u32::MAX as usize;
 
