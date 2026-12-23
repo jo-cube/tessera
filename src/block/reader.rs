@@ -114,9 +114,10 @@ impl ValueBuffer {
 
 /// Where a value found by [`BlockView::locate`] lives.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum LocatedValue<'a> {
+pub(crate) enum LocatedValue {
     Tombstone,
-    Bytes(&'a [u8]),
+    /// Offsets in the values section, even when it is still compressed.
+    Bytes(usize, usize),
     Gather(usize),
 }
 
@@ -649,10 +650,7 @@ impl<'a> BlockView<'a> {
 
     /// Locates the newest matching version without allocating, rebuilding keys
     /// or gathering byte planes.
-    pub(crate) fn locate(
-        self,
-        target: &[u8],
-    ) -> Result<Option<(u64, LocatedValue<'a>)>, CorruptBlock> {
+    pub(crate) fn locate(self, target: &[u8]) -> Result<Option<(u64, LocatedValue)>, CorruptBlock> {
         if self.flags & SERIES != 0 {
             let (state, found) = self.series_seek(target)?;
             return Ok(found.then_some((0, LocatedValue::Gather(state.index))));
@@ -667,13 +665,14 @@ impl<'a> BlockView<'a> {
             LocatedValue::Gather(state.index)
         } else {
             // decode_meta checked the end of this value.
-            LocatedValue::Bytes(&self.values[state.value..state.value + (record.tag as usize - 1)])
+            LocatedValue::Bytes(state.value, state.value + (record.tag as usize - 1))
         };
         Ok(Some((record.seq, value)))
     }
 
     /// Returns the newest matching version without rebuilding keys.
     /// Values that cannot be borrowed are assembled in `scratch`.
+    #[cfg(test)]
     pub(crate) fn get<'b>(
         self,
         target: &[u8],
@@ -685,15 +684,25 @@ impl<'a> BlockView<'a> {
         let Some((seq, located)) = self.locate(target)? else {
             return Ok(None);
         };
-        let value = match located {
+        Ok(Some(Version {
+            seq,
+            value: self.value(located, scratch),
+        }))
+    }
+
+    /// Resolve a location after the values section is available.
+    pub(crate) fn value<'b>(self, located: LocatedValue, scratch: &'b mut ValueBuffer) -> Value<'b>
+    where
+        'a: 'b,
+    {
+        match located {
             LocatedValue::Tombstone => Value::Tombstone,
-            LocatedValue::Bytes(bytes) => Value::Bytes(bytes),
+            LocatedValue::Bytes(start, end) => Value::Bytes(&self.values[start..end]),
             LocatedValue::Gather(index) => {
                 let len = self.gather_value(index, scratch);
                 Value::Bytes(scratch.as_slice(len))
             }
-        };
-        Ok(Some(Version { seq, value }))
+        }
     }
 }
 fn corrupt(offset: usize, kind: Corruption) -> CorruptBlock {

@@ -338,89 +338,34 @@ impl<'a> RunView<'a> {
                 frame.codec != Codec::None,
             );
             let raw_values = frame.layout.raw_values(frame.stored);
-            let keys_only = raw_values.is_none()
+            let mut keys_only = raw_values.is_none()
                 && workspace.absent_streak >= ABSENT_STREAK
                 && !self.filtered
                 && frame.layout.is_split();
+            let mut view = workspace.open(&frame, keys_only || raw_values.is_some())?;
             let mut absent = true;
-            if !keys_only {
-                let view = workspace.open(&frame, raw_values.is_some())?;
-                for &index in &indices[start..next] {
-                    let key = keys[index].as_ref();
-                    if self.slice.is_some_and(|r| key < r.min || key > r.max) {
-                        found(index, None);
-                        continue;
-                    }
-                    let version = view
-                        .get(key, &mut gathered)
-                        .map_err(|error| frame.block_error(error))?;
-                    absent &= version.is_none();
-                    found(index, version);
+            for &index in &indices[start..next] {
+                let key = keys[index].as_ref();
+                if self.slice.is_some_and(|r| key > r.max) {
+                    found(index, None);
+                    continue;
                 }
-            } else {
-                let layout = workspace.open(&frame, true)?.layout();
-                let bytes = loaded_bytes(&workspace.scratch, &frame);
-                let view = layout.view(bytes);
-                let probes = &indices[start..next];
-                let mut upgrade = None;
-                for (offset, &index) in probes.iter().enumerate() {
-                    let key = keys[index].as_ref();
-                    if self.slice.is_some_and(|r| key < r.min || key > r.max) {
-                        found(index, None);
-                        continue;
-                    }
-                    match view.locate(key).map_err(|error| frame.block_error(error))? {
-                        None => found(index, None),
-                        Some((seq, LocatedValue::Tombstone)) => {
-                            absent = false;
-                            found(
-                                index,
-                                Some(Version {
-                                    seq,
-                                    value: Value::Tombstone,
-                                }),
-                            );
-                        }
-                        Some((seq, value)) => {
-                            absent = false;
-                            let located = match value {
-                                LocatedValue::Bytes(value) => {
-                                    let range =
-                                        subslice(bytes, value).expect("a value lies in its block");
-                                    Ok(range)
-                                }
-                                LocatedValue::Gather(at) => Err(at),
-                                LocatedValue::Tombstone => unreachable!(),
-                            };
-                            upgrade = Some((offset, index, seq, located));
-                            break;
-                        }
-                    }
-                }
-                if let Some((offset, index, seq, located)) = upgrade {
+                let Some((seq, location)) = view.locate(key).map_err(|e| frame.block_error(e))?
+                else {
+                    found(index, None);
+                    continue;
+                };
+                absent = false;
+                if keys_only && !matches!(location, LocatedValue::Tombstone) {
+                    // Only the first live hit can need a second decode.
+                    // The location is relative to the unchanged layout.
+                    let layout = view.layout();
                     workspace.load_values(&frame)?;
-                    let bytes = loaded_bytes(&workspace.scratch, &frame);
-                    let view = layout.view(bytes);
-                    let value = match located {
-                        Ok(range) => Value::Bytes(&bytes[range]),
-                        Err(at) => {
-                            let len = view.gather_value(at, &mut gathered);
-                            Value::Bytes(gathered.as_slice(len))
-                        }
-                    };
-                    found(index, Some(Version { seq, value }));
-                    for &index in &probes[offset + 1..] {
-                        let key = keys[index].as_ref();
-                        if self.slice.is_some_and(|r| key < r.min || key > r.max) {
-                            found(index, None);
-                            continue;
-                        }
-                        let version = view
-                            .get(key, &mut gathered)
-                            .map_err(|error| frame.block_error(error))?;
-                        found(index, version);
-                    }
+                    view = layout.view(loaded_bytes(&workspace.scratch, &frame));
+                    keys_only = false;
                 }
+                let value = view.value(location, &mut gathered);
+                found(index, Some(Version { seq, value }));
             }
             if !self.filtered {
                 if absent {
@@ -510,31 +455,10 @@ impl<'a> RunView<'a> {
                 frame.codec != Codec::None,
             );
         }
-        if frame.codec == Codec::None {
-            if crate::COUNT_WORK {
-                *decoded_bytes += frame.decoded_len as u64;
-                *values_loaded += 1;
-            }
-            let view = BlockView::open(frame.stored).map_err(|error| frame.block_error(error))?;
-            let found = view
-                .locate(target)
-                .map_err(|error| frame.block_error(error))?;
-            return Ok(found.map(|(seq, value)| {
-                let located = match value {
-                    LocatedValue::Tombstone => Located::Tombstone,
-                    LocatedValue::Bytes(bytes) => Located::Stored(bytes),
-                    LocatedValue::Gather(index) => {
-                        let len = view.gather_value(index, gathered);
-                        Located::Gathered(len as u16)
-                    }
-                };
-                (seq, located)
-            }));
-        }
         let mut load = |scratch: &mut DecodeSlot, keys_only: bool, verified: bool| {
             // A shared block is let go before anything can fail.
             let bytes = scratch.scratch();
-            if !verified {
+            if frame.codec != Codec::None && !verified {
                 #[cfg(feature = "diagnostics")]
                 {
                     *crc_bytes += 8 + frame.stored.len() as u64;
@@ -548,7 +472,9 @@ impl<'a> RunView<'a> {
             }
             Ok::<_, CorruptRun>(decoded)
         };
-        let retained = self.cache_id != 0 && frame.decoded_len <= crate::run::RETAINED_BUFFER_BYTES;
+        let retained = frame.codec != Codec::None
+            && self.cache_id != 0
+            && frame.decoded_len <= crate::run::RETAINED_BUFFER_BYTES;
         let raw_values = frame.layout.raw_values(frame.stored);
         let mut decoded = frame.decoded_len;
         let keys_only = match held {
@@ -572,7 +498,7 @@ impl<'a> RunView<'a> {
                 keys_only
             }
         };
-        let bytes = &scratch.bytes()[..frame.decoded_len];
+        let bytes = loaded_bytes(scratch.bytes(), &frame);
         let view = open_decoded(&frame, bytes, decoded)?;
         // Only now is it known that the keys decoded are all of them.
         if held.is_none() {
@@ -584,41 +510,32 @@ impl<'a> RunView<'a> {
         else {
             return Ok(None);
         };
-        if !keys_only || raw_values.is_some() {
-            let located = match value {
-                LocatedValue::Tombstone => Located::Tombstone,
-                LocatedValue::Bytes(value) => {
-                    if let Some(raw) = raw_values {
-                        Located::Stored(&raw[subslice(raw, value).expect("value in raw section")])
-                    } else {
-                        let range = subslice(bytes, value).expect("a value lies in its block");
-                        Located::Decoded(range.start, range.end)
-                    }
-                }
-                LocatedValue::Gather(index) => {
-                    let len = view.gather_value(index, gathered);
-                    Located::Gathered(len as u16)
-                }
-            };
-            return Ok(Some((seq, located)));
-        }
-        // Where the value lies does not depend on its bytes being there yet.
-        let layout = view.layout();
-        let located = match value {
-            LocatedValue::Tombstone => return Ok(Some((seq, Located::Tombstone))),
-            LocatedValue::Bytes(value) => {
-                let range = subslice(bytes, value).expect("a value lies in its block");
-                Ok(Located::Decoded(range.start, range.end))
-            }
-            LocatedValue::Gather(index) => Err(index),
+        let view = if keys_only && raw_values.is_none() && !matches!(value, LocatedValue::Tombstone)
+        {
+            let layout = view.layout();
+            *memo = None;
+            load(scratch, false, held.is_none())?;
+            *memo = retained.then_some(whole);
+            layout.view(loaded_bytes(scratch.bytes(), &frame))
+        } else {
+            view
         };
-        *memo = None;
-        load(scratch, false, held.is_none())?;
-        *memo = retained.then_some(whole);
-        let located = located.unwrap_or_else(|index| {
-            let view = layout.view(&scratch.bytes()[..frame.decoded_len]);
-            Located::Gathered(view.gather_value(index, gathered) as u16)
-        });
+        let located = match value {
+            LocatedValue::Tombstone => Located::Tombstone,
+            LocatedValue::Bytes(start, end) => {
+                let offset = view.values_start();
+                if let Some(raw) = raw_values {
+                    Located::Stored(&raw[start..end])
+                } else if frame.codec == Codec::None {
+                    Located::Stored(&frame.stored[offset + start..offset + end])
+                } else {
+                    Located::Decoded(offset + start, offset + end)
+                }
+            }
+            LocatedValue::Gather(index) => {
+                Located::Gathered(view.gather_value(index, gathered) as u16)
+            }
+        };
         Ok(Some((seq, located)))
     }
 }
