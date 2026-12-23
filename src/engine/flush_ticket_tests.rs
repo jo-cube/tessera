@@ -22,9 +22,9 @@ fn ingestion_with_continuous_writers(memory_limit: Option<usize>) {
             let ks = engine.keyspace("image").unwrap();
             let drains = Arc::new(AtomicUsize::new(0));
             let count = drains.clone();
-            *engine.core.after_ingest_drain.lock().unwrap() = Some(Arc::new(move || {
+            engine.core.hooks.after_ingest_drain.set(move |()| {
                 count.fetch_add(1, Ordering::SeqCst);
-            }));
+            });
             let pause = engine.core.cohorts.pause_worker();
             for cohort in 0..pending {
                 ks.put(b"z-earlier", &[cohort as u8; 300]).unwrap();

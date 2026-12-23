@@ -160,10 +160,10 @@ fn a_dropped_keyspace_discards_training_without_delaying_its_drop() {
     let (entered, ready) = sync_channel(0);
     let (release, resume) = sync_channel(0);
     let resume = Mutex::new(resume);
-    *engine.core.before_dictionary.lock().unwrap() = Some(Arc::new(move || {
+    engine.core.hooks.before_dictionary.set(move |()| {
         entered.send(()).unwrap();
         resume.lock().unwrap().recv().unwrap();
-    }));
+    });
     std::thread::scope(|scope| {
         fill(&engine, &space, 3, false);
         let task = scope.spawn(|| finish_training(&engine));
@@ -187,10 +187,10 @@ fn closing_during_dictionary_training_joins_the_trainer() {
     let (entered, ready) = std::sync::mpsc::channel();
     let (release, resume) = std::sync::mpsc::channel();
     let resume = Mutex::new(resume);
-    *core.before_dictionary.lock().unwrap() = Some(Arc::new(move || {
+    core.hooks.before_dictionary.set(move |()| {
         entered.send(()).unwrap();
         resume.lock().unwrap().recv().unwrap();
-    }));
+    });
     fill(&engine, &engine.ks(), 3, false);
     ready.recv().unwrap();
     let task = std::thread::spawn(move || engine.close());
@@ -352,12 +352,12 @@ fn outrun_a_training(pause: bool) {
     let (entered, ready) = sync_channel(0);
     let (release, resume) = sync_channel(0);
     let resume = Mutex::new(resume);
-    *engine.core.before_dictionary.lock().unwrap() = Some(Arc::new(move || {
+    engine.core.hooks.before_dictionary.set(move |()| {
         // Later trainings find nobody to wait for.
         if entered.send(()).is_ok() {
             resume.lock().unwrap().recv().unwrap();
         }
-    }));
+    });
     // Unordered writes wait in rows until they are gathered.
     let mut keys: Vec<u32> = (0..20_000).collect();
     let mut random = crate::test_support::Rng(1);

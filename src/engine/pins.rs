@@ -27,12 +27,7 @@ use catalog::Picture;
 #[inline]
 fn pause(_core: &Core) {
     #[cfg(test)]
-    {
-        let hook = _core.during_pin.lock().unwrap().clone();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
+    _core.hooks.during_pin.run(());
 }
 
 #[derive(Default)]

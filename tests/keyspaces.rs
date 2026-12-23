@@ -494,17 +494,18 @@ impl Pause {
         let core = &engine.core;
         let pool = &core.waves;
         let pause = Arc::clone(self);
-        *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+        pool.hooks.before.set(move |piece| {
             pause.reached(if piece.kind == super::planner::Kind::Flush {
                 Job::Slices
             } else {
                 Job::Pieces
             });
             Ok(())
-        }));
+        });
         let pause = Arc::clone(self);
-        *core.after_ingest_build.lock().unwrap() =
-            Some(Arc::new(move || pause.reached(Job::Ingestion)));
+        core.hooks
+            .after_ingest_build
+            .once(move |()| pause.reached(Job::Ingestion));
     }
 }
 
@@ -797,8 +798,11 @@ fn keyspace_model(seed: u64, steps: usize, max_key: usize, dictionary: bool, opt
                     // ingestion hook is consumed by its first call.
                     if let Job::Ingestion = job {
                         let pause = Arc::clone(&pause);
-                        *engine.core.after_ingest_build.lock().unwrap() =
-                            Some(Arc::new(move || pause.reached(Job::Ingestion)));
+                        engine
+                            .core
+                            .hooks
+                            .after_ingest_build
+                            .once(move |()| pause.reached(Job::Ingestion));
                     }
                     1
                 };

@@ -84,15 +84,7 @@ impl Pool {
                 tail_period: TAIL_PERIOD,
                 tail_armed: AtomicBool::new(false),
                 #[cfg(test)]
-                before: Mutex::new(None),
-                #[cfg(test)]
-                under_lock: Mutex::new(None),
-                #[cfg(test)]
-                before_flush_publish: Mutex::new(None),
-                #[cfg(test)]
-                after_fold_publish: Mutex::new(None),
-                #[cfg(test)]
-                on_memory_wait: Mutex::new(None),
+                hooks: Default::default(),
                 state: Mutex::new(State {
                     planner: Planner::new(limits),
                     tables: BTreeMap::new(),
@@ -116,26 +108,12 @@ impl Pool {
     }
 }
 
-#[cfg(test)]
-type Hook = Arc<dyn Fn(Piece) -> Result<(), CompactionError> + Send + Sync>;
-
 pub(super) struct Pool {
     budget: Option<Budget>,
     relief: Mutex<()>,
     large: Mutex<()>,
     #[cfg(test)]
-    pub(super) before: Mutex<Option<Hook>>,
-    /// Runs once with the scheduler locked, as a table or an interval is
-    /// about to be published.
-    #[cfg(test)]
-    pub(super) under_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Runs once a whole table is built, before it is published.
-    #[cfg(test)]
-    pub(super) before_flush_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
-    pub(super) after_fold_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
-    pub(super) on_memory_wait: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    pub(super) hooks: hooks::PoolHooks,
     state: Mutex<State>,
     /// Every catalog's current picture, for readers: they never wait for the
     /// scheduler, which plans and publishes under the lock of `state`. This
@@ -737,7 +715,7 @@ impl Pool {
             return Some(space);
         }
         #[cfg(test)]
-        self.run_under_lock();
+        self.hooks.under_lock.run(());
         s.planner.drop_space(id);
         s.train_check.remove(&id);
         if let Some((at, _)) = space.tidy {
@@ -1033,19 +1011,9 @@ impl Pool {
         #[cfg(test)]
         {
             if piece.kind == Kind::Flush && piece.index == 0 {
-                let select = core.before_flush_select.lock().unwrap().clone();
-                if let Some(select) = select {
-                    select();
-                }
-                let build = core.before_flush_build.lock().unwrap().take();
-                if let Some(build) = build {
-                    build();
-                }
+                core.hooks.before_flush_build.run(());
             }
-            let hook = self.before.lock().unwrap().clone();
-            if let Some(hook) = hook {
-                hook(piece)?;
-            }
+            self.hooks.before.run(piece).unwrap_or(Ok(()))?;
         }
         let workspace = match piece.kind {
             Kind::Merge => 128 << 10,
@@ -1200,15 +1168,10 @@ impl Pool {
         #[cfg(any(test, feature = "diagnostics"))]
         let (input_bytes, output_bytes) = output.work(&core.chunks);
         #[cfg(test)]
-        {
-            let hook = core.after_build.lock().unwrap().clone();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
+        core.hooks.after_build.run(());
         let mut s = self.lock();
         #[cfg(test)]
-        self.run_under_lock();
+        self.hooks.under_lock.run(());
         let State {
             planner, spaces, ..
         } = &mut *s;
@@ -1263,23 +1226,9 @@ impl Pool {
     fn run_after_publication(&self, core: &Core, task: Task, replaced: &Replaced<'_>) {
         let Task::Piece(piece) = task else { return };
         if !replaced.tables.is_empty() {
-            let hook = core.after_flush_publish.lock().unwrap().take();
-            if let Some(hook) = hook {
-                hook();
-            }
+            core.hooks.after_flush_publish.run(());
         } else if piece.kind == Kind::Fold {
-            let hook = self.after_fold_publish.lock().unwrap().take();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn run_under_lock(&self) {
-        let hook = self.under_lock.lock().unwrap().take();
-        if let Some(hook) = hook {
-            hook();
+            self.hooks.after_fold_publish.run(());
         }
     }
 

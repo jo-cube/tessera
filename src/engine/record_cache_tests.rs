@@ -109,24 +109,15 @@ fn no_value_is_served_after_a_flush_ingest_delete_or_compaction() {
     assert_eq!(generation, entry.0);
 }
 
-impl Core {
-    pub(super) fn run_before_record(&self) {
-        let hook = self.before_record.lock().unwrap().clone();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-}
-
 /// Pauses the next get that records a read, until released.
 fn pause_before_record(engine: &Engine) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
     let (reached, paused) = (mpsc::channel(), mpsc::channel());
     let (tx, rx) = (reached.0, Mutex::new(paused.1));
-    *engine.core.before_record.lock().unwrap() = Some(Arc::new(move || {
+    engine.core.hooks.before_record.set(move |()| {
         if tx.send(()).is_ok() {
             rx.lock().unwrap().recv().unwrap();
         }
-    }));
+    });
     (reached.1, paused.0)
 }
 
@@ -145,7 +136,7 @@ fn an_insert_that_raced_a_publication_is_never_served() {
     thread::scope(|scope| {
         let racing = scope.spawn(|| engine.reader().get(&ks, b"k").unwrap().map(<[u8]>::to_vec));
         reached.recv().unwrap();
-        *engine.core.before_record.lock().unwrap() = None;
+        engine.core.hooks.before_record.clear();
         ks.put(b"k", b"new").unwrap();
         engine.flush().unwrap();
         release.send(()).unwrap();
@@ -171,7 +162,7 @@ fn a_lagging_reader_cannot_replace_a_newer_entry() {
     thread::scope(|scope| {
         let lagging = scope.spawn(|| engine.reader().get(&ks, b"k").unwrap().map(<[u8]>::to_vec));
         reached.recv().unwrap();
-        *engine.core.before_record.lock().unwrap() = None;
+        engine.core.hooks.before_record.clear();
         ks.put(b"k", b"new").unwrap();
         engine.flush().unwrap();
         assert_eq!(read(&engine, &ks, b"k").as_deref(), Some(&b"new"[..]));
@@ -239,7 +230,7 @@ fn publication_does_not_wait_for_a_reading_get() {
     thread::scope(|scope| {
         let paused = scope.spawn(|| reader.get(&ks, b"k").unwrap().map(<[u8]>::to_vec));
         reached.recv().unwrap();
-        *engine.core.before_record.lock().unwrap() = None;
+        engine.core.hooks.before_record.clear();
         compact_all(&engine);
         release.send(()).unwrap();
         assert_eq!(paused.join().unwrap().as_deref(), Some(&b"new"[..]));

@@ -570,12 +570,7 @@ impl WriteQueue {
 
     fn finish_group(&self, core: &Core) {
         #[cfg(test)]
-        {
-            let hook = core.before_queue_handoff.lock().unwrap().clone();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
+        core.hooks.before_queue_handoff.run(());
         let _ = core;
         match self.try_leave_idle() {
             Ok(()) | Err(Phase::Closed) => return,
@@ -714,12 +709,7 @@ impl Core {
                 Submit::Lead => self.apply_group(p, op, can_group, false),
                 Submit::Wait(waiter) => {
                     #[cfg(test)]
-                    {
-                        let hook = self.after_queue_enqueue.lock().unwrap().clone();
-                        if let Some(hook) = hook {
-                            hook();
-                        }
-                    }
+                    self.hooks.after_queue_enqueue.run(());
                     match waiter.wait() {
                         Reply::Finished(outcome) => outcome,
                         Reply::Lead => self.apply_group(p, op, can_group, true),
@@ -746,24 +736,14 @@ impl Core {
         let queue = &self.partition_at(p).write_queue;
         let mut guard = ApplierGuard::new(self, queue);
         #[cfg(test)]
-        {
-            let hook = self.before_queue_drain.lock().unwrap().clone();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
+        self.hooks.before_queue_drain.run(());
         let mut group_requests = 1usize;
         let mut group_bytes = first.payload_bytes();
         if groupable {
             queue.drain(&mut group_requests, &mut group_bytes, &mut guard.pending);
         }
         #[cfg(test)]
-        {
-            let hook = self.before_queue_apply.lock().unwrap().clone();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
+        self.hooks.before_queue_apply.run(());
         let mut part = self.write_partition_at(p);
         if groupable {
             queue.drain(&mut group_requests, &mut group_bytes, &mut guard.pending);
@@ -911,12 +891,7 @@ impl Core {
         next_seq: &mut u64,
     ) -> u64 {
         #[cfg(test)]
-        {
-            let hook = self.before_queue_write.lock().unwrap().clone();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
+        self.hooks.before_queue_write.run(());
         match op {
             OpRef::Single {
                 keyspace,
@@ -973,7 +948,7 @@ mod tests {
         let (release_tx, release_rx) = mpsc::channel();
         let release_rx = Mutex::new(release_rx);
         let fired = AtomicBool::new(false);
-        *core.before_queue_drain.lock().unwrap() = Some(Arc::new(move || {
+        core.hooks.before_queue_drain.set(move |()| {
             if fired.swap(true, Ordering::SeqCst) {
                 return;
             }
@@ -983,7 +958,7 @@ mod tests {
                 .unwrap()
                 .recv_timeout(HANG_GUARD)
                 .expect("applier release");
-        }));
+        });
         (entered_rx, release_tx)
     }
 
@@ -1078,14 +1053,14 @@ mod tests {
             let (flush_entered_tx, flush_entered_rx) = mpsc::channel();
             let (flush_release_tx, flush_release_rx) = mpsc::channel();
             let flush_release_rx = Mutex::new(flush_release_rx);
-            *engine.core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
+            engine.core.hooks.before_flush_build.once(move |()| {
                 flush_entered_tx.send(()).unwrap();
                 flush_release_rx
                     .lock()
                     .unwrap()
                     .recv_timeout(HANG_GUARD)
                     .expect("flush release");
-            }));
+            });
 
             let waits_before = engine.core.cohorts.waits.load(Ordering::SeqCst);
             let groups_before = engine.core.resources.write_groups.load(Ordering::Relaxed);
@@ -1273,9 +1248,9 @@ mod tests {
         );
         let calls = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&calls);
-        *core.after_admit_sample.lock().unwrap() = Some(Arc::new(move || {
+        core.hooks.after_admit_sample.set(move |()| {
             count.fetch_add(1, Ordering::Relaxed);
-        }));
+        });
         let (entered, resume) = pause_before_drain(core);
         std::thread::scope(|scope| {
             let put = || ks.put_seq(b"new", b"value");
@@ -1393,7 +1368,7 @@ mod tests {
             Arc::clone(&ungated_seqs),
             Arc::clone(&gated_finished_early),
         );
-        *engine.core.after_ingest_drain.lock().unwrap() = Some(Arc::new(move || {
+        engine.core.hooks.after_ingest_drain.set(move |()| {
             let engine = &hook_engine;
             match drains.fetch_add(1, Ordering::SeqCst) {
                 // Rewriting a batch key after the first drain closes the gate.
@@ -1410,14 +1385,14 @@ mod tests {
                     wait_for_queued(&engine.core, 1);
                     let u2 = spawn(b"u2");
                     wait_for_queued(&engine.core, 2);
-                    let waits = engine.core.ingest_gate_waits.load(Ordering::SeqCst);
+                    let waits = engine.core.hooks.ingest_gate_waits.load(Ordering::SeqCst);
                     release_tx.send(()).unwrap();
                     // Both ungated writes complete while the ingest is still
                     // paused before publishing.
                     let s1 = u1.join().unwrap();
                     let s2 = u2.join().unwrap();
                     crate::test_support::wait_until(|| {
-                        engine.core.ingest_gate_waits.load(Ordering::SeqCst) > waits
+                        engine.core.hooks.ingest_gate_waits.load(Ordering::SeqCst) > waits
                     });
                     hook_early.store(gated.is_finished(), Ordering::SeqCst);
                     hook_ungated.lock().unwrap().extend([s1, s2]);
@@ -1425,12 +1400,11 @@ mod tests {
                 }
                 _ => {}
             }
-        }));
+        });
         let mut batch = WriteBatch::new();
         batch.put(&engine.ks(), b"k", b"batch");
         let seq = engine.ingest_sorted(&batch).unwrap();
-        let hook = engine.core.after_ingest_drain.lock().unwrap().take();
-        drop(hook);
+        engine.core.hooks.after_ingest_drain.clear();
         assert!(!gated_finished_early.load(Ordering::SeqCst));
         let ungated = std::mem::take(&mut *ungated_seqs.lock().unwrap());
         assert_eq!(ungated.len(), 2);
@@ -1468,24 +1442,24 @@ mod tests {
         let core = &engine.core;
         let (fail, proceed) = mpsc::channel();
         let proceed = Mutex::new(Some(proceed));
-        *core.waves.before.lock().unwrap() = Some(Arc::new(move |_| {
+        core.waves.hooks.before.set(move |_| {
             if let Some(rx) = proceed.lock().unwrap().take() {
                 rx.recv().unwrap();
                 return Err(CompactionError::Stale);
             }
             Ok(())
-        }));
+        });
         ks.put(b"earlier", b"safe").unwrap();
         core.rotate_all(None, 0, true);
 
         let (entered, resume) = pause_before_drain(core);
         let weak = Arc::downgrade(core);
-        *core.before_queue_write.lock().unwrap() = Some(Arc::new(move || {
+        core.hooks.before_queue_write.set(move |()| {
             let core = weak.upgrade().unwrap();
             if fail.send(()).is_ok() {
                 crate::test_support::wait_until(|| core.cohorts.failed());
             }
-        }));
+        });
         std::thread::scope(|scope| {
             let first = scope.spawn(|| ks.put(b"first", &[1; 10000]));
             entered.recv().unwrap();
@@ -1585,12 +1559,12 @@ mod tests {
         let (finish_tx, finish_rx) = mpsc::channel();
         let finish_rx = Mutex::new(finish_rx);
         let once = AtomicBool::new(false);
-        *engine.core.before_queue_handoff.lock().unwrap() = Some(Arc::new(move || {
+        engine.core.hooks.before_queue_handoff.set(move |()| {
             if !once.swap(true, Ordering::SeqCst) {
                 applied_tx.send(()).unwrap();
                 finish_rx.lock().unwrap().recv().unwrap();
             }
-        }));
+        });
         let mut batch = WriteBatch::new();
         batch.put(&ks, b"l0", b"applying");
         batch.put(&ks, b"l1", b"applying");
@@ -1693,14 +1667,14 @@ mod tests {
         let (panic_tx, panic_rx) = mpsc::channel();
         let panic_rx = Mutex::new(panic_rx);
         let fired = AtomicBool::new(false);
-        *engine.core.before_queue_apply.lock().unwrap() = Some(Arc::new(move || {
+        engine.core.hooks.before_queue_apply.set(move |()| {
             if fired.swap(true, Ordering::SeqCst) {
                 return;
             }
             apply_tx.send(()).unwrap();
             panic_rx.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
             panic!("injected applier failure");
-        }));
+        });
 
         let (r1, r2, r3, r4) = std::thread::scope(|scope| {
             let t1 = scope.spawn(|| ks.put(b"p1", b"v1"));
@@ -1765,9 +1739,9 @@ mod tests {
             });
             let writes = Arc::new(AtomicUsize::new(0));
             let seen = Arc::clone(&writes);
-            *engine.core.before_queue_write.lock().unwrap() = Some(Arc::new(move || {
+            engine.core.hooks.before_queue_write.set(move |()| {
                 assert!(seen.fetch_add(1, Ordering::SeqCst) == 0, "injected failure");
-            }));
+            });
 
             let (entered, resume) = pause_before_drain(&engine.core);
             let waiters = std::thread::scope(|scope| {
@@ -1942,7 +1916,7 @@ mod tests {
                 let (panic_tx, panic_rx) = mpsc::channel();
                 let panic_rx = Mutex::new(panic_rx);
                 let fired = AtomicBool::new(false);
-                *engine.core.before_queue_apply.lock().unwrap() = Some(Arc::new(move || {
+                engine.core.hooks.before_queue_apply.set(move |()| {
                     if fired.swap(true, Ordering::SeqCst) {
                         return;
                     }
@@ -1953,15 +1927,15 @@ mod tests {
                         .recv_timeout(HANG_GUARD)
                         .expect("panic release");
                     panic!("model injected applier panic");
-                }));
+                });
 
                 let (handoff_tx, handoff_rx) = mpsc::channel();
                 let handoff_fired = AtomicBool::new(false);
-                *engine.core.before_queue_handoff.lock().unwrap() = Some(Arc::new(move || {
+                engine.core.hooks.before_queue_handoff.set(move |()| {
                     if !handoff_fired.swap(true, Ordering::SeqCst) {
                         let _ = handoff_tx.send(());
                     }
-                }));
+                });
 
                 let (done_tx, done_rx) = mpsc::channel();
                 let floor = max_acked_seq.load(Ordering::SeqCst);
@@ -1996,9 +1970,9 @@ mod tests {
                     (t0.join(), t1.join().unwrap(), t2.join().unwrap())
                 });
 
-                *engine.core.before_queue_drain.lock().unwrap() = None;
-                *engine.core.before_queue_apply.lock().unwrap() = None;
-                *engine.core.before_queue_handoff.lock().unwrap() = None;
+                engine.core.hooks.before_queue_drain.clear();
+                engine.core.hooks.before_queue_apply.clear();
+                engine.core.hooks.before_queue_handoff.clear();
 
                 assert!(leader_res.is_err(), "seed {seed}: applier must panic");
                 assert_eq!(
@@ -2033,24 +2007,23 @@ mod tests {
                 let hook_engine = engine.clone();
                 let rewrite_seq = Arc::new(AtomicU64::new(0));
                 let hook_rewrite_seq = Arc::clone(&rewrite_seq);
-                *engine.core.after_ingest_drain.lock().unwrap() =
-                    Some(Arc::new(move || {
-                        match drains.fetch_add(1, Ordering::SeqCst) {
-                            0 => {
-                                let s = hook_engine.ks().put_seq(gate_key, b"rewritten").unwrap();
-                                hook_rewrite_seq.store(s, Ordering::SeqCst);
-                            }
-                            1 => {
-                                gate_closed_tx.send(()).unwrap();
-                                release_ingest_rx
-                                    .lock()
-                                    .unwrap()
-                                    .recv_timeout(HANG_GUARD)
-                                    .expect("ingest release");
-                            }
-                            _ => {}
+                engine.core.hooks.after_ingest_drain.set(move |()| {
+                    match drains.fetch_add(1, Ordering::SeqCst) {
+                        0 => {
+                            let s = hook_engine.ks().put_seq(gate_key, b"rewritten").unwrap();
+                            hook_rewrite_seq.store(s, Ordering::SeqCst);
                         }
-                    }));
+                        1 => {
+                            gate_closed_tx.send(()).unwrap();
+                            release_ingest_rx
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(HANG_GUARD)
+                                .expect("ingest release");
+                        }
+                        _ => {}
+                    }
+                });
 
                 let (ingest_seq, ungated_seq, gated_seq) = std::thread::scope(|scope| {
                     let (engine, ks) = (&engine, &ks);
@@ -2072,7 +2045,7 @@ mod tests {
                         s
                     });
                     wait_for_queued(&engine.core, 1);
-                    let waits_before = engine.core.ingest_gate_waits.load(Ordering::SeqCst);
+                    let waits_before = engine.core.hooks.ingest_gate_waits.load(Ordering::SeqCst);
                     drain_tx.send(()).unwrap();
 
                     // Ungated write must complete BEFORE ingest publishes!
@@ -2080,7 +2053,7 @@ mod tests {
                         .recv_timeout(HANG_GUARD)
                         .expect("ungated write must complete while ingest gate is closed");
                     crate::test_support::wait_until(|| {
-                        engine.core.ingest_gate_waits.load(Ordering::SeqCst) > waits_before
+                        engine.core.hooks.ingest_gate_waits.load(Ordering::SeqCst) > waits_before
                     });
                     assert!(
                         !gated_handle.is_finished(),
@@ -2093,8 +2066,8 @@ mod tests {
                     let _ = ungated_handle.join().unwrap();
                     (ingest_seq, ungated_seq, gated_seq)
                 });
-                *engine.core.after_ingest_drain.lock().unwrap() = None;
-                *engine.core.before_queue_drain.lock().unwrap() = None;
+                engine.core.hooks.after_ingest_drain.clear();
+                engine.core.hooks.before_queue_drain.clear();
 
                 let rw_seq = rewrite_seq.load(Ordering::SeqCst);
                 assert!(
@@ -2123,7 +2096,7 @@ mod tests {
             let (apply_go_tx, apply_go_rx) = mpsc::channel();
             let apply_go_rx = Mutex::new(apply_go_rx);
             let apply_fired = AtomicBool::new(false);
-            *engine.core.before_queue_apply.lock().unwrap() = Some(Arc::new(move || {
+            engine.core.hooks.before_queue_apply.set(move |()| {
                 if apply_fired.swap(true, Ordering::SeqCst) {
                     return;
                 }
@@ -2133,12 +2106,12 @@ mod tests {
                     .unwrap()
                     .recv_timeout(HANG_GUARD)
                     .expect("apply release");
-            }));
+            });
 
             let (enq_tx, enq_rx) = mpsc::channel();
-            *engine.core.after_queue_enqueue.lock().unwrap() = Some(Arc::new(move || {
+            engine.core.hooks.after_queue_enqueue.set(move |()| {
                 let _ = enq_tx.send(());
-            }));
+            });
 
             let (done_tx, done_rx) = mpsc::channel();
             type ModelReply = (u64, Result<u64, UpdateError>, u64);
@@ -2217,9 +2190,9 @@ mod tests {
                 }
             });
 
-            *engine.core.before_queue_drain.lock().unwrap() = None;
-            *engine.core.before_queue_apply.lock().unwrap() = None;
-            *engine.core.after_queue_enqueue.lock().unwrap() = None;
+            engine.core.hooks.before_queue_drain.clear();
+            engine.core.hooks.before_queue_apply.clear();
+            engine.core.hooks.after_queue_enqueue.clear();
 
             for (w, slot) in replies.iter().enumerate() {
                 let (floor, res, count) = slot

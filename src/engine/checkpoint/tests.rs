@@ -729,12 +729,12 @@ fn incremental_checkpoints_write_only_new_runs_and_gc_keeps_two_commits() {
     let original = manifest(&dir);
     // Keep the overwrite as a waiting key stream and value file
     // until the second checkpoint has captured both.
-    *pool.before.lock().unwrap() = Some(Arc::new(|piece| {
+    pool.hooks.before.set(|piece| {
         if piece.kind == crate::engine::planner::Kind::Gather {
             return Err(crate::engine::CompactionError::Stale);
         }
         Ok(())
-    }));
+    });
     for i in 0..10u32 {
         engine.ks().put(&i.to_be_bytes(), b"changed").unwrap();
     }
@@ -768,7 +768,7 @@ fn incremental_checkpoints_write_only_new_runs_and_gc_keeps_two_commits() {
     }
 
     assert_eq!(second_manifest.waiting.len(), 2);
-    *pool.before.lock().unwrap() = None;
+    pool.hooks.before.clear();
     pool.tidy(&engine.core);
     let third = engine.checkpoint_to(&dir).unwrap();
     let third_manifest = manifest(&dir);

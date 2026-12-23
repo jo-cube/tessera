@@ -1169,10 +1169,10 @@ mod close_tests {
         let (built, ready) = mpsc::channel();
         let (release, resume) = mpsc::channel();
         let resume = Mutex::new(resume);
-        *engine.core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
+        engine.core.hooks.after_ingest_build.once(move |()| {
             built.send(open_stripe()).unwrap();
             resume.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
-        }));
+        });
 
         std::thread::scope(|scope| {
             let writer = scope.spawn(|| engine.write(&batch));
@@ -1216,10 +1216,10 @@ mod close_tests {
         let (flush_started_tx, flush_started_rx) = mpsc::channel();
         let (release_flush_tx, release_flush_rx) = mpsc::channel();
         let release_flush_rx = Mutex::new(release_flush_rx);
-        *engine.core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
+        engine.core.hooks.before_flush_build.once(move |()| {
             flush_started_tx.send(()).unwrap();
             let _ = release_flush_rx.lock().unwrap().recv();
-        }));
+        });
         {
             let mut parts = engine.core.write_all_partitions();
             engine.core.freeze_cohort(&mut parts, false);

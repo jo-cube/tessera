@@ -58,12 +58,7 @@ impl Pool {
         #[cfg(feature = "diagnostics")]
         diagnostics::observe_flush(core);
         #[cfg(test)]
-        {
-            let hook = self.before_flush_publish.lock().unwrap().take();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
+        self.hooks.before_flush_publish.run(());
         Ok(Some(self.publish(core, piece.job, held, batches)))
     }
 
@@ -116,7 +111,7 @@ impl Pool {
     ) -> Replaced<'a> {
         let mut s = self.lock();
         #[cfg(test)]
-        self.run_under_lock();
+        self.hooks.under_lock.run(());
         let table = s.tables.get_mut(&id).unwrap();
         let Built::Slices(plan, _) = &table.built else {
             unreachable!("a table is assembled once");

@@ -871,10 +871,14 @@ fn multi_partition_batch_is_atomically_visible_when_paused_between_partitions() 
     let paused = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
     let (p, r) = (Arc::clone(&paused), Arc::clone(&release));
-    *engine.core.after_multi_batch_partition.lock().unwrap() = Some(Arc::new(move || {
-        p.wait();
-        r.wait();
-    }));
+    engine
+        .core
+        .hooks
+        .after_multi_batch_partition
+        .set(move |()| {
+            p.wait();
+            r.wait();
+        });
 
     let mut batch = WriteBatch::new();
     batch.put(&ks, k1, b"50");
@@ -1531,10 +1535,10 @@ fn paused_flush_stops_writers_at_max_frozen_cohorts() {
     let started = Arc::new(Barrier::new(2));
     let resume = Arc::new(Barrier::new(2));
     let (s, r) = (Arc::clone(&started), Arc::clone(&resume));
-    *engine.core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
+    engine.core.hooks.before_flush_build.once(move |()| {
         s.wait();
         r.wait();
-    }));
+    });
 
     let mut next_id = 0u32;
     let mut put_next = |ks: &Keyspace| {

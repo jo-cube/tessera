@@ -249,8 +249,6 @@ struct State {
 pub(in crate::engine) struct Queue {
     state: Mutex<State>,
     spares: Arc<Mutex<Vec<WriteBatch>>>,
-    #[cfg(test)]
-    hook: Mutex<Option<Hook>>,
 }
 
 impl Queue {
@@ -270,14 +268,6 @@ impl Queue {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-    }
-
-    #[cfg(test)]
-    pub(in crate::engine) fn notify(&self, event: Event) {
-        let hook = self.hook.lock().unwrap().clone();
-        if let Some(hook) = hook {
-            hook(event);
-        }
     }
 }
 
@@ -371,7 +361,7 @@ impl Core {
                 };
                 drop(state);
                 #[cfg(test)]
-                self.wide.notify(Event::Queued);
+                self.hooks.wide.run(Event::Queued);
                 if let Some((group, start)) = help {
                     group.help(
                         start,
@@ -423,7 +413,7 @@ impl Core {
     fn lead_wide(&self, batch: &WriteBatch, owned: Option<WriteBatch>) -> Result<u64, UpdateError> {
         let leader = Leader(&self.wide);
         #[cfg(test)]
-        self.wide.notify(Event::Leading);
+        self.hooks.wide.run(Event::Leading);
         let max_bytes = self.wide_group_max_bytes();
         let tickets = leader.drain(
             MAX_BATCHES - 1,
@@ -484,7 +474,7 @@ impl Core {
             Arc::clone(&self.wide.spares),
         );
         #[cfg(test)]
-        self.wide.notify(Event::Grouped);
+        self.hooks.wide.run(Event::Grouped);
         if let Some(start) = self.apply_grouped(&group)? {
             return Ok(start + (batch.len() - 1) as u64);
         }
@@ -725,10 +715,7 @@ impl Core {
                     order.insert(p, part, &mut 0, start, |i| batches[i]);
                     #[cfg(test)]
                     if p == parts[0] {
-                        let hook = self.after_multi_batch_partition.lock().unwrap().clone();
-                        if let Some(hook) = hook {
-                            hook();
-                        }
+                        self.hooks.after_multi_batch_partition.run(());
                     }
                 }
                 self.commit_parts(parts, &guards);
@@ -743,7 +730,7 @@ impl Core {
             drop(guards);
             #[cfg(test)]
             if helped {
-                self.wide.notify(Event::Applied);
+                self.hooks.wide.run(Event::Applied);
             }
             if let Some(group) = group.filter(|_| !helped) {
                 let mut last = start - 1 + group.own.as_ref().map_or(0, WriteBatch::len) as u64;
@@ -906,10 +893,10 @@ impl Group {
             let mut slot = job.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(job) = slot.as_mut() {
                 #[cfg(test)]
-                core.wide.notify(Event::Claimed);
+                core.hooks.wide.run(Event::Claimed);
                 self.insert(i, job, start);
                 #[cfg(test)]
-                core.wide.notify(Event::Inserted);
+                core.hooks.wide.run(Event::Inserted);
             }
         }
     }
@@ -936,14 +923,14 @@ impl Group {
                 });
             }
             #[cfg(test)]
-            core.wide.notify(Event::Published);
+            core.hooks.wide.run(Event::Published);
             while let Some(i) = self.next_job() {
                 let mut slot = self.jobs[i].lock().unwrap();
                 self.insert(i, slot.as_mut().unwrap(), start);
                 #[cfg(test)]
                 {
                     drop(slot);
-                    core.wide.notify(Event::Between);
+                    core.hooks.wide.run(Event::Between);
                 }
             }
         }));
@@ -972,9 +959,6 @@ pub(in crate::engine) enum Event {
     Grouped,
     Applied,
 }
-
-#[cfg(test)]
-type Hook = Arc<dyn Fn(Event) + Send + Sync>;
 
 #[cfg(test)]
 #[path = "wide_tests.rs"]

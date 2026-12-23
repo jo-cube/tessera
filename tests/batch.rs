@@ -462,7 +462,7 @@ mod write_each {
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let release_rx = Mutex::new(release_rx);
         let seen = AtomicUsize::new(0);
-        *engine.core.before_queue_apply.lock().unwrap() = Some(Arc::new(move || {
+        engine.core.hooks.before_queue_apply.set(move |()| {
             if seen.fetch_add(1, Ordering::SeqCst) + 1 == nth {
                 entered_tx.send(()).unwrap();
                 release_rx
@@ -471,7 +471,7 @@ mod write_each {
                     .recv_timeout(HANG_GUARD)
                     .expect("release");
             }
-        }));
+        });
         (entered_rx, release_tx)
     }
 
@@ -479,9 +479,9 @@ mod write_each {
     fn count_applies(engine: &Engine) -> Arc<AtomicUsize> {
         let count = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&count);
-        *engine.core.before_queue_apply.lock().unwrap() = Some(Arc::new(move || {
+        engine.core.hooks.before_queue_apply.set(move |()| {
             counted.fetch_add(1, Ordering::SeqCst);
-        }));
+        });
         count
     }
 
@@ -619,9 +619,9 @@ mod write_each {
                 .unwrap();
             let (entered, release) = pause_at_apply(&engine, 1);
             let (queued_tx, queued) = mpsc::channel();
-            *engine.core.after_queue_enqueue.lock().unwrap() = Some(Arc::new(move || {
+            engine.core.hooks.after_queue_enqueue.set(move |()| {
                 queued_tx.send(()).unwrap();
-            }));
+            });
             let result = thread::scope(|scope| {
                 let holder = scope.spawn(|| kept.put(&blocker, b"blocker"));
                 entered.recv_timeout(HANG_GUARD).unwrap();
@@ -689,13 +689,13 @@ mod write_each {
         let pin = Arc::new(Mutex::new(None));
         let pinned = Arc::clone(&pin);
         let seen = AtomicUsize::new(0);
-        *engine.core.before_queue_apply.lock().unwrap() = Some(Arc::new(move || {
+        engine.core.hooks.before_queue_apply.set(move |()| {
             if seen.fetch_add(1, Ordering::SeqCst) == 1 {
                 let (ceiling, reserve) = ledger.writer_limits();
                 let over = (ceiling + reserve).saturating_sub(ledger.used()) + 1;
                 *pinned.lock().unwrap() = Some(ledger.charge(crate::ledger::Account::Runs, over));
             }
-        }));
+        });
         let error = engine.write_each(&batch).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::MemoryLimit);
         drop(pin.lock().unwrap().take());

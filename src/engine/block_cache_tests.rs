@@ -275,10 +275,10 @@ fn publication_and_backing_drop_finish_while_removal_is_blocked() {
     // Keep the replaced picture alive across the compaction wait.
     let (published, folded) = channel();
     let (finish, paused) = channel::<()>();
-    *pool.after_fold_publish.lock().unwrap() = Some(Box::new(move || {
+    pool.hooks.after_fold_publish.once(move |()| {
         published.send(()).unwrap();
         let _ = paused.recv();
-    }));
+    });
     thread::scope(|scope| {
         let (entered, received) = channel();
         let (release, resume) = channel::<()>();

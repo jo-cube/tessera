@@ -237,7 +237,7 @@ fn point_read<'r, 'p>(
         let found = point.get_or_insert_default().lookup(picture, key, blocks)?;
         if let Some(records) = records {
             #[cfg(test)]
-            latest.unwrap().run_before_record();
+            latest.unwrap().hooks.before_record.run(());
             let bytes = found.and_then(|v| match v.value {
                 Value::Bytes(bytes) => Some(bytes),
                 Value::Tombstone => None,

@@ -184,14 +184,6 @@ impl Drop for IngestGate<'_> {
 }
 
 impl Core {
-    #[cfg(test)]
-    fn after_ingest_drain(&self) {
-        let hook = self.after_ingest_drain.lock().unwrap().clone();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
     /// Between private build steps, wait without partition locks. Bulk
     /// workspace may fill the writer share exactly but may not spend the
     /// delete reserve. Convert that inclusive bound to a strict ceiling.
@@ -293,7 +285,7 @@ impl Core {
                 self.wait_for_cohort(epoch)?;
                 drained = true;
                 #[cfg(test)]
-                self.after_ingest_drain();
+                self.hooks.after_ingest_drain.run(());
             }
             guards = self.write_partitions(touched);
         }
@@ -334,7 +326,7 @@ impl Core {
             self.wait_for_cohort(target)?;
             drained = true;
             #[cfg(test)]
-            self.after_ingest_drain();
+            self.hooks.after_ingest_drain.run(());
             guards = self.write_partitions(touched);
         }
         Ok(guards)
@@ -374,12 +366,7 @@ impl Core {
             self.build_ingestion(batch.records())?
         };
         #[cfg(test)]
-        {
-            let hook = self.after_ingest_build.lock().unwrap().take();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
+        self.hooks.after_ingest_build.run(());
         #[cfg(feature = "diagnostics")]
         let bytes: usize = built
             .iter()
@@ -479,7 +466,7 @@ impl Core {
     pub(super) fn wait_for_ingest_gate_since(&self, seen: u64) -> Result<(), UpdateError> {
         self.ingest_gate.wait_since(seen, &self.closing, || {
             #[cfg(test)]
-            self.ingest_gate_waits.fetch_add(1, Ordering::SeqCst);
+            self.hooks.ingest_gate_waits.fetch_add(1, Ordering::SeqCst);
         });
         self.check_writing()
     }
@@ -526,19 +513,19 @@ mod tests {
             let (sample, observed) = std::sync::mpsc::channel();
             let building = engine.clone();
             let build_sample = sample.clone();
-            *engine.core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
+            engine.core.hooks.after_ingest_build.once(move |()| {
                 build_sample
                     .send(building.engine_stats().build_workspace_bytes)
                     .unwrap();
-            }));
+            });
             let flushing = engine.clone();
             // This flush only starts when ingestion tries to publish over
             // the old key. Sample before the flush itself reserves memory.
-            *engine.core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
+            engine.core.hooks.before_flush_build.once(move |()| {
                 sample
                     .send(flushing.engine_stats().build_workspace_bytes)
                     .unwrap();
-            }));
+            });
 
             let mut batch = WriteBatch::new();
             let value = [7; 3 << 10];
@@ -577,15 +564,15 @@ mod tests {
         // pressure at the last check, with the partition locked.
         let after = engine.clone();
         let (send, held) = std::sync::mpsc::channel();
-        *engine.core.after_ingest_drain.lock().unwrap() = Some(Arc::new(move || {
-            after.core.after_ingest_drain.lock().unwrap().take();
+        engine.core.hooks.after_ingest_drain.set(move |()| {
+            after.core.hooks.after_ingest_drain.clear();
             after.wait_for_compaction().unwrap();
             after.ks().put(b"b", b"other").unwrap();
             let ledger = after.core.chunks.ledger();
             let remaining = ledger.writer_limits().0 - ledger.used();
             send.send(ledger.charge(crate::ledger::Account::Retained, remaining + 1))
                 .unwrap();
-        }));
+        });
 
         assert_eq!(engine.ingest_sorted(&batch), Ok(3));
         drop(held.try_recv().unwrap());
@@ -603,8 +590,11 @@ mod tests {
         let mut batch = WriteBatch::new();
         batch.put(&engine.ks(), b"a", b"ingest");
         batch.put(&engine.ks(), b"b", b"ingest");
-        *engine.core.after_ingest_build.lock().unwrap() =
-            Some(Arc::new(|| panic!("injected ingestion failure")));
+        engine
+            .core
+            .hooks
+            .after_ingest_build
+            .once(|()| panic!("injected ingestion failure"));
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 engine.ingest_sorted(&batch)
@@ -628,8 +618,11 @@ mod tests {
     #[test]
     fn ingestion_finishes_earlier_cohorts_after_a_flush_worker_failure() {
         let engine = Engine::in_memory(Options::default()).unwrap();
-        *engine.core.before_flush_build.lock().unwrap() =
-            Some(Arc::new(|| panic!("flush build failed")));
+        engine
+            .core
+            .hooks
+            .before_flush_build
+            .once(|()| panic!("flush build failed"));
         engine.ks().put(b"z", b"earlier").unwrap();
         engine.core.rotate_all(Some(0), 0, true);
         let mut batch = WriteBatch::new();
@@ -677,9 +670,9 @@ mod tests {
     fn ingestion_rechecks_exhaustion_at_publication() {
         let (engine, batch) = last_sequence_engine();
         let during = engine.clone();
-        *engine.core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
+        engine.core.hooks.after_ingest_build.once(move |()| {
             assert_eq!(during.ks().put_seq(b"b", b"last write"), Ok(u64::MAX));
-        }));
+        });
         let _ = engine.ingest_sorted(&batch);
     }
 }

@@ -1,0 +1,100 @@
+//! Points at which a test can wait in the engine, make it fail or look on.
+//! Library builds have none of them.
+
+use super::batch::wide::Event;
+use super::planner::Piece;
+use super::{Arc, CompactionError, Mutex};
+use std::sync::atomic::AtomicUsize;
+
+enum Set<A, R> {
+    Each(Arc<dyn Fn(A) -> R + Send + Sync>),
+    Once(Box<dyn FnOnce(A) -> R + Send>),
+}
+
+/// What a test runs at one point, if anything.
+pub(super) struct Hook<A = (), R = ()>(Mutex<Option<Set<A, R>>>);
+
+impl<A, R> Default for Hook<A, R> {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+impl<A, R> Hook<A, R> {
+    /// Runs `hook` each time the engine comes to this point.
+    pub(super) fn set(&self, hook: impl Fn(A) -> R + Send + Sync + 'static) {
+        *self.0.lock().unwrap() = Some(Set::Each(Arc::new(hook)));
+    }
+
+    /// Runs `hook` the next time only.
+    pub(super) fn once(&self, hook: impl FnOnce(A) -> R + Send + 'static) {
+        *self.0.lock().unwrap() = Some(Set::Once(Box::new(hook)));
+    }
+
+    pub(super) fn clear(&self) {
+        let hook = self.0.lock().unwrap().take();
+        drop(hook);
+    }
+
+    /// Called by the engine. The hook may set or clear any other, and itself.
+    pub(super) fn run(&self, argument: A) -> Option<R> {
+        let mut slot = self.0.lock().unwrap();
+        let hook = match &*slot {
+            Some(Set::Each(hook)) => Set::Each(Arc::clone(hook)),
+            _ => slot.take()?,
+        };
+        drop(slot);
+        Some(match hook {
+            Set::Each(hook) => hook(argument),
+            Set::Once(hook) => hook(argument),
+        })
+    }
+}
+
+/// The points in reads, writes and what they share with the pool.
+#[derive(Default)]
+pub(super) struct Hooks {
+    pub(super) before_dictionary: Hook,
+    /// Between building the output of a compaction and publishing it.
+    pub(super) after_build: Hook,
+    /// Before a get records what it read in the record cache.
+    pub(super) before_record: Hook,
+    pub(super) before_flush_build: Hook,
+    /// After a flush released the state lock, while its job still holds the
+    /// flushed tables.
+    pub(super) after_flush_publish: Hook,
+    /// At each step of pinning the latest state, with no lock held.
+    pub(super) during_pin: Hook,
+    pub(super) after_ingest_build: Hook,
+    /// After each wait of an ingest's drain, with no lock held.
+    pub(super) after_ingest_drain: Hook,
+    pub(super) before_queue_drain: Hook,
+    pub(super) before_queue_apply: Hook,
+    /// Before each request of a write queue is written, under the lock of
+    /// its partition.
+    pub(super) before_queue_write: Hook,
+    pub(super) after_queue_enqueue: Hook,
+    pub(super) before_queue_handoff: Hook,
+    /// When a writer over its ceiling has sampled usage.
+    pub(super) after_admit_sample: Hook,
+    pub(super) after_multi_batch_partition: Hook,
+    /// At each step of a wide batch.
+    pub(super) wide: Hook<Event>,
+    /// Writers that have waited at an ingest's gate.
+    pub(super) ingest_gate_waits: AtomicUsize,
+}
+
+/// The points in the background pool.
+#[derive(Default)]
+pub(super) struct PoolHooks {
+    /// Before a piece is built. An error fails it.
+    pub(super) before: Hook<Piece, Result<(), CompactionError>>,
+    /// With the scheduler locked, as a table or an interval is about to be
+    /// published or a keyspace removed.
+    pub(super) under_lock: Hook,
+    /// Once a whole table is built, before it is published.
+    pub(super) before_flush_publish: Hook,
+    pub(super) after_fold_publish: Hook,
+    /// As a writer begins to wait for memory.
+    pub(super) on_memory_wait: Hook,
+}

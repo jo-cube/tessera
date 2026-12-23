@@ -102,9 +102,7 @@ impl Pool {
                 #[cfg(test)]
                 {
                     crate::ledger::Ledger::note_wait();
-                    if let Some(tx) = self.on_memory_wait.lock().unwrap().take() {
-                        tx.send(()).unwrap();
-                    }
+                    self.hooks.on_memory_wait.run(());
                 }
                 s = usable(self.done.wait(s));
             }

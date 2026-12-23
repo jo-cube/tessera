@@ -48,14 +48,14 @@ fn pause(
     let (release, wait) = mpsc::channel();
     let wait = Mutex::new(wait);
     let once = AtomicBool::new(true);
-    *engine.core.wide.hook.lock().unwrap() = Some(Arc::new(move |e| match e {
+    engine.core.hooks.wide.set(move |e| match e {
         Event::Leading if once.swap(false, Ordering::Relaxed) => {
             events.send(e).unwrap();
             wait.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
         }
         Event::Queued => events.send(e).unwrap(),
         _ => f(e),
-    }));
+    });
     (rx, release)
 }
 
@@ -110,12 +110,12 @@ fn reads_beside_a_half_written_batch_neither_wait_nor_see_it() {
     let (resume, go) = mpsc::channel();
     let go = Mutex::new(go);
     let first = AtomicBool::new(true);
-    *engine.core.wide.hook.lock().unwrap() = Some(Arc::new(move |event| {
+    engine.core.hooks.wide.set(move |event| {
         if event == Event::Between && first.swap(false, Ordering::Relaxed) {
             events.send(event).unwrap();
             let _ = go.lock().unwrap().recv();
         }
-    }));
+    });
     let before = thread::scope(|s| {
         let release = resume;
         let writer = s.spawn(|| engine.write(&update).unwrap());
@@ -210,9 +210,14 @@ fn a_flush_failure_before_a_wide_group_applies_reaches_its_writers() {
         expect(&rx, Event::Leading);
         let second = scope.spawn(|| engine.write(&follower));
         expect(&rx, Event::Queued);
-        *engine.core.waves.before.lock().unwrap() = Some(Arc::new(|_| Err(CompactionError::Stale)));
+        engine
+            .core
+            .waves
+            .hooks
+            .before
+            .set(|_| Err(CompactionError::Stale));
         assert!(matches!(engine.flush(), Err(BackgroundError::Failed(_))));
-        *engine.core.waves.before.lock().unwrap() = None;
+        engine.core.waves.hooks.before.clear();
         release.send(()).unwrap();
         for writer in [first, second] {
             let refused = writer.join().unwrap().unwrap_err();
@@ -337,7 +342,7 @@ fn wide_participant_panic_returns_all_claims_and_releases_queue() {
         for key in &keys {
             assert_eq!(ks.get(key).unwrap(), Some(vec![2, 15]));
         }
-        *engine.core.wide.hook.lock().unwrap() = None;
+        engine.core.hooks.wide.clear();
         engine.write(&first).unwrap();
         assert!(matches!(engine.core.wide.lock().phase, Phase::Idle));
     }
@@ -361,7 +366,7 @@ fn wide_late_helper_joins_leaders_own_group_beside_a_snapshot() {
     let hgo_rx = Mutex::new(hgo_rx);
     let pub_once = AtomicBool::new(true);
     let ins_once = AtomicBool::new(true);
-    *engine.core.wide.hook.lock().unwrap() = Some(Arc::new(move |e| match e {
+    engine.core.hooks.wide.set(move |e| match e {
         Event::Published if pub_once.swap(false, Ordering::Relaxed) => {
             pub_tx.send(()).unwrap();
             lgo_rx.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
@@ -371,7 +376,7 @@ fn wide_late_helper_joins_leaders_own_group_beside_a_snapshot() {
             hgo_rx.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
         }
         _ => {}
-    }));
+    });
     thread::scope(|scope| {
         let leader = scope.spawn(|| engine.write_seq(&first).unwrap());
         pub_rx.recv_timeout(HANG_GUARD).unwrap();
@@ -473,7 +478,7 @@ fn wide_leader_panic_fails_helpers_only_before_the_group_applies() {
             assert_eq!(ks.get(key).unwrap(), expected);
         }
         assert!(matches!(engine.core.wide.lock().phase, Phase::Idle));
-        *engine.core.wide.hook.lock().unwrap() = None;
+        engine.core.hooks.wide.clear();
         engine.write(&third).unwrap();
         for key in &keys {
             assert_eq!(ks.get(key).unwrap(), Some(vec![3, 15]));

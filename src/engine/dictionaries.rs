@@ -186,12 +186,7 @@ impl Core {
     /// A training that is superseded leaves everything as it was.
     pub(super) fn train(&self, job: Training) -> Result<bool, CompactionError> {
         #[cfg(test)]
-        {
-            let hook = self.before_dictionary.lock().unwrap().clone();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
+        self.hooks.before_dictionary.run(());
         let Training {
             context,
             live,

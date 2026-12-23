@@ -279,12 +279,7 @@ impl Core {
         let ledger = self.chunks.ledger();
         let used = ledger.admission_used(ceiling);
         #[cfg(test)]
-        {
-            let hook = self.after_admit_sample.lock().unwrap().clone();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
+        self.hooks.after_admit_sample.run(());
         // Nothing, even an empty engine, can get below zero.
         if ceiling == 0 {
             return Err(UpdateError::MemoryLimit { used, limit });
@@ -356,7 +351,7 @@ mod tests {
         ));
         let cache = core.blocks.clone().unwrap();
         let limits = Arc::clone(ledger);
-        *core.after_admit_sample.lock().unwrap() = Some(Arc::new(move || {
+        core.hooks.after_admit_sample.set(move |()| {
             drop(pin.lock().unwrap().take());
             // Lifting the ceiling stands for concurrent inserts into other
             // shards that each saw the same headroom.
@@ -364,7 +359,7 @@ mod tests {
             cache.admit(1, 0, b"block");
             limits.configure_limits(0, 0, Some(ceiling), 0, 0);
             assert!(cache.stats().bytes > ceiling + 1);
-        }));
+        });
         assert_eq!(core.admit_unlocked(WriteKind::Put).unwrap(), ceiling);
         assert!(ledger.used() < ceiling);
     }
@@ -534,9 +529,11 @@ mod tests {
             .charge(Account::Runs, target_used - core.usage_all().used);
         assert!(core.usage_all().used < writer_ceiling);
         let engine = Engine::start(core, &Options::default(), None, None).unwrap();
-        *engine.core.after_admit_sample.lock().unwrap() = Some(Arc::new(|| {
-            panic!("writer with room entered slow admission")
-        }));
+        engine
+            .core
+            .hooks
+            .after_admit_sample
+            .set(|()| panic!("writer with room entered slow admission"));
         engine.ks().put(b"new", b"value").unwrap();
     }
 
@@ -631,11 +628,11 @@ mod tests {
         let counted = Arc::clone(&passes);
         // Each pass returns one chunk after sampling, as a concurrent cleanup
         // would. Past the bound it stops, so a restarting loop ends and fails.
-        *core.after_admit_sample.lock().unwrap() = Some(Arc::new(move || {
+        core.hooks.after_admit_sample.set(move |()| {
             if counted.fetch_add(1, Ordering::SeqCst) < BOUND {
                 drop(pool.take());
             }
-        }));
+        });
         let error = engine.ks().put(b"new", b"value").unwrap_err();
         assert_eq!(error.kind(), ErrorKind::MemoryLimit);
         let passes = passes.load(Ordering::SeqCst);
@@ -705,12 +702,12 @@ mod tests {
         let snapshot = Mutex::new(Some(snapshot));
         // Once, after the writer sampled usage over its ceiling: the
         // snapshot that held it there goes, and a chunk enters the reserve.
-        *core.after_admit_sample.lock().unwrap() = Some(Arc::new(move || {
+        core.hooks.after_admit_sample.set(move |()| {
             if let Some(snapshot) = snapshot.lock().unwrap().take() {
                 drop(snapshot);
                 drop(pool.take());
             }
-        }));
+        });
         assert_eq!(engine.ks().put_seq(b"new", b"value"), Ok(3));
         drop(_pin);
         let stats = engine.engine_stats();
@@ -743,10 +740,10 @@ mod tests {
         let (parked, park) = mpsc::channel();
         let (resume, resumed) = mpsc::channel::<()>();
         let resumed = std::sync::Mutex::new(resumed);
-        *core.after_flush_publish.lock().unwrap() = Some(Arc::new(move || {
+        core.hooks.after_flush_publish.once(move |()| {
             parked.send(()).unwrap();
             resumed.lock().unwrap().recv().unwrap();
-        }));
+        });
         let during = std::thread::scope(|scope| {
             let publisher = scope.spawn(|| core.flush().unwrap());
             park.recv().unwrap();
@@ -758,7 +755,10 @@ mod tests {
                 Account::Retained,
                 ledger.writer_limits().0 - usage.used - room,
             );
-            *core.waves.on_memory_wait.lock().unwrap() = Some(resume.clone());
+            core.waves.hooks.on_memory_wait.once({
+                let resume = resume.clone();
+                move |()| resume.send(()).unwrap()
+            });
             let waits = Ledger::thread_waits();
             let result = write(&engine);
             let _ = resume.send(()); // also unblock cleanup on a premature return

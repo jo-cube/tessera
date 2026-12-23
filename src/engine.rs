@@ -39,6 +39,8 @@ mod drop_tests;
 #[cfg(test)]
 mod flush_ticket_tests;
 #[cfg(test)]
+mod hooks;
+#[cfg(test)]
 mod partition_tests;
 #[cfg(test)]
 mod pins_tests;
@@ -403,8 +405,6 @@ struct Gates {
 struct Core {
     /// Cancels writer admission and waits before close drains open stripes.
     closing: AtomicBool,
-    #[cfg(test)]
-    before_dictionary: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     chunks: ChunkPool,
     /// Per-partition memtable state, lock, writer-priority gate and write queue.
     partitions: Box<[Partition]>,
@@ -452,50 +452,8 @@ struct Core {
     blocks: Option<Arc<BlockCache>>,
     #[cfg(any(test, feature = "diagnostics"))]
     resources: stats::Progress,
-    /// Writers that have waited at an ingest's gate.
     #[cfg(test)]
-    ingest_gate_waits: std::sync::atomic::AtomicUsize,
-    /// Runs between building a compaction and returning it.
-    #[cfg(test)]
-    after_build: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Runs before a get records what it read in the record cache.
-    #[cfg(test)]
-    before_record: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    #[cfg(test)]
-    before_flush_build: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    #[cfg(test)]
-    before_flush_select: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Runs once after a flush releases the state lock, while its job
-    /// still holds the flushed tables.
-    #[cfg(test)]
-    after_flush_publish: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Runs at each step of pinning the latest state, holding no lock.
-    #[cfg(test)]
-    during_pin: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    #[cfg(test)]
-    after_ingest_build: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Runs after each wait of an ingest's drain, holding no lock.
-    #[cfg(test)]
-    after_ingest_drain: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    #[cfg(test)]
-    before_queue_drain: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    #[cfg(test)]
-    before_queue_apply: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Runs before each write-queue request is written, under its partition's
-    /// lock.
-    #[cfg(test)]
-    before_queue_write: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    #[cfg(test)]
-    after_queue_enqueue: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    #[cfg(test)]
-    before_queue_handoff: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Runs when a writer over its ceiling has sampled usage.
-    #[cfg(test)]
-    after_admit_sample: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    #[cfg(test)]
-    after_multi_batch_partition: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    #[cfg(test)]
-    shared_waiters: std::sync::atomic::AtomicUsize,
+    hooks: hooks::Hooks,
 }
 
 impl Core {
@@ -550,8 +508,6 @@ impl Core {
         let core = Self {
             chunks,
             closing: AtomicBool::new(false),
-            #[cfg(test)]
-            before_dictionary: Mutex::new(None),
             partitions,
             wide: wide::Queue::default(),
             writes: WriteCounters {
@@ -601,39 +557,7 @@ impl Core {
             #[cfg(any(test, feature = "diagnostics"))]
             resources: stats::Progress::default(),
             #[cfg(test)]
-            ingest_gate_waits: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            after_build: Mutex::new(None),
-            #[cfg(test)]
-            before_record: Mutex::new(None),
-            #[cfg(test)]
-            before_flush_build: Mutex::new(None),
-            #[cfg(test)]
-            before_flush_select: Mutex::new(None),
-            #[cfg(test)]
-            after_flush_publish: Mutex::new(None),
-            #[cfg(test)]
-            during_pin: Mutex::new(None),
-            #[cfg(test)]
-            after_ingest_build: Mutex::new(None),
-            #[cfg(test)]
-            after_ingest_drain: Mutex::new(None),
-            #[cfg(test)]
-            before_queue_drain: Mutex::new(None),
-            #[cfg(test)]
-            before_queue_apply: Mutex::new(None),
-            #[cfg(test)]
-            before_queue_write: Mutex::new(None),
-            #[cfg(test)]
-            after_queue_enqueue: Mutex::new(None),
-            #[cfg(test)]
-            before_queue_handoff: Mutex::new(None),
-            #[cfg(test)]
-            after_admit_sample: Mutex::new(None),
-            #[cfg(test)]
-            after_multi_batch_partition: Mutex::new(None),
-            #[cfg(test)]
-            shared_waiters: std::sync::atomic::AtomicUsize::new(0),
+            hooks: Default::default(),
         };
         core.show_actives(&core.write_all_partitions());
         core
@@ -1093,22 +1017,7 @@ impl Core {
     }
 
     fn write_shared(&self) -> SharedWriteGuard<'_> {
-        self.lock(LOCK_SHARED, || {
-            #[cfg(test)]
-            struct SharedWaiter<'a>(&'a AtomicUsize);
-            #[cfg(test)]
-            impl Drop for SharedWaiter<'_> {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, Ordering::Release);
-                }
-            }
-            #[cfg(test)]
-            let _waiter = {
-                self.shared_waiters.fetch_add(1, Ordering::AcqRel);
-                SharedWaiter(&self.shared_waiters)
-            };
-            self.shared.write().expect(LOCK)
-        })
+        self.lock(LOCK_SHARED, || self.shared.write().expect(LOCK))
     }
 
     #[cfg(test)]
@@ -1439,21 +1348,21 @@ mod tests {
             let flush_paused = Arc::new(Barrier::new(2));
             let flush_release = Arc::new(Barrier::new(2));
             let (fp, fr) = (Arc::clone(&flush_paused), Arc::clone(&flush_release));
-            *engine.core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
+            engine.core.hooks.before_flush_build.once(move |()| {
                 fp.wait();
                 fr.wait();
-            }));
+            });
 
             let comp_paused = Arc::new(Barrier::new(2));
             let comp_release = Arc::new(Barrier::new(2));
             let (cp, cr) = (Arc::clone(&comp_paused), Arc::clone(&comp_release));
             let comp_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            *engine.core.after_build.lock().unwrap() = Some(Arc::new(move || {
+            engine.core.hooks.after_build.set(move |()| {
                 if !comp_fired.swap(true, Ordering::SeqCst) {
                     cp.wait();
                     cr.wait();
                 }
-            }));
+            });
 
             // Hold both `flushing` and `compacting` before releasing writers,
             // readers, scanners, snapshots, checkpoint and drop_keyspace together.
@@ -1532,7 +1441,7 @@ mod tests {
                 snapshotter.join().unwrap();
                 dropper.join().unwrap();
             });
-            *engine.core.after_build.lock().unwrap() = None;
+            engine.core.hooks.after_build.clear();
             assert_eq!(ks.get(b"w0-0").unwrap().as_deref(), Some(&b"written"[..]));
         }
         drop(ks);
@@ -1565,10 +1474,10 @@ mod tests {
         let published = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
         let (p, r) = (Arc::clone(&published), Arc::clone(&release));
-        *engine.core.after_flush_publish.lock().unwrap() = Some(Arc::new(move || {
+        engine.core.hooks.after_flush_publish.once(move |()| {
             p.wait();
             r.wait();
-        }));
+        });
         std::thread::scope(|scope| {
             let flusher = scope.spawn(|| engine.flush().unwrap());
             published.wait();
@@ -1608,10 +1517,10 @@ mod tests {
         let paused = Arc::new(Barrier::new(2));
         let go = Arc::new(Barrier::new(3));
         let (p, g) = (Arc::clone(&paused), Arc::clone(&go));
-        *engine.core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
+        engine.core.hooks.before_flush_build.once(move |()| {
             p.wait();
             g.wait();
-        }));
+        });
         std::thread::scope(|scope| {
             let flusher = scope.spawn(|| engine.flush().unwrap());
             paused.wait();
@@ -1634,12 +1543,12 @@ mod tests {
         let go = Arc::new(Barrier::new(3));
         let (p, g) = (Arc::clone(&paused), Arc::clone(&go));
         let fired = Arc::new(AtomicBool::new(false));
-        *engine.core.after_build.lock().unwrap() = Some(Arc::new(move || {
+        engine.core.hooks.after_build.set(move |()| {
             if !fired.swap(true, Ordering::SeqCst) {
                 p.wait();
                 g.wait();
             }
-        }));
+        });
         std::thread::scope(|scope| {
             let compactor = scope.spawn(|| {
                 ks.put(b"k00", b"v2").unwrap();
@@ -1660,7 +1569,7 @@ mod tests {
             compactor.join().unwrap();
             reader_thread.join().unwrap();
         });
-        *engine.core.after_build.lock().unwrap() = None;
+        engine.core.hooks.after_build.clear();
 
         // 3) Concurrent gets across drop_keyspace and immediate KeyspaceDropped.
         let start = Arc::new(Barrier::new(2));

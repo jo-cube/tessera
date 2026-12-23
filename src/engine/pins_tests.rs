@@ -107,7 +107,7 @@ fn a_read_finds_one_state_whatever_happens_while_it_pins() {
         let world = World::new(seed);
         let steps = Arc::new(AtomicUsize::new(0));
         let (weak, counted) = (Arc::downgrade(&world), Arc::clone(&steps));
-        *world.engine.core.during_pin.lock().unwrap() = Some(Arc::new(move || {
+        world.engine.core.hooks.during_pin.set(move |()| {
             let step = counted.fetch_add(1, Ordering::Relaxed);
             // A reader starts again when something happened: let it finish.
             if step % 16 < 10
@@ -117,7 +117,7 @@ fn a_read_finds_one_state_whatever_happens_while_it_pins() {
                     world.act();
                 }
             }
-        }));
+        });
         let (engine, ks) = (&world.engine, &world.ks);
         let mut reader = engine.reader();
         let mut held = Vec::new();
@@ -195,7 +195,7 @@ fn a_read_finds_one_state_whatever_happens_while_it_pins() {
             assert_eq!(all(&mut snapshot.reader(), ks), then);
         }
         drop(reader);
-        *engine.core.during_pin.lock().unwrap() = None;
+        engine.core.hooks.during_pin.clear();
         assert!(steps.load(Ordering::Relaxed) > 300);
     }
 }
@@ -209,9 +209,9 @@ fn a_reader_pins_again_only_after_a_freeze_or_publication() {
     let steps = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&steps);
     ks.put(b"a", b"0").unwrap();
-    *engine.core.during_pin.lock().unwrap() = Some(Arc::new(move || {
+    engine.core.hooks.during_pin.set(move |()| {
         counted.fetch_add(1, Ordering::Relaxed);
-    }));
+    });
     let mut reader = engine.reader();
     let mut pinned_by = |value: &[u8]| {
         let before = steps.load(Ordering::Relaxed);
@@ -369,13 +369,13 @@ fn read_during_bulk_publication(snapshot: bool) {
     let ks = engine.keyspace("items").unwrap();
     let writer = engine.clone();
     let target = ks.clone();
-    *engine.core.during_pin.lock().unwrap() = Some(Arc::new(move || {
-        writer.core.during_pin.lock().unwrap().take();
+    engine.core.hooks.during_pin.set(move |()| {
+        writer.core.hooks.during_pin.clear();
         target.put(b"a", b"first").unwrap();
         let mut batch = WriteBatch::new();
         batch.put(&target, b"b", b"second");
         writer.write(&batch).unwrap();
-    }));
+    });
 
     let found = if snapshot {
         all(&mut engine.snapshot().reader(), &ks)

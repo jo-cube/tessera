@@ -11,12 +11,12 @@ fn waiting_store(dir: &Path) -> Engine {
     let e = Engine::start(core, &options, None, None).unwrap();
     e.checkpoint_to_with(dir, Some(b"empty")).unwrap();
     let pool = e.core.waves.as_ref();
-    *pool.before.lock().unwrap() = Some(Arc::new(|piece| {
+    pool.hooks.before.set(|piece| {
         if piece.kind == Kind::Gather {
             return Err(CompactionError::Stale);
         }
         Ok(())
-    }));
+    });
     let ks = e.ks();
     for i in (0..256u32).rev() {
         ks.put(&i.to_be_bytes(), &[i as u8; 512]).unwrap();

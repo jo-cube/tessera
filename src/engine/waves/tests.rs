@@ -125,12 +125,12 @@ fn concurrent_batches_and_deletes_match_maps_across_drops_and_failures() {
         if round == 3 {
             let attempts = Arc::new(AtomicUsize::new(0));
             let counter = attempts.clone();
-            *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+            pool.hooks.before.set(move |piece| {
                 if piece.kind == Kind::Flush && counter.fetch_add(1, Ordering::Relaxed) == 0 {
                     return Err(CompactionError::Stale);
                 }
                 Ok(())
-            }));
+            });
             spaces[1].put(b"retry", b"kept").unwrap();
             maps[1].insert(b"retry".to_vec(), b"kept".to_vec());
             assert!(matches!(e.flush(), Err(BackgroundError::Failed(_))));
@@ -138,7 +138,7 @@ fn concurrent_batches_and_deletes_match_maps_across_drops_and_failures() {
             assert_eq!(attempts.load(Ordering::Relaxed), 1);
             e.wait_for_compaction().unwrap();
             assert_eq!(attempts.load(Ordering::Relaxed), 2);
-            *pool.before.lock().unwrap() = None;
+            pool.hooks.before.clear();
         }
         if round % 3 == 2 {
             assert!(e.drop_keyspace("a").unwrap());
@@ -187,13 +187,13 @@ fn a_partial_gather_survives_drop_and_recreation_in_a_pinned_view() {
     let finished = ready.clone();
     let go = Mutex::new(go);
     let pool = e.core.waves.as_ref();
-    *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+    pool.hooks.before.set(move |piece| {
         if piece.kind == Kind::Gather && piece.index == 1 {
             ready.send(true).unwrap();
             go.lock().unwrap().recv().unwrap();
         }
         Ok(())
-    }));
+    });
     let snap = std::thread::scope(|scope| {
         let drain = scope.spawn(|| {
             let result = e.wait_for_compaction();
@@ -219,13 +219,13 @@ fn a_panicking_piece_stays_readable_and_reports_once_on_close() {
     let e = engine(2);
     let ks = e.keyspace("panic").unwrap();
     let pool = e.core.waves.as_ref();
-    *pool.before.lock().unwrap() = Some(Arc::new(|_| panic!("injected wave failure")));
+    pool.hooks.before.set(|_| panic!("injected wave failure"));
     ks.put(b"k", b"v").unwrap();
     assert!(matches!(e.flush(), Err(BackgroundError::Panicked(_))));
     assert_eq!(ks.get(b"k").unwrap().unwrap(), b"v");
     assert_eq!(pool.status().failures, 1);
     assert!(!pool.status().running);
-    *pool.before.lock().unwrap() = None;
+    pool.hooks.before.clear();
     ks.put(b"next", b"ok").unwrap();
     e.flush().unwrap();
     assert!(matches!(
@@ -248,7 +248,9 @@ fn a_table_whose_publication_panicked_is_published_by_the_next_attempt() {
         ks.put(&[i], &[1; 50]).unwrap();
     }
     // A put would resume the pool, so only the flush may meet the panic.
-    *pool.before_flush_publish.lock().unwrap() = Some(Box::new(|| panic!("injected")));
+    pool.hooks
+        .before_flush_publish
+        .once(|()| panic!("injected"));
     assert!(matches!(e.flush(), Err(BackgroundError::Panicked(_))));
     assert_eq!(ks.get(&[7]).unwrap().unwrap(), [1; 50]);
     ks.put(&[7], b"next").unwrap();
@@ -272,18 +274,18 @@ fn a_panic_after_a_publication_gives_nothing_back() {
                 ks.put(&[i], &[n]).unwrap();
             }
         };
-        let panic = || panic!("injected after a publication");
+        let panic = |()| panic!("injected after a publication");
         if fold {
             write(1);
             e.flush().unwrap();
             pool.tidy(&e.core);
             write(2);
             e.flush().unwrap();
-            *pool.after_fold_publish.lock().unwrap() = Some(Box::new(panic));
+            pool.hooks.after_fold_publish.once(panic);
             while pool.eager(&e.core).is_ok_and(|more| more) {}
         } else {
             write(2);
-            *e.core.after_flush_publish.lock().unwrap() = Some(Arc::new(panic));
+            e.core.hooks.after_flush_publish.once(panic);
             // The tables are gone. The failure may come too late for this call.
             let _ = e.flush();
         }
@@ -313,12 +315,12 @@ fn a_panic_with_the_scheduler_locked_answers_every_caller() {
         let pool = core.waves.as_ref();
         let (resume, go) = mpsc::channel::<()>();
         let go = Mutex::new(go);
-        *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+        pool.hooks.before.set(move |piece| {
             if piece.kind == kind {
                 let _ = go.lock().unwrap().recv();
             }
             Ok(())
-        }));
+        });
         for n in 0..if kind == Kind::Merge { 8 } else { 2 } {
             for i in (0..4).rev() {
                 ks.put(&[i], &[n]).unwrap();
@@ -349,7 +351,9 @@ fn a_panic_with_the_scheduler_locked_answers_every_caller() {
         if kind == Kind::Flush {
             wait_until(|| core.cohorts.waits.load(Ordering::SeqCst) > 0);
         }
-        *pool.under_lock.lock().unwrap() = Some(Box::new(|| panic!("injected under the lock")));
+        pool.hooks
+            .under_lock
+            .once(|()| panic!("injected under the lock"));
         drop(resume);
         assert_eq!(rx.recv_timeout(HANG_GUARD), Ok(ErrorKind::Background));
         waiting.join().unwrap();
@@ -395,12 +399,12 @@ fn a_writer_restarts_a_refused_flush_without_spending_a_sequence() {
     let pool = e.core.waves.as_ref();
     let attempts = Arc::new(AtomicUsize::new(0));
     let calls = attempts.clone();
-    *pool.before.lock().unwrap() = Some(Arc::new(move |_| {
+    pool.hooks.before.set(move |_| {
         if calls.fetch_add(1, Ordering::Relaxed) == 0 {
             return Err(CompactionError::Stale);
         }
         Ok(())
-    }));
+    });
     ks.put(b"k", b"v").unwrap();
     assert!(matches!(e.flush(), Err(BackgroundError::Failed(_))));
     assert_eq!(attempts.load(Ordering::Relaxed), 1);
@@ -451,13 +455,13 @@ fn shutdown_joins_a_claimed_piece_and_wakes_writers_before_it_finishes() {
             let (entered, here) = mpsc::channel();
             let (resume, go) = mpsc::channel();
             let go = Mutex::new(go);
-            *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+            pool.hooks.before.set(move |piece| {
                 if piece.kind == kind {
                     entered.send(()).unwrap();
                     go.lock().unwrap().recv().unwrap();
                 }
                 Ok(())
-            }));
+            });
             match kind {
                 Kind::Flush => {
                     for n in 0..2 {
@@ -787,10 +791,10 @@ fn a_disordered_start_joins_the_wave_while_appends_pack_directly() {
         let id = space.id();
         let core = e.core.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        *e.core.after_flush_publish.lock().unwrap() = Some(Arc::new(move || {
+        e.core.hooks.after_flush_publish.once(move |()| {
             let picture = core.waves.as_ref().picture(id).unwrap();
             tx.send(picture.waiting_rows() > 0).unwrap();
-        }));
+        });
         assert!(e.flush().unwrap().held_bytes > 0);
         assert_eq!(rx.recv().unwrap(), waiting);
     };
@@ -1234,12 +1238,12 @@ fn diagnostics_waiting_and_packed_files_account_for_their_storage_and_work() {
     let (resume, paused) = std::sync::mpsc::channel::<()>();
     let paused = Mutex::new(paused);
     let pool = e.core.waves.as_ref();
-    *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+    pool.hooks.before.set(move |piece| {
         if piece.kind == Kind::Gather {
             let _ = paused.lock().unwrap().recv();
         }
         Ok(())
-    }));
+    });
     let flush = e.flush().unwrap();
     let waiting = diagnostics::stripes(&e);
     assert_eq!(waiting[0].records, 64);
@@ -1250,7 +1254,7 @@ fn diagnostics_waiting_and_packed_files_account_for_their_storage_and_work() {
     assert!(r.get(&ks, &[1, 48]).unwrap().is_some());
     assert!(r.counters().filter_probes > 0);
     assert_eq!(r.counters().blocks_loaded, 1);
-    *pool.before.lock().unwrap() = None;
+    pool.hooks.before.clear();
     drop(resume);
     e.wait_for_compaction().unwrap();
     let stripes = diagnostics::stripes(&e);
@@ -1332,12 +1336,12 @@ fn a_sleeping_worker_keeps_the_time_for_a_busy_one() {
     let pool = e.core.waves.as_ref();
     let (resume, go) = std::sync::mpsc::channel::<()>();
     let go = Mutex::new(go);
-    *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+    pool.hooks.before.set(move |piece| {
         if piece.kind == Kind::Gather {
             let _ = go.lock().unwrap().recv();
         }
         Ok(())
-    }));
+    });
     for name in ["a", "b"] {
         let ks = e.keyspace(name).unwrap();
         for i in (0..4).rev() {
@@ -1518,13 +1522,13 @@ fn recovery_resumes_the_remaining_gather_and_fold_intervals() {
             }
         }
         let pool = e.core.waves.as_ref();
-        *pool.before.lock().unwrap() = Some(Arc::new(move |piece| {
+        pool.hooks.before.set(move |piece| {
             if piece.kind == kind && piece.index == 1 {
                 Err(CompactionError::Stale)
             } else {
                 Ok(())
             }
-        }));
+        });
         assert!(
             e.wait_for_compaction().is_err(),
             "{kind:?} needs a second interval"
@@ -1538,10 +1542,10 @@ fn recovery_resumes_the_remaining_gather_and_fold_intervals() {
         };
         let (core, seq) = checkpoint_round_trip(&e, &options, &scratch.0);
         let resumed = core.waves.as_ref();
-        *resumed.before.lock().unwrap() = Some(Arc::new(move |p| {
+        resumed.hooks.before.set(move |p| {
             assert!(p.kind != kind || p.index > 0, "repeated completed interval");
             Ok(())
-        }));
+        });
         let recovered = Engine::start(core, &options, None, None).unwrap();
         let space = recovered.ks();
         check(&mut recovered.reader(), &space, &model);
@@ -1598,20 +1602,20 @@ fn reopen_between_intervals(kind: Kind) {
         // Every interval of a job with more than two waits to be published.
         let (tx, built) = mpsc::channel();
         let settled = tx.clone();
-        *pool.before.lock().unwrap() = Some(Arc::new(|piece| {
+        pool.hooks.before.set(|piece| {
             // Reproduce directories with repeated cuts, including every
             // possible first publication of an empty interval.
             catalog::REPEAT_CUT.set(piece.index == 0 && piece.of > 2);
             PIECE.set(Some(piece));
             Ok(())
-        }));
-        *e.core.after_build.lock().unwrap() = Some(Arc::new(move || {
+        });
+        e.core.hooks.after_build.set(move |()| {
             let piece = PIECE.get().unwrap();
             let (publish, turn) = mpsc::channel::<()>();
             if piece.of > 2 && tx.send(Some((piece, publish))).is_ok() {
                 let _ = turn.recv();
             }
-        }));
+        });
         let keys = 2 + rng.below(2) as u8;
         few_large_keys(&e, kind, keys, rng.below(2) == 0, &mut model);
         let scratch = Scratch::new("intervals");
@@ -1696,12 +1700,12 @@ fn sorted_ingests_borrow_the_keys_and_extend_one_packed_stripe() {
             batch.put(&ks, &(turn * 256 + i).to_be_bytes(), &[42; 256]);
         }
         let building = e.clone();
-        *e.core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
+        e.core.hooks.after_ingest_build.once(move |()| {
             assert_eq!(
                 building.engine_stats().build_workspace_bytes,
                 crate::run::builder_workspace(crate::run::TARGET_BLOCK_COMPRESSED)
             );
-        }));
+        });
         e.write(&batch).unwrap();
         let picture = pool.picture(ks.id()).unwrap();
         assert_eq!(picture.depth(), 1);
@@ -1785,7 +1789,9 @@ fn a_panic_removing_a_space_signals_pool_failure_to_writers() {
     e.flush().unwrap();
     e.wait_for_compaction().unwrap();
     let pool = &e.core.waves;
-    *pool.under_lock.lock().unwrap() = Some(Box::new(|| panic!("injected during removal")));
+    pool.hooks
+        .under_lock
+        .once(|()| panic!("injected during removal"));
     std::thread::scope(|scope| {
         assert!(
             scope
@@ -1805,7 +1811,7 @@ fn a_broken_pool_refuses_ingest_before_numbering_or_publication() {
     let mut batch = WriteBatch::new();
     batch.put(&ks, b"k", b"v");
     let core = e.core.clone();
-    *e.core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
+    e.core.hooks.after_ingest_build.once(move |()| {
         // Catch publication in the interval between poisoning the pool
         // lock and telling the writers that the pool broke.
         std::thread::scope(|scope| {
@@ -1819,7 +1825,7 @@ fn a_broken_pool_refuses_ingest_before_numbering_or_publication() {
                     .is_err()
             );
         });
-    }));
+    });
     assert_eq!(e.ingest_sorted(&batch), Err(UpdateError::Worker));
     assert_eq!(e.core.current_seq(), 0);
     assert_eq!(ks.get(b"k").unwrap(), None);

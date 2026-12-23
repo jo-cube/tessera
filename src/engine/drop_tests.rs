@@ -145,7 +145,7 @@ fn a_drop_returns_while_a_compaction_build_is_paused() {
         release,
         calls: builds,
     } = pause_first();
-    *engine.core.after_build.lock().unwrap() = Some(hook);
+    engine.core.hooks.after_build.set(move |()| hook());
     let (doomed, kept) = fill_runs(&engine);
     let retired = retirements(&engine, doomed.id());
     let mut cached = engine.reader();
@@ -160,7 +160,7 @@ fn a_drop_returns_while_a_compaction_build_is_paused() {
         "the drop returned before the build"
     );
     assert_gone(&engine, &doomed, &mut cached);
-    *engine.core.after_build.lock().unwrap() = None;
+    engine.core.hooks.after_build.clear();
     release.wait();
     engine.wait_for_compaction().unwrap();
     let status = engine.background_status();
@@ -192,7 +192,7 @@ fn a_drop_returns_while_a_flush_build_is_paused() {
         release,
         ..
     } = pause_first();
-    *engine.core.before_flush_build.lock().unwrap() = Some(hook);
+    engine.core.hooks.before_flush_build.once(move |()| hook());
     std::thread::scope(|scope| {
         let flush = scope.spawn(|| engine.flush());
         paused.wait();
