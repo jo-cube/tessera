@@ -50,18 +50,14 @@ out=$root/target/bench/$(date +%Y-%m-%d)-$sha${TESSERA_BENCH_SCALE:+-scale$TESSE
 out=${TESSERA_BENCH_OUT:-$out}
 [ -z "${TESSERA_BENCH_OUT:-}" ] || [ ! -e "$out" ] || { echo "$out already exists" >&2; exit 1; }
 mkdir -p "$out"
-# A Tessera-only selection needs no RAM disk or privileged volume setup,
-# except stream_state and view, whose engines checkpoint into the RAM disk.
 engine_filter=
-case_filter=
 previous=
 for arg in "$@"; do
   if [[ "$previous" == --engine ]]; then engine_filter=$arg; fi
-  if [[ "$previous" == --case ]]; then case_filter=$arg; fi
   previous=$arg
 done
 disk_gib=0
-if [[ "$engine_filter" == tessera && ",$case_filter," != *,stream_state,* && ",$case_filter," != *,view,* ]]; then
+if [[ "$engine_filter" == tessera ]]; then
   export TESSERA_BENCH_NO_DISK=1
 else
   unset TESSERA_BENCH_NO_DISK

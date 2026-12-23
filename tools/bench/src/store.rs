@@ -1,6 +1,5 @@
 //! One interface over Tessera and the RocksDB adapter in native.cc.
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::path::Path;
 use tessera::diagnostics::{EngineDiagnostics, ReaderDiagnostics};
 use tessera::{Compression, Engine, Keyspace, Options, WriteBatch};
 
@@ -218,13 +217,6 @@ impl Store {
         let ks = engine.keyspace("bench").unwrap();
         Self::T(engine, ks)
     }
-    /// Opens Tessera in `dir`, recovering its latest checkpoint if it has
-    /// one, with `keyspace` as the store's keyspace.
-    pub fn tessera_at(dir: &Path, keyspace: &str) -> Self {
-        let engine = Engine::open(dir, Self::tessera_options()).unwrap();
-        let ks = engine.keyspace(keyspace).unwrap();
-        Self::T(engine, ks)
-    }
     pub fn engine(&self) -> Option<&Engine> {
         if let Self::T(e, _) = self {
             Some(e)
@@ -375,22 +367,10 @@ impl Store {
             }
         }
     }
-    pub fn scan<F: FnMut(&[u8], &[u8])>(&self, prefix: &[u8], r: &mut Reader, f: F) {
-        self.scan_opened(prefix, r, || (), f)
-    }
-    /// [`scan`](Self::scan), calling `opened` once Tessera's scan holds its
-    /// view, before the first record.
-    pub fn scan_opened<F: FnMut(&[u8], &[u8])>(
-        &self,
-        prefix: &[u8],
-        r: &mut Reader,
-        opened: impl FnOnce(),
-        mut f: F,
-    ) {
+    pub fn scan<F: FnMut(&[u8], &[u8])>(&self, prefix: &[u8], r: &mut Reader, mut f: F) {
         match self {
             Self::T(_, ks) => {
                 let mut scan = r.t.as_mut().unwrap().prefix(ks, prefix);
-                opened();
                 while let Some((k, v)) = scan.next().unwrap() {
                     f(k, v)
                 }

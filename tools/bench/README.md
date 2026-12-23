@@ -2,7 +2,7 @@
 
 This macOS-specific tool compares Tessera with RocksDB using APFS RAM disks,
 Mach memory counters, Homebrew libraries and a C++ adapter. It measures load,
-updates, point reads, multi-get, scans, mixed reader/writer work and sorted
+updates, point reads, multi-get, scans, reader and writer scaling and sorted
 bulk loading. It also checks sampled reads and scans against an input oracle.
 
 ## Build and run
@@ -30,14 +30,9 @@ tools/bench/run.sh --dataset B --engine tessera,r-small --case update
 TESSERA_BENCH_SCALE=32 tools/bench/run.sh --engine tessera
 ```
 
-Cases are `load,update,reads,scan,mixed,bulk` (default selection), plus
-`update_heavy`, `reader_scale`, `writer_scale`, `zipf`, `scan_write`,
-`stream_state`, `view`, `items` and `items_levels` when named via `--case`. Datasets
-are `A`, `B` (default) and `C` (small records, via `--dataset A,B,C`). Read
-cases (`reads`, `scan`, `mixed`, `reader_scale`, `zipf`) prepare the load and
-updated state first; `writer_scale` opens a fresh store per configuration.
-Tessera-only selections skip RAM-disk setup unless they include
-`stream_state` or `view`. Each child process has a
+Cases are `load,update,reads,scan,bulk` (default) and `reader_scale,writer_scale,zipf,items`
+by request. Read cases load and update first. Datasets are `A,B` by default,
+plus `C` for small records. Tessera runs in memory. Each child process has a
 300-second deadline and a memory guard of 8 GiB RSS plus used RAM-disk bytes
 for the regular suite.
 
@@ -256,13 +251,7 @@ deletes, a 220k-key point-read set with 10% misses, multi-get batches of
 batches: Tessera writes each as one `WriteBatch`, which it builds into runs
 outside its lock, and RocksDB ingests each as an SST file. Four-thread point
 reads and random multi-get cycle through the query set in 1.5 s windows,
-starting after all readers warm up. Mixed work reports p99 and maximum
-writer batch latency and offers
-writes at 70% of Tessera's update rate (or the selected engine's rate when
-Tessera is absent). Set `TESSERA_BENCH_MIXED_RATE` to a common rate in
-records per second when comparing builds at the same writer load. Write
-amplification includes maintenance drains. `r-large`
-skips bulk and mixed. Load and update report batch latency separately from
+starting after all readers warm up. Write amplification includes drains. Load and update report batch latency separately from
 the maintenance drain.
 
 The regular Tessera drain flushes active tables and waits for runnable
@@ -281,14 +270,6 @@ describes a sample and `peak_waiting_rows` records a high-water mark.
 
 Additional selectable cases:
 
-- `update_heavy`: three shuffled passes over every loaded key in 256-record
-  batches, without drains between passes. Prepared updates are used where
-  available on the first and third pass, original values on the second.
-  Reports write-window and drain-inclusive timing, CPU per record, stored
-  write amplification and exact compaction bytes, writer memory and flush
-  waits, and live heap sampled every 10 ms through the drain and quiet wait.
-  Quiet rows include final heap, stored bytes and physical footprint;
-  `update_heavy_settled` includes quiet maintenance in write amplification.
 - `reader_scale`: 1, 2, 4, 8 reader threads (plus `maxt` at available
   parallelism when larger), measuring latest-state `Reader` and (on Tessera)
   `Snapshot` readers over uniform and scrambled Zipfian (θ = 0.99) lookups,
@@ -302,15 +283,8 @@ Additional selectable cases:
   `Engine::write`; `TESSERA_BENCH_WRITER_THREADS` (such as `1,2,3,4`) sets the
   writer counts; `TESSERA_BENCH_WRITER_RECORDS` (one count, or `case=count`
   entries) stops each case at a fixed record count instead of after 1.5 s.
-- `scan_write` (`--engine tessera` only): 1 and 4 writer threads with as
-  many prefix-scan threads, for 1.5 s on a fresh store holding the scan
-  groups, whose keyspace is hashed by whole key so every scan covers every
-  partition. Writers overwrite single records; every scan must return its
-  whole group. Reports `write_ops_s`, `scan_ops_s` and both latencies.
-  `TESSERA_BENCH_SCAN_RATE` paces each scanner to that many scans per second.
-- `items` (alone, with one `--dataset` that only labels the rows): item to
-  location scans. Set both `TESSERA_BENCH_ITEMS_MT` and
-  `TESSERA_BENCH_ITEMS_SETTINGS` to stop after settled reads. This runs
+- `items` runs in its own child, once per engine under the first dataset
+  label, even when selected with other cases. It runs
   point gets, all-item scans and each size bin at one and four threads,
   reporting decoded blocks per operation and shared cache probes on Tessera.
   `TESSERA_BENCH_ITEMS` items (default 8,192, divided by
@@ -318,125 +292,15 @@ Additional selectable cases:
   `<item:8 hex>/<location:8 hex>` with 19-byte values. Every record is
   generated from its item and index, so no input is held in memory. The load
   writes items in shuffled order, each item's records together, in 256-record
-  batches, then drains; on Tessera it reports stored MiB and the held bytes
-  beside them (filters, index heads, segment metadata). Scans of `<item>/` for
-  items of 100–110, 495–505 and 1,990–2,000 records report latency and, on
-  Tessera, blocks and decoded
-  bytes per scan, decoded per returned byte, and runs decoded and blocks per
-  stripe (block observer, outside the timed scans). Stored item ids are even;
-  `miss_in` scans an absent odd id inside the key range and `miss_out` one
-  above every key. Then one writer rewrites random whole items in phases:
-  alone, beside a closed-loop scanner that keeps its `Reader` (`scan_hold`),
-  beside one that drops it after every scan (`scan_release`, Tessera only),
-  and alone again. Each phase writes a fixed amount, half the loaded records
-  (`phase_records`), in a sequence of items fixed per phase, and the scanner
-  runs until the writer is done: a faster writer finishes sooner but leaves
-  no more behind for the next phase, and scans compare at equal write
-  progress. The scanner cycles through the bins and `miss_out`. Rows
-  report writer records/s, scan rate and latency per bin, and on Tessera
-  blocks per scan per bin, and the frozen
-  tables and waiting files sampled before every eighth scan, plus each
-  phase's lock acquisitions and waits, writer waits and flushes.
-  `TESSERA_BENCH_ITEM_RULE=hashed|until|filter` selects `WholeKey` with no
-  prefix filter (default), `Segments { delim: b'/', count: 1 }` routing with
-  the matching prefix filter (`until`), or `WholeKey` routing with the prefix
-  filter only (`filter`). `TESSERA_BENCH_ITEM_MODES` lists
-  the writer phases instead, in order; besides the above, on Tessera only:
-  `snap_hold` and `snap_release`, scanners of the `miss_out` prefix only (a
-  snapshot without block decodes), and `pin<ms>` (`pin` is `pin20`), which
-  holds an engine snapshot replaced every `<ms>` milliseconds and reports
-  the bytes writes copied while each was held (`pin0` replaces it
-  continuously and reports nothing). Every phase counts writer
-  batches and those that ran while the scanner or pinner held a view
-  (`viewed_batches`, a lower bound; `viewed_batches_hi`, an upper one).
-  `TESSERA_BENCH_ITEM_SAMPLE` sets the scanner's sampling interval (default
-  8). Set it to 0 to skip the engine locks taken by sampling.
-- `items_levels` runs alone with `--engine tessera` and one dataset label.
-  It measures scans of item and item/location prefixes. Select the prefix
-  filter with `TESSERA_BENCH_ITEM_RULE=none|segments1|segments2|upto2`
-  (default `segments2`).
+  batches, then drains. Choose `TESSERA_BENCH_ITEM_RULE=hashed` (default),
+  `until` (route and filter by the first slash) or `filter` (filter only).
+
 - `zipf`: scrambled Zipfian (θ = 0.99) point gets (1 and 4 threads, 10%
   misses) and 4-thread read/update mixes at 95/5 and 50/50 read/write ratios
   with live and post-drain oracle checks. Each mix runs 16 operations per
   live key, shared by the threads, rather than a fixed time, so faster code
   leaves no more writes for the next mix.
-- `stream_state` (`--dataset C --engine tessera` only): stream-processing
-  state with checkpoints, a simulated crash, reopen and replay. Each
-  configuration runs in its own child on a fresh `Engine::open` directory on
-  the RAM disk, removed afterwards. The load writes every record into the
-  `state` keyspace (shuffled, 256 per batch), drains and commits a checkpoint
-  at offset 0. The steady phase runs one event per record: a scrambled
-  Zipfian (θ = 0.99) key, partitioned by key hash over T threads that each
-  process their events in offset order. An event gets `state[k]`, adds one to
-  `c` and a delta to `s` in its JSON, gets `win-<w>[k]` (16 bytes: count,
-  sum) and writes both in one batch. Eight tumbling windows span the events;
-  at each boundary all threads stop, one scans window `w - 2` in full,
-  checks its summed counts and drops it. Checkpoints are aligned at the same
-  kind of barrier and carry the global offset and each partition's position
-  as metadata. Their cadence is counted in memtable charge (one plus key,
-  value and `ENTRY_OVERHEAD` per put): `never`, `1x` or `8th` of
-  `memtable_size`. The crash drops the engine half an interval after the last
-  checkpoint that leaves room for one (`never`, or no interval fitting: one
-  checkpoint after the last event, crash at once), after an in-memory drain.
-  The reopen reads the offsets from `metadata()`, replays to the crash point
-  and checks 20k sampled `state` values exactly, every window's summed counts
-  and sums, and that dropped windows are gone. Event keys, deltas, partitions,
-  the checkpoint schedule and the oracle are generated before the engine
-  opens and before timing. Rows are `stream_state_t<T>_<cadence>`;
-  `TESSERA_BENCH_SS_THREADS` and `TESSERA_BENCH_SS_CADENCE` (comma lists)
-  select the matrix, by default T = 4 at all three cadences. Rows report
-  event rate, CPU and latency, shared and exclusive state-lock
-  acquisitions and the time from entry until each held the lock (two clock
-  reads per acquisition), write groups, writer waits by cause, write amplification and flush and compaction bytes per
-  logical byte (at the crash point and after the drain), stored bytes,
-  memtable charge, peak live heap during events and during checkpoints,
-  checkpoint bytes, runs, CPU and stall, per closed window scan time, drop
-  latency, stall, stored bytes and heap, and reopen wall, CPU, peak heap,
-  time to first get, replay time, oracle result and point gets per second
-  on the reopened state for 1.5 s. `checkpoints-<row>.csv` lists every
-  checkpoint.
-- `view` (`--dataset A` or `B`, `--engine tessera` only): a materialized
-  view with readers beside the writers, on the same checkpoint, crash and
-  replay harness as `stream_state`. Keyspaces are `rows` (key to latest
-  record), `index` (a one-byte bucket, the hash of the value mod 64, then
-  the key, to an empty value) and `agg` (8-byte group to 24 bytes: live
-  count, sum of value lengths, last offset). An event upserts or deletes
-  one key: it gets the old row and the group's aggregate, then writes the
-  row, the index delta (only when the bucket changes) and the aggregate in
-  one batch. Writers own the groups that hash to their partition. The
-  rebuild writes every record once in a shuffled order, 64 per batch with
-  an in-batch aggregate overlay, so its old-row gets miss; it checkpoints
-  at the selected cadence (except in the last half interval), drains and
-  commits a checkpoint at offset 0. The steady phase runs one event per
-  record in its own batch: scrambled Zipfian (θ = 0.99) keys, 2% deletes,
-  otherwise the key's other prepared value where it has one. Readers run
-  through the whole steady phase, checkpoints included, each with its own
-  `Reader`: 80% `rows` gets (scrambled Zipfian with its own seed, 10%
-  misses), 15% `agg` gets (uniform groups) and 5% `index` prefix scans of
-  a bucket and group, capped at 100 entries. Reader latency is reported
-  separately for operations that overlap a checkpoint. The oracle checks
-  20k sampled `rows` keys, 200 sampled index scans against the expected
-  rows and up to 2,000 group aggregates exactly, and the offsets in
-  `metadata()`. Events, queries, partitions, the schedules and the oracle
-  are generated before the engine opens. Rows are
-  `view_w<W>r<R>_<cadence>`; `TESSERA_BENCH_VIEW_THREADS` (writers x
-  readers, for example `1x4,4x4`) and `TESSERA_BENCH_VIEW_CADENCE` select
-  the matrix, by default `1x4` at all three cadences. Set
-  `TESSERA_BENCH_VIEW_READ_RATE` to a positive total reads/s across the
-  readers to pace them on a fixed schedule with one millisecond of
-  lookahead; older slots are discarded after stalls. Unset means
-  closed-loop. Pacing sleeps for at least one millisecond; get CPU
-  excludes CPU spent in those waits, and total reader CPU includes it. Beyond the
-  `stream_state` event, checkpoint and recovery rows, it reports rebuild
-  wall time, CPU, write amplification and checkpoints, reader operations
-  per second and thread CPU per read, state-lock acquisitions and waits
-  per read (counted over writers and readers together), get and scan p99
-  inside and outside checkpoints, decoded bytes per reader get and scan, and reads per second
-  on the reopened view for 1.5 s. Event CPU excludes the readers' thread
-  CPU.
-
-Tessera uses default options and, outside `stream_state` and `view`, one keyspace,
-and reads through one `Reader` per thread. RocksDB disables WAL and syncs, uses four
+Tessera uses one keyspace per store and reads through one `Reader` per thread. RocksDB disables WAL and syncs, uses four
 background jobs, dynamic compaction targets, two 64 MiB write buffers,
 LZ4 above the bottom, Zstandard at the bottom, 16 KiB blocks and Bloom filters.
 `r-small` has a 128 MiB block cache; `r-large` uses 1.25 times the raw dataset.
@@ -458,7 +322,7 @@ same process.
 ## Configuration
 
 `TESSERA_BENCH_SCALE` divides dataset sizes; `TESSERA_BENCH_DISK_GIB` sets
-RAM-disk capacity, including for `stream_state` and `view`.
+RAM-disk capacity.
 `TESSERA_BENCH_BACKGROUND_THREADS` sets the worker count for both
 Tessera runners. Set `Options::memtable_size` in MiB with
 `TESSERA_BENCH_MEMTABLE_MIB` for regular cases and
@@ -470,6 +334,4 @@ value on both sides of a comparison.
 `TESSERA_BENCH_BLOCK_CACHE_MIB` sets `Options::block_cache_size` in MiB
 (default zero) for Tessera stores and Tessera replay.
 `TESSERA_BENCH_RECORD_CACHE_MIB` sets `Options::record_cache_size` in MiB for regular cases
-(unset: 0, no cache); `stream_state` and `view` rows then report the
-cache's hit rate over the steady phase (`record_cache_hit_pct`) and its
-charged MiB at the end of it (`record_cache_mib`).
+(default off).
