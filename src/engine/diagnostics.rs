@@ -140,8 +140,6 @@ pub struct StripeMemory {
     pub frames: usize,
     /// Shared dictionary bytes, counted once at their first referenced stripe.
     pub dictionaries: usize,
-    /// Reserved; zero for runs with shared dictionaries.
-    pub segment_table: usize,
     /// Block index entries, keys and rebuilt restart heads.
     pub index: usize,
     /// Whole-key Bloom filters.
@@ -239,8 +237,6 @@ pub fn stripes(engine: &Engine) -> Vec<StripeMemory> {
                 stripe.records += m.records;
                 stripe.raw += m.raw;
                 stripe.frames += m.frames;
-                stripe.dictionaries += m.dictionaries;
-                stripe.segment_table += m.segment_table;
                 stripe.index += m.index;
                 stripe.filters += m.filters;
                 stripe.prefix_filters += m.prefix_filters;
@@ -362,7 +358,7 @@ pub fn streaming_shape(engine: &Engine) -> StreamingShape {
 
 pub use crate::run::SegmentSample;
 /// Every `every`-th physical Zstandard run in the oldest packed stripes,
-/// decoded, with its dictionary and an estimated block-size hint.
+/// decoded, with its dictionary.
 pub fn bottom_segments(engine: &Engine, every: usize) -> Vec<SegmentSample> {
     let pictures = engine.core.waves.pictures();
     let stripes = aligned_stripes(&pictures);
@@ -441,8 +437,6 @@ pub struct Maintenance {
     pub record_cache_hits: u64,
     /// Record cache lookups that missed.
     pub record_cache_misses: u64,
-    /// Bytes charged to the record cache.
-    pub record_cache_bytes: usize,
 }
 /// Read counters without acquiring the engine state lock.
 pub fn maintenance(engine: &Engine) -> Maintenance {
@@ -469,7 +463,6 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
         dictionary_adoptions: p.dictionary_adoptions.load(Relaxed),
         record_cache_hits: hits,
         record_cache_misses: misses,
-        record_cache_bytes: records.map_or(0, |records| records.charged()),
     }
 }
 
@@ -487,18 +480,6 @@ pub fn take_peak_waiting_rows(engine: &Engine) -> usize {
 /// charge and returns it.
 pub fn take_peak_build_workspace(engine: &Engine) -> usize {
     engine.core.chunks.ledger().take_workspace_peak()
-}
-
-/// Maximum number of waiting rows across keyspaces.
-pub fn max_waiting_rows(engine: &Engine) -> usize {
-    engine
-        .core
-        .waves
-        .pictures()
-        .values()
-        .map(|p| p.waiting_rows())
-        .max()
-        .unwrap_or(0)
 }
 
 /// Drains the pool and advances final fold deadlines once. Returns whether
@@ -675,27 +656,6 @@ pub fn directory_generations(engine: &Engine) -> Vec<(u32, u64)> {
             )
         })
         .collect()
-}
-
-/// The record cache's actual randomized hash of a stored key, for policy replay.
-/// Returns `None` when the record cache is disabled.
-pub fn record_hash(engine: &Engine, keyspace: u32, key: &[u8]) -> Option<u64> {
-    let mut stored = super::KeyPrefix::new(keyspace).as_bytes().to_vec();
-    stored.extend_from_slice(key);
-    engine.core.records.as_ref().map(|r| r.hash(&stored))
-}
-
-/// Empties the block cache, if enabled, so that a replay starts cold.
-pub fn clear_block_cache(engine: &Engine) {
-    if let Some(blocks) = &engine.core.blocks {
-        blocks.shed(usize::MAX);
-    }
-}
-
-/// Returns and resets `(prefix_hashes, records_visited)` computed while
-/// building runs (excluding checkpoint validation).
-pub fn take_prefix_hashes_built() -> (u64, u64) {
-    crate::run::take_prefix_hashes_built()
 }
 
 #[cfg(test)]

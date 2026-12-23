@@ -115,27 +115,11 @@ pub use observer::with_block_observer;
 pub struct SegmentSample {
     /// The shared dictionary bytes, empty if the run uses no dictionary.
     pub dictionary: Vec<u8>,
-    /// Raw length predicted from the first stored block at the default target.
-    pub hint: usize,
     /// Decoded blocks, in order.
     pub blocks: Vec<Vec<u8>>,
     /// Magicless Zstandard frames in the same order as the decoded blocks,
     /// with the headers their stored payloads imply.
     pub frames: Vec<Vec<u8>>,
-    /// Dictionary-free payload of the first block, with implied headers stripped.
-    pub probe: Vec<u8>,
-}
-
-/// Observed first-block ratio and an independent dictionary-free comparison.
-fn segment_observation(blocks: &[Vec<u8>], frames: &[Vec<u8>]) -> (usize, Vec<u8>) {
-    let raw = &blocks[0];
-    let hint = crate::run::TARGET_BLOCK_COMPRESSED.saturating_mul(raw.len())
-        / (frames[0].len() + frame::HEADER_LEN);
-    let mut encoder = crate::run::codec::Compressor::new(Codec::Zstd);
-    encoder.begin_segment(raw.len());
-    let mut comparison = Vec::new();
-    encoder.compress(raw, &mut comparison);
-    (hint.clamp(1, crate::run::RAW_BLOCK_CAP), comparison)
 }
 
 /// Stored bytes of one run by component, and its raw block bytes.
@@ -144,8 +128,6 @@ pub(crate) struct RunMemory {
     pub records: usize,
     pub raw: usize,
     pub frames: usize,
-    pub dictionaries: usize,
-    pub segment_table: usize,
     pub index: usize,
     pub filters: usize,
     pub prefix_filters: usize,
@@ -159,7 +141,7 @@ impl Run {
         self.raw_block_bytes() as usize
     }
 
-    /// Raw blocks, dictionary and estimated block-size hint for each
+    /// Raw blocks, frames and dictionary for each
     /// Zstandard run that `keep` accepts.
     pub(crate) fn segment_samples(
         &self,
@@ -191,13 +173,10 @@ impl Run {
             .expect(VALIDATED);
             frames.push(rebuilt);
         }
-        let (hint, probe) = segment_observation(&blocks, &frames);
         out.push(SegmentSample {
             dictionary: first.dictionary.map_or_else(Vec::new, |d| d.bytes.to_vec()),
-            hint,
             blocks,
             frames,
-            probe,
         });
     }
 
@@ -206,8 +185,6 @@ impl Run {
             records: self.len(),
             raw: self.raw_len(),
             frames: self.frame_bytes(),
-            dictionaries: 0,
-            segment_table: 0,
             index: self.index_bytes(),
             filters: self.filter_bytes(),
             prefix_filters: self.prefix_filter_bytes(),

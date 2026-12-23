@@ -18,7 +18,9 @@ scan against an independent value oracle.
 
 CSV rows report work by destination, stored bytes by component, blocks
 and records by stripe, decoded bytes per get, blocks per scan, write
-amplification and writer waits. [wave_state](../docs/guide.md#checking-a-wave-catalog)
+amplification and writer waits. Divide the `build` row’s encoded blocks and raw
+bytes compressed by its live keys for work per key before settling. Reused
+blocks are separate. [wave_state](../docs/guide.md#checking-a-wave-catalog)
 reports drain and tidy flags, frozen tables, waiting files, maximum packed
 depth, pending folds and cumulative cache hits and misses. The `stripe`
 rows label waiting data `waiting`. Packed positions start at 1 with the

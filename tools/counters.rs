@@ -7,7 +7,7 @@
 //! `counters [--variant LABEL] [--settle] [--scale SHIFT]
 //! [--write-only] [--memtable VALUE_LEN]
 //! [--memtable-key KEY_LEN] [--worst] [--read-shapes] [--keyspaces N]
-//! [--shared-writes] [SCENARIO...]`
+//! [--tree] [--shared-writes] [SCENARIO...]`
 //!
 //! `--shared-writes` prints only the writes one operation makes, on an idle
 //! engine, to memory other threads share: engine-wide, per partition and
@@ -211,32 +211,42 @@ fn stripe_label(stripe: usize, depth: usize) -> String {
     }
 }
 
-fn emit_per_record(name: &str, variant: &str, stripes: &[diagnostics::StripeMemory]) {
+fn emit_stripes(engine: &Engine, name: &str, variant: &str) -> usize {
+    let stripes = diagnostics::stripes(engine);
+    let depth = stripes.len() - 1;
     let mut records = 0usize;
-    let (
-        mut raw,
-        mut frames,
-        mut dicts,
-        mut seg_table,
-        mut index,
-        mut filters,
-        mut footer,
-        mut phys,
-    ) = (
-        0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize,
-    );
-    for m in stripes {
+    let mut raw = 0;
+    let mut frames = 0;
+    let mut dicts = 0;
+    let mut index = 0;
+    let mut filters = 0;
+    let mut footer = 0;
+    let mut phys = 0;
+    for (stripe, m) in stripes.iter().enumerate() {
+        println!(
+            "stripe,{name},{variant},{},{},{},{},{},{},{},{},{},{},{}",
+            stripe_label(stripe, depth),
+            m.runs,
+            m.records,
+            m.raw,
+            m.frames,
+            m.dictionaries,
+            m.index,
+            m.filters + m.prefix_filters,
+            m.footer,
+            m.physical,
+            m.blocks
+        );
         records += m.records;
         raw += m.raw;
         frames += m.frames;
         dicts += m.dictionaries;
-        seg_table += m.segment_table;
         index += m.index;
         filters += m.filters + m.prefix_filters;
         footer += m.footer;
         phys += m.physical;
     }
-    let stored = frames + dicts + seg_table + index + filters + footer;
+    let stored = frames + dicts + index + filters + footer;
     let total = stored + phys;
     let per = |n: usize| {
         if records == 0 {
@@ -246,18 +256,18 @@ fn emit_per_record(name: &str, variant: &str, stripes: &[diagnostics::StripeMemo
         }
     };
     println!(
-        "per_record,{name},{variant},{records},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}",
+        "per_record,{name},{variant},{records},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}",
         per(raw),
         per(stored),
         per(frames),
         per(dicts),
-        per(seg_table),
         per(index),
         per(filters),
         per(footer),
         per(phys),
         per(total),
     );
+    depth
 }
 
 /// Point and scan work per operation: hits and misses on spread keys, then
@@ -314,7 +324,6 @@ fn probe_reads(
     let waiting = stripes[0];
     let waiting_bytes = waiting.frames
         + waiting.dictionaries
-        + waiting.segment_table
         + waiting.index
         + waiting.filters
         + waiting.prefix_filters
@@ -332,7 +341,7 @@ fn probe_reads(
         stats.max_overlap + stats.frozen_tables + 1,
         per(seek_blocks, SEEKS),
         per(scan_blocks, SEEKS),
-        diagnostics::max_waiting_rows(engine),
+        stats.max_waiting_rows,
         waiting.runs,
         stats.run_bytes,
         waiting_bytes,
@@ -699,6 +708,10 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
     }
     let stats = engine.engine_stats();
     assert_eq!(stats.build.raw_bytes_ingested, ingested);
+    println!(
+        "build,{name},{variant},{records},{},{},{}",
+        stats.build.blocks_compressed, stats.build.raw_bytes_compressed, stats.build.blocks_reused
+    );
     let background = engine.background_status();
     assert_eq!(background.failures, 0);
     assert!(background.panic.is_none());
@@ -716,26 +729,7 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
             );
         }
     }
-    let stripes = diagnostics::stripes(&engine);
-    let depth = stripes.len() - 1;
-    for (stripe, m) in stripes.iter().enumerate() {
-        println!(
-            "stripe,{name},{variant},{},{},{},{},{},{},{},{},{},{},{},{}",
-            stripe_label(stripe, depth),
-            m.runs,
-            m.records,
-            m.raw,
-            m.frames,
-            m.dictionaries,
-            m.segment_table,
-            m.index,
-            m.filters,
-            m.footer,
-            m.physical,
-            m.blocks
-        );
-    }
-    emit_per_record(name, variant, &stripes);
+    let depth = emit_stripes(&engine, name, variant);
     let flush_raw = work[0].raw_out;
     let raw: u64 = work.iter().map(|w| w.raw_out).sum();
     let stored: u64 = work.iter().map(|w| w.stored).sum();
@@ -795,27 +789,8 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
                 assert!(scan.next().unwrap().is_some());
             }
         }
-        let stripes = diagnostics::stripes(&engine);
-        let depth = stripes.len() - 1;
-        for (stripe, m) in stripes.iter().enumerate() {
-            println!(
-                "stripe,{name},{variant}+settled,{},{},{},{},{},{},{},{},{},{},{},{}",
-                stripe_label(stripe, depth),
-                m.runs,
-                m.records,
-                m.raw,
-                m.frames,
-                m.dictionaries,
-                m.segment_table,
-                m.index,
-                m.filters,
-                m.footer,
-                m.physical,
-                m.blocks
-            );
-        }
         wave_state(&engine, name, variant, "settled");
-        emit_per_record(name, &format!("{variant}+settled"), &stripes);
+        emit_stripes(&engine, name, &format!("{variant}+settled"));
         println!(
             "settled,{name},{variant},{},{},{:.1},{:.3}",
             engine.engine_stats().run_bytes,
@@ -964,15 +939,8 @@ fn tree() {
             ks.put(k, v).unwrap();
         }
         emit(shape, "overwrite", 50_000);
-        assert_eq!(diagnostics::max_waiting_rows(&engine), 0);
+        assert_eq!(engine.engine_stats().max_waiting_rows, 0);
     }
-}
-
-fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--tree") {
-        return tree();
-    }
-    entry();
 }
 
 /// The mean shared-memory writes of each kind of operation, on this thread,
@@ -1042,7 +1010,7 @@ fn shared_writes() {
     });
 }
 
-fn entry() {
+fn main() {
     let mut variant = String::from("default");
     let mut settle = false;
     let mut threads = 1;
@@ -1068,6 +1036,7 @@ fn entry() {
             "--write-only" => flags.write_only = true,
             "--worst" => flags.worst = true,
             "--read-shapes" => flags.read_shapes = true,
+            "--tree" => return tree(),
             "--shared-writes" => {
                 shared_writes();
                 return;
@@ -1152,15 +1121,22 @@ fn entry() {
         memtable_overhead(memtable_key, len);
         return;
     }
+    for name in &names {
+        assert!(
+            scenarios.iter().any(|s| s.name == name),
+            "unknown scenario {name}"
+        );
+    }
     println!(
         "wave_state,scenario,variant,phase,drained,tidy,frozen_tables,waiting_files,max_stripes,pending_folds,record_hits,record_misses,block_hits,block_misses"
     );
+    println!("build,scenario,variant,live_keys,blocks_encoded,raw_bytes_compressed,blocks_reused");
     println!("work,scenario,variant,destination,raw_in,raw_out,stored");
     println!(
-        "stripe,scenario,variant,stripe,runs,records,raw,frames,dictionaries,segment_table,index,filters,footer,physical,blocks"
+        "stripe,scenario,variant,stripe,runs,records,raw,frames,dictionaries,index,filters,footer,physical,blocks"
     );
     println!(
-        "per_record,scenario,variant,records,raw_per_rec,stored_per_rec,frames_per_rec,dicts_per_rec,seg_table_per_rec,index_per_rec,filters_per_rec,footer_per_rec,physical_per_rec,total_per_rec"
+        "per_record,scenario,variant,records,raw_per_rec,stored_per_rec,frames_per_rec,dicts_per_rec,index_per_rec,filters_per_rec,footer_per_rec,physical_per_rec,total_per_rec"
     );
     println!(
         "reads,scenario,variant,run_bytes,held_bytes,hit_decoded_per_get,miss_decoded_per_get,blocks_per_100_record_scan,stored_wa,raw_wa,flushes,runs,packed_slots,load_seconds,total_seconds"

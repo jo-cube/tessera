@@ -365,7 +365,7 @@ pub(crate) fn validate(
     let mut last = vec![None::<Meta>; stream.sources.len()];
     let mut previous = Vec::new();
     let mut weight = 0;
-    let mut changes = rule.and_then(PrefixChanges::for_validation);
+    let mut changes = rule.and_then(PrefixChanges::new);
     for row in 0..stream.n {
         let key = pos.head().0;
         if row.is_multiple_of(keys::INTERVAL) && stream.fence(row / keys::INTERVAL) != (key, weight)

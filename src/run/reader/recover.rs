@@ -247,8 +247,7 @@ pub(super) fn validate(
     // Equality with the next block's first key is legal only for a key
     // spanning both blocks. Remember whether the separator was exact.
     let mut exact_separator = false;
-    let mut prefix_changes =
-        prefix_filter.and_then(|(_, rule, _)| PrefixChanges::for_validation(rule));
+    let mut prefix_changes = prefix_filter.and_then(|(_, rule, _)| PrefixChanges::new(rule));
     for block in 0..view.table.len() {
         let frame = view.frame(block)?;
         sizes.largest_block = sizes.largest_block.max(frame.decoded_len);

@@ -193,18 +193,12 @@ impl<'d> Compressor<'d> {
         (Layout { single, keys }, start)
     }
 
-    /// Diagnostics and format fixtures need an owned payload.
-    #[cfg(any(test, feature = "diagnostics"))]
+    /// Format fixtures need an owned payload.
+    #[cfg(test)]
     pub(super) fn encode(&mut self, block: &[u8], keys_len: usize, out: &mut Vec<u8>) -> Layout {
         let (layout, start) = self.encode_zstd(block, keys_len, out);
         out.drain(..start);
         layout
-    }
-
-    /// Encodes a sample block, unsplit.
-    #[cfg(feature = "diagnostics")]
-    pub(super) fn compress(&mut self, block: &[u8], out: &mut Vec<u8>) {
-        self.encode(block, block.len(), out);
     }
 }
 

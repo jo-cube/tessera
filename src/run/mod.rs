@@ -127,8 +127,6 @@ pub(crate) use cache::BlockCache;
 pub use codec::{Codec, Encoding};
 
 pub(crate) use filter::hash as key_hash;
-#[cfg(feature = "diagnostics")]
-pub(crate) use filter::take_prefix_hashes_built;
 pub(crate) use filter::{MAX_FILTER_BYTES, MAX_PREFIX_FILTER_BYTES, PrefixProbe};
 pub(crate) use group::RunList;
 pub(crate) use merge::Groups;
@@ -178,7 +176,7 @@ pub const fn raw_block_cap(block_size: usize) -> usize {
     RAW_CAP_MULTIPLE * size
 }
 /// Raw cap at the default stored target.
-#[cfg(any(test, feature = "diagnostics"))]
+#[cfg(test)]
 pub const RAW_BLOCK_CAP: usize = raw_block_cap(TARGET_BLOCK_COMPRESSED);
 /// Scratch capacity kept per reader buffer when idle; also bounds point-lookup
 /// block memoization so memo entries retain no bytes beyond reused scratch and

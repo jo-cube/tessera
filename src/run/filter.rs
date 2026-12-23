@@ -73,20 +73,6 @@ pub(crate) fn hash(key: &[u8]) -> u64 {
     finalize(h)
 }
 
-#[cfg(feature = "diagnostics")]
-static PREFIX_HASHES_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(feature = "diagnostics")]
-static PREFIX_RECORDS_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Returns and resets `(prefix_hashes, records_visited)` computed while
-/// building runs (excluding checkpoint validation).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn take_prefix_hashes_built() -> (u64, u64) {
-    let hashes = PREFIX_HASHES_BUILT.swap(0, std::sync::atomic::Ordering::AcqRel);
-    let records = PREFIX_RECORDS_BUILT.swap(0, std::sync::atomic::Ordering::AcqRel);
-    (hashes, records)
-}
-
 /// Block selection and local probes use separate halves of the mixed hash.
 fn block(hash: u64, count: usize) -> usize {
     ((u64::from(hash as u32) * count as u64) >> 32) as usize
@@ -683,27 +669,11 @@ enum ChangesState {
 pub(crate) struct PrefixChanges {
     rule: PrefixFilter,
     state: ChangesState,
-    #[cfg(feature = "diagnostics")]
-    count_built: bool,
-    #[cfg(feature = "diagnostics")]
-    hashes_built: u64,
-    #[cfg(feature = "diagnostics")]
-    records_built: u64,
 }
 
 impl PrefixChanges {
     /// Changes under `rule`, or `None` for a rule that builds no filter.
     pub(crate) fn new(rule: PrefixFilter) -> Option<Self> {
-        Self::with_counting(rule, true)
-    }
-
-    /// Like [`new`](Self::new), for checkpoint validation (excluded from
-    /// build-path hash counters).
-    pub(crate) fn for_validation(rule: PrefixFilter) -> Option<Self> {
-        Self::with_counting(rule, false)
-    }
-
-    fn with_counting(rule: PrefixFilter, _count_built: bool) -> Option<Self> {
         if rule.tag() == 0 {
             return None;
         }
@@ -719,16 +689,7 @@ impl PrefixChanges {
                 seen: false,
             },
         };
-        Some(Self {
-            rule,
-            state,
-            #[cfg(feature = "diagnostics")]
-            count_built: _count_built,
-            #[cfg(feature = "diagnostics")]
-            hashes_built: 0,
-            #[cfg(feature = "diagnostics")]
-            records_built: 0,
-        })
+        Some(Self { rule, state })
     }
 
     /// Forgets the previous prefixes so the next key is always hashed.
@@ -745,10 +706,6 @@ impl PrefixChanges {
     /// Calls `emit` for every prefix of `key` under this rule that differs
     /// from the previous key's.
     pub(crate) fn for_each_new(&mut self, key: &[u8], mut emit: impl FnMut(PrefixEntry)) {
-        #[cfg(feature = "diagnostics")]
-        if self.count_built {
-            self.records_built += 1;
-        }
         match &mut self.state {
             ChangesState::Single { last, seen } => {
                 let Some(slice) = self.rule.slice(key) else {
@@ -760,10 +717,6 @@ impl PrefixChanges {
                 *seen = true;
                 last.clear();
                 last.extend_from_slice(slice);
-                #[cfg(feature = "diagnostics")]
-                if self.count_built {
-                    self.hashes_built += 1;
-                }
                 emit(PrefixEntry {
                     level: 0,
                     hash: hash(slice),
@@ -794,10 +747,6 @@ impl PrefixChanges {
                     if byte == delim {
                         let level = levels.len() as u8;
                         let digest = finalize(h);
-                        #[cfg(feature = "diagnostics")]
-                        if self.count_built {
-                            self.hashes_built += 1;
-                        }
                         emit(PrefixEntry {
                             level,
                             hash: digest,
@@ -821,22 +770,6 @@ impl PrefixChanges {
                 } else {
                     last.clear();
                 }
-            }
-        }
-    }
-}
-
-#[cfg(feature = "diagnostics")]
-impl Drop for PrefixChanges {
-    fn drop(&mut self) {
-        if self.count_built {
-            if self.hashes_built != 0 {
-                PREFIX_HASHES_BUILT
-                    .fetch_add(self.hashes_built, std::sync::atomic::Ordering::Relaxed);
-            }
-            if self.records_built != 0 {
-                PREFIX_RECORDS_BUILT
-                    .fetch_add(self.records_built, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }

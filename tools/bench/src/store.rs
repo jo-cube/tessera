@@ -444,13 +444,14 @@ impl Store {
         let live_keys = live_keys();
         if let Self::T(engine, _) = self {
             let stripes = tessera::diagnostics::stripes(engine);
+            let stats = engine.engine_stats();
             let bottom = stripes.len().saturating_sub(1);
             let mut total_records = 0usize;
             let mut non_bottom_runs = 0usize;
             let mut non_bottom_records = 0usize;
             let mut non_bottom_stored = 0usize;
             for (idx, l) in stripes.iter().enumerate() {
-                let stored = l.frames + l.dictionaries + l.segment_table + l.index + l.footer;
+                let stored = l.frames + l.dictionaries + l.index + l.footer;
                 total_records += l.records;
                 if idx < bottom {
                     non_bottom_runs += l.runs;
@@ -471,11 +472,7 @@ impl Store {
                 );
             }
             out.emit(phase, "bottom_stripe_index", bottom);
-            out.emit(
-                phase,
-                "max_waiting_rows",
-                tessera::diagnostics::max_waiting_rows(engine),
-            );
+            out.emit(phase, "max_waiting_rows", stats.max_waiting_rows);
             out.emit(phase, "non_bottom_runs", non_bottom_runs);
             out.emit(phase, "non_bottom_records", non_bottom_records);
             out.emit(phase, "non_bottom_stored_bytes", non_bottom_stored);
@@ -491,7 +488,6 @@ impl Store {
                 "obsolete_records",
                 total_records.saturating_sub(live_keys),
             );
-            let stats = engine.engine_stats();
             let bg = engine.background_status();
             memtable_metrics(phase, out, stats);
             out.emit(phase, "flushes_total", stats.flushes);
