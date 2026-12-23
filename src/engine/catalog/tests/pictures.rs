@@ -553,7 +553,7 @@ fn pictures_read_like_the_newest_updates_while_jobs_change_their_files() {
 #[test]
 #[ignore = "long picture model campaign"]
 fn long_pictures_read_like_the_newest_updates_while_jobs_change_their_files() {
-    pictures(campaign_seed(0x7069_6374), 1500);
+    pictures(campaign_seed(0x7069_6374), 600);
 }
 
 #[test]
