@@ -135,6 +135,14 @@ fn pooled_values_are_pinned_and_damaged_pages_fail_closed() {
         merge_all(&pool, &[bad], u64::MAX),
         Err(Error::Read(_))
     ));
+    // A merge also stops at damage in the second group of keys.
+    let keys: Vec<_> = (0..=keys::INTERVAL).map(usize::to_be_bytes).collect();
+    let mut later = flush.file(&pool, keys.iter().map(|k| (k.as_slice(), Value::Tombstone)));
+    Arc::get_mut(&mut later).unwrap().index[1].crc ^= 1;
+    assert!(matches!(
+        merge_all(&pool, &[later], u64::MAX),
+        Err(Error::Read(_))
+    ));
     let mut truncated = streams.pop().unwrap();
     let keys = Arc::get_mut(&mut truncated).unwrap();
     // A short header can be intact while its extended lengths are missing.
