@@ -64,9 +64,9 @@ This setting applies to newly encoded packed blocks and waiting value
 pages. Waiting keys have their own encoding. Existing files and frames
 copied intact during compaction keep their encoding.
 
-- `Zstd` uses level 3 for packed blocks and level 1 for waiting pages.
-  The engine can [train dictionaries](../ARCHITECTURE.md#dictionary-training)
-  for a keyspace.
+- `Zstd` normally uses level 3 for packed blocks and level 1 for waiting
+  pages. With a [trained dictionary](../ARCHITECTURE.md#dictionary-training),
+  waiting pages can use its level 3 tables if preparing level 1 fails.
 - `ZstdFastDecode` requests uncompressed literals in Zstandard frames.
   Compare stored bytes and decode work with your own data.
 - `Uncompressed` uses raw blocks and pages and skips training. Old
@@ -160,7 +160,7 @@ Scans ignore filters built with a different rule.
 
 ### Partition count
 
-The engine picks the number of memtable partitions at open: one per CPU, at
-most 32, at most one per 2 MiB of `memtable_size` and one per 8 MiB of
-`memory_limit` if set, and at least one. `background_threads` plays no part.
+At open the engine starts with one partition per available CPU, capped at
+32, one per 2 MiB of `memtable_size` and one per 8 MiB of `memory_limit`
+if set. The minimum is one. `background_threads` plays no part.
 This limits slack from partially filled chunks.

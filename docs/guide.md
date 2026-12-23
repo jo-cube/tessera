@@ -215,8 +215,8 @@ single put into an empty engine.
 2. **`MemoryLimit`** means the request could not get enough headroom.
    The [writer ceiling](../ARCHITECTURE.md#wave-admission) reserves room
    for background work, free chunks and deletes. A large request needs
-   extra space below that ceiling. Delete-only requests can use the delete
-   reserve if every named keyspace has data. Deletes still need memory.
+   extra space below that ceiling. A delete-only table write can use the
+   delete reserve if every named keyspace has data. Bulk ingestion cannot.
 
 The engine can evict cached entries, wait for builds, flush active tables,
 return unused credit, shed idle buffers and try to reclaim old versions.
