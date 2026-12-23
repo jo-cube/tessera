@@ -17,7 +17,14 @@ clippy:
 
 test: test-default test-diagnostics
 
-test-default:
+# Test the guide separately because docs/ is outside the source package.
+test-guide:
+    cargo build --locked --lib
+    rustdoc --edition 2024 --test docs/guide.md \
+        -L "dependency=${CARGO_TARGET_DIR:-target}/debug/deps" \
+        --extern "tessera=${CARGO_TARGET_DIR:-target}/debug/libtessera.rlib"
+
+test-default: test-guide
     cargo test --locked
 
 # Include `diagnostics` in the path of every library test that needs it.
