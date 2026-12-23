@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-<!-- curated -->
+## 0.8.0 - 2026-12-23
 
 **Rebuild existing stores in a fresh directory before switching to 0.8.0.**
 Keep the old executable, a backup and the input needed for replay. Follow

@@ -21,7 +21,7 @@ The engine is a log-structured merge tree written in safe Rust
 
 ```toml
 [dependencies]
-tessera = { git = "https://github.com/jo-cube/tessera.git", tag = "v0.7.0" }
+tessera = { git = "https://github.com/jo-cube/tessera.git", tag = "v0.8.0" }
 ```
 
 Requires Rust 1.89+ and a C compiler for bundled Zstandard. See the
