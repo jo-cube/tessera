@@ -419,3 +419,52 @@ fn seeking_to_the_first_key_reuses_a_first_block_already_held() {
     assert_eq!(owned(cursor.next_record().unwrap().unwrap()), records[0]);
     assert_eq!(workspace.blocks_loaded(), 1);
 }
+
+#[test]
+fn a_shortened_separator_finishes_a_scan_even_in_a_gap() {
+    use std::ops::Bound;
+
+    for codec in CODECS {
+        let records = [
+            rec(b"aa/0", 1, Some(b"a")),
+            rec(b"aa/1", 1, Some(b"b")),
+            rec(b"ac/0", 1, Some(b"c")),
+        ];
+        let run = build(codec, &records, 1);
+        assert_eq!(run.separator(1).unwrap(), b"ab");
+        let mut ws = ReadWorkspace::new();
+        let mut cursor = run.cursor(&mut ws);
+        cursor.seek_prefix(b"aa").unwrap();
+        assert_eq!(rest(&mut cursor).unwrap(), records[..2]);
+        assert_eq!(ws.blocks_loaded(), 2);
+
+        let mut cursor = run.cursor(&mut ws);
+        cursor.seek_prefix(b"aa/z").unwrap();
+        assert_eq!(cursor.next_record().unwrap(), None);
+        assert_eq!(ws.blocks_loaded(), 3);
+
+        for end in [Bound::Excluded(&b"ab"[..]), Bound::Included(b"aa/1")] {
+            let before = ws.blocks_loaded();
+            let mut cursor = run.cursor(&mut ws);
+            cursor.seek_range(b"aa/1", end).unwrap();
+            assert_eq!(rest(&mut cursor).unwrap(), records[1..2]);
+            assert_eq!(ws.blocks_loaded() - before, 1);
+        }
+    }
+}
+
+#[test]
+fn a_fence_equal_to_an_inclusive_end_can_have_more_versions() {
+    let records = [
+        rec(b"a", 2, Some(b"new")),
+        rec(b"a", 1, None),
+        rec(b"ab", 0, Some(b"extension")),
+    ];
+    let run = build(Codec::Zstd, &records, 1);
+    let mut ws = ReadWorkspace::new();
+    let mut c = run.cursor(&mut ws);
+    c.seek_range(b"", std::ops::Bound::Included(b"a")).unwrap();
+    assert_eq!(rest(&mut c).unwrap(), records[..2]);
+    c.seek_prefix(b"a").unwrap();
+    assert_eq!(rest(&mut c).unwrap(), records);
+}

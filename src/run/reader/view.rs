@@ -146,7 +146,7 @@ impl<'a> RunView<'a> {
         Ok(key)
     }
 
-    fn index_entry(self, block: usize) -> Result<(usize, &'a [u8]), CorruptRun> {
+    pub(super) fn index_entry(self, block: usize) -> Result<(usize, &'a [u8]), CorruptRun> {
         let entry = self.table.get(block).ok_or(self.invalid_index(block))?;
         let start = block
             .checked_sub(1)

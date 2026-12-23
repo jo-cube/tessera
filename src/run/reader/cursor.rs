@@ -29,6 +29,31 @@ impl ReadWorkspace {
         admits(&self.prefix, &self.end, self.end_bound, key)
     }
 
+    /// The selected block's separator is at or above the seek key.
+    /// If it passes the end, check individual keys in this block and stop
+    /// before the next. Equality at an inclusive end can span blocks.
+    fn ends_in(&self, view: RunView<'_>, index: usize) -> Result<bool, CorruptRun> {
+        if !self.prefix.is_empty() {
+            // The preceding separator was below the prefix or matched it.
+            // The bytes shared by the two separators therefore match the
+            // prefix up to the shorter length. Only the suffix can end it.
+            let (shared, suffix) = view.index_entry(index)?;
+            if shared < self.prefix.len() && !suffix.starts_with(&self.prefix[shared..]) {
+                return Ok(true);
+            }
+        }
+        if self.end_bound == EndBound::Unbounded && view.slice.is_none() {
+            return Ok(false);
+        }
+        let separator = view.last_key(index)?;
+        Ok(view.slice.is_some_and(|r| separator.cmp(r.max).is_gt())
+            || match self.end_bound {
+                EndBound::Unbounded => false,
+                EndBound::Below => separator.cmp(&self.end).is_ge(),
+                EndBound::Through => separator.cmp(&self.end).is_gt(),
+            })
+    }
+
     fn clear_bounds(&mut self) {
         self.prefix.clear();
         self.end.clear();
@@ -71,7 +96,7 @@ struct LoadedBlock<'a> {
     frame: Frame<'a>,
     /// The decoded block's sections, found once when it was loaded.
     layout: BlockLayout,
-    entries_len: usize,
+    check_end: bool,
     /// Whether only its lengths and keys have been decoded.
     keys_only: bool,
     raw_values: Option<&'a [u8]>,
@@ -135,9 +160,8 @@ impl<'a> RunCursor<'a> {
     /// iterates only while keys do.
     ///
     /// An empty prefix selects the whole run. Keys are treated as raw bytes.
-    /// The range ends at the first key without the prefix, so a prefix of
-    /// `0xFF` bytes needs no special handling. That key must be read to be
-    /// seen, so a prefix whose last match ends a block loads the next block.
+    /// A separator outside the prefix rules out every later block.
+    /// Otherwise the next key can still extend the last matching key.
     /// A seek clears any bound set earlier.
     ///
     /// A run whose keys all sort below or above the prefix's interval decodes
@@ -189,7 +213,11 @@ impl<'a> RunCursor<'a> {
             self.finish();
             return Ok(());
         };
-        if self.loaded.is_none() || self.next_block != index + 1 {
+        if let Some(block) = &mut self.loaded
+            && self.next_block == index + 1
+        {
+            block.check_end = self.workspace.ends_in(self.view, index)?;
+        } else {
             self.load_block(index)?;
         }
         let block = self.loaded.as_ref().expect("block at seek target");
@@ -267,7 +295,7 @@ impl<'a> RunCursor<'a> {
         if self
             .loaded
             .as_ref()
-            .is_none_or(|b| self.workspace.position.offset() == b.entries_len)
+            .is_none_or(|b| self.workspace.position.offset() == b.layout.count)
         {
             self.next_nonempty_block()?;
         }
@@ -287,13 +315,10 @@ impl<'a> RunCursor<'a> {
             workspace.position.fetch_value(view);
         }
         let key = workspace.position.key();
-        if admits(&workspace.prefix, &workspace.end, workspace.end_bound, key)
-            && self.view.slice.is_none_or(|range| key <= range.max)
+        if !block.check_end
+            || (workspace.admits(key) && self.view.slice.is_none_or(|range| key <= range.max))
         {
-            self.head = Some(Head {
-                seq: head.seq,
-                ..head
-            });
+            self.head = Some(head);
         } else {
             self.finish();
         }
@@ -404,7 +429,11 @@ impl<'a> RunCursor<'a> {
         }
         loop {
             if let Some(block) = &self.loaded {
-                if self.workspace.position.offset() < block.entries_len {
+                if self.workspace.position.offset() < block.layout.count {
+                    return Ok(());
+                }
+                if block.check_end {
+                    self.finish();
                     return Ok(());
                 }
                 self.loaded = None;
@@ -430,6 +459,7 @@ impl<'a> RunCursor<'a> {
             frame.decoded_len,
             frame.codec != Codec::None,
         );
+        let check_end = self.workspace.ends_in(self.view, index)?;
         let raw_values = frame.layout.raw_values(frame.stored);
         let keys_only = raw_values.is_none()
             && frame.layout.is_split()
@@ -441,7 +471,7 @@ impl<'a> RunCursor<'a> {
         let block = LoadedBlock {
             frame,
             layout: view.layout(),
-            entries_len: view.entries_len(),
+            check_end,
             keys_only,
             raw_values,
         };

@@ -299,7 +299,7 @@ pub(crate) struct BlockLayout {
     suffixes_start: usize,
     values_start: usize,
     len: usize,
-    count: usize,
+    pub(crate) count: usize,
     flags: u8,
     common_tag: Option<u64>,
     stride: usize,
@@ -466,10 +466,6 @@ impl<'a> BlockView<'a> {
     /// Where the values start in the bytes the view was opened from.
     pub(crate) fn values_start(self) -> usize {
         self.values_start
-    }
-    /// Number of records; cursor offsets use record ordinals.
-    pub(crate) fn entries_len(self) -> usize {
-        self.count
     }
     fn restart(self, r: usize) -> Result<State, CorruptBlock> {
         let entry = self
