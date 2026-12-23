@@ -92,6 +92,7 @@ pub fn run(engine: &str, out: &Out) {
     let count: u32 = std::env::var("TESSERA_BENCH_ITEMS").map_or(8192, |s| s.parse().unwrap());
     let count = (count as usize / scale).max(64) as u32;
     let rule = std::env::var("TESSERA_BENCH_ITEM_RULE").unwrap_or_else(|_| "hashed".into());
+    let setup = Instant::now();
     let mut order: Vec<u32> = (0..count).collect();
     Rng(0x6974_6f72 ^ u64::from(count)).shuffle(&mut order);
     let n: usize = order.iter().map(|&i| records(i)).sum();
@@ -105,6 +106,7 @@ pub fn run(engine: &str, out: &Out) {
         })
         .collect();
     let case = "items";
+    out.emit(case, "generate_us", setup.elapsed().as_micros());
     out.emit(case, "items", count);
     out.emit(case, "records", n);
     out.emit(case, "raw_mib", format!("{:.0}", raw as f64 / MIB as f64));
@@ -261,25 +263,28 @@ pub fn run(engine: &str, out: &Out) {
                                 idx = 0;
                             }
                         }
-                        (ops, bad, h, r.read_counters().1)
+                        (ops, bad, h, r.read_counters().1, Instant::now())
                     }));
                 }
                 barrier.wait();
                 let started = Instant::now();
-                thread::sleep(Duration::from_secs(2));
+                thread::sleep(Duration::from_millis(650));
                 stop.store(true, Ordering::Relaxed);
                 let mut blocks = 0u64;
                 let mut total_ops = 0u64;
                 let mut total_bad = 0usize;
                 let mut merged = hist();
+                let mut end = started;
                 for handle in handles {
-                    let (ops, bad, h, decoded) = handle.join().unwrap();
+                    let (ops, bad, h, decoded, finish) = handle.join().unwrap();
+                    end = end.max(finish);
                     blocks += decoded;
                     total_ops += ops;
                     total_bad += bad;
                     merged.add(&h).unwrap();
                 }
-                let elapsed = started.elapsed().as_secs_f64();
+                let elapsed = end.duration_since(started).as_secs_f64();
+                assert!(total_ops > 0);
                 assert_eq!(total_bad, 0, "items MT scan count mismatch in {row}");
                 out.emit(row, "ops_s", format!("{:.1}", total_ops as f64 / elapsed));
                 out.lat(row, &merged);

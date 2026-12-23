@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SCALE_WINDOW: Duration = Duration::from_millis(1500);
+const SCALE_WINDOW: Duration = Duration::from_millis(600);
 const WARMUP: Duration = Duration::from_millis(150);
 const BG_WRITER_RATE: f64 = 20_000.0;
 /// Operations in each zipf read/update mix, per live key.
@@ -22,18 +22,6 @@ fn live_indices(data: &Data) -> Vec<u32> {
     (0..data.recs.len() as u32)
         .filter(|&i| data.state[i as usize] != DELETED)
         .collect()
-}
-
-fn thread_counts() -> Vec<(String, usize)> {
-    let avail = thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    let mut counts: Vec<(String, usize)> = [1, 2, 4, 8]
-        .into_iter()
-        .map(|t| (format!("{t}t"), t))
-        .collect();
-    if avail > 8 {
-        counts.push(("maxt".into(), avail));
-    }
-    counts
 }
 
 fn valid_value_len(data: &Data, idx: usize, got: Option<usize>) -> bool {
@@ -46,7 +34,7 @@ fn valid_value_bytes(data: &Data, idx: usize, got: Option<&[u8]>) -> bool {
     bytes == data.value(idx) || (data.recs[idx].has_update() && bytes == data.update(idx))
 }
 
-/// Reader scaling across 1, 2, 4, 8 and (if larger) host core count:
+/// Reader scaling across one and four threads:
 /// latest-state Reader and Snapshot reader, uniform and scrambled Zipfian
 /// (theta = 0.99), with and without one background writer at a fixed rate.
 pub fn reader_scale(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
@@ -67,7 +55,7 @@ pub fn reader_scale(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
         })
         .collect();
 
-    let counts = thread_counts();
+    let counts = [("1t", 1), ("4t", 4)];
     // (1) No background writer: latest x {uniform, zipf}, snapshot x {uniform, zipf}.
     for &(dist, queries) in &[("uniform", &uniform_q), ("zipf", &zipf_q)] {
         for (label, threads) in &counts {

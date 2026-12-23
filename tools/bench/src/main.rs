@@ -388,7 +388,7 @@ impl Span {
     fn finish(&self, out: &Out, case: &str, ops: usize, bytes: usize) -> f64 {
         let wall = self.t.elapsed().as_secs_f64();
         let (u, s) = cpu();
-        out.emit(case, "wall_s", format!("{wall:.2}"));
+        out.emit(case, "wall_s", format!("{wall:.6}"));
         out.emit(case, "ops_s", format!("{:.0}", ops as f64 / wall));
         if bytes > 0 {
             out.emit(
@@ -411,7 +411,7 @@ impl Span {
 // ---- orchestrator ----
 
 const CASES: &str = "load,update,reads,scan,bulk";
-const ALL_CASES: &str = "load,update,reads,scan,bulk,reader_scale,writer_scale,zipf,items";
+const ALL_CASES: &str = "load,update,reads,scan,bulk,reader_scale,writer_scale,zipf,items,layers";
 
 struct Filter {
     datasets: String,
@@ -446,6 +446,10 @@ impl Filter {
             cfg!(rocksdb) || f.engines == "tessera",
             "select RocksDB via run.sh"
         );
+        assert!(
+            !wants(&f.cases, "layers") || wants(&f.engines, "tessera"),
+            "layers requires Tessera"
+        );
         for c in f.cases.split(',') {
             assert!(
                 wants(ALL_CASES, c),
@@ -476,16 +480,21 @@ fn all(outdir: &str, filter: &Filter) {
         .filter(|d| wants(&filter.datasets, d))
     {
         for &engine in &engines {
-            // Items has its own data and heap baseline. Its dataset is only a label.
+            // These cases have independent inputs and heap baselines.
+            let first = ds == filter.datasets.split(',').next().unwrap();
             let regular = filter
                 .cases
                 .split(',')
-                .filter(|&c| c != "items")
+                .filter(|c| !matches!(*c, "items" | "layers"))
                 .collect::<Vec<_>>()
                 .join(",");
-            let items =
-                wants(&filter.cases, "items") && ds == filter.datasets.split(',').next().unwrap();
-            for cases in [regular.as_str(), if items { "items" } else { "" }] {
+            let items = first && wants(&filter.cases, "items");
+            let layers = first && engine == "tessera" && wants(&filter.cases, "layers");
+            for cases in [
+                regular.as_str(),
+                if items { "items" } else { "" },
+                if layers { "layers" } else { "" },
+            ] {
                 if cases.is_empty() {
                     continue;
                 }
@@ -601,6 +610,9 @@ fn case(ds: char, engine: &str, outdir: &str, cases: &str) {
     let out = Out {
         prefix: format!("{ds},{engine}"),
     };
+    if cases == "layers" {
+        return read_layers(&out);
+    }
     if cases == "items" {
         items::run(engine, &out);
         return;
@@ -620,7 +632,7 @@ fn case(ds: char, engine: &str, outdir: &str, cases: &str) {
     out.emit(
         "setup",
         "generate_s",
-        format!("{:.1}", t.elapsed().as_secs_f64()),
+        format!("{:.6}", t.elapsed().as_secs_f64()),
     );
     let memory = MemoryReference::capture();
     memory.emit(&out);
@@ -880,15 +892,8 @@ fn gate(store: &Store, data: &Data, rng: &mut Rng, out: &Out, case: &str) {
         });
         bad += (!ok || want.next().is_some()) as usize;
     }
-    out.emit(
-        case,
-        "gate",
-        if bad == 0 {
-            "pass".to_string()
-        } else {
-            format!("FAIL({bad})")
-        },
-    );
+    assert_eq!(bad, 0, "oracle mismatch in {case}");
+    out.emit(case, "gate", "pass");
 }
 
 fn expect(data: &Data, i: u32) -> Option<usize> {
@@ -947,7 +952,7 @@ fn timed_reads(
                         trace_phase(case);
                         Span::new()
                     });
-                    let until = span.t + Duration::from_millis(1500);
+                    let until = span.t + Duration::from_millis(600);
                     let (mut ops, mut bad) = (0, 0);
                     while Instant::now() < until {
                         let (keys, want) = batches.next().unwrap();
@@ -972,12 +977,16 @@ fn timed_reads(
         h.add(part).unwrap();
     }
     out.lat(case, &h);
-    out.emit(case, "errors", parts.iter().map(|p| p.2).sum::<usize>());
+    check_reads(out, case, parts.iter().map(|p| p.2).sum());
+}
+
+fn check_reads(out: &Out, case: &str, bad: usize) {
+    out.emit(case, "errors", bad);
+    assert_eq!(bad, 0, "oracle mismatch in {case}");
 }
 
 fn reads(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
     let (keys, want) = read_keys(data, rng);
-    let check = |bad: usize, case: &str| out.emit(case, "errors", bad);
     // (a) one thread, get.
     let mut r = store.reader();
     let (mut h, mut bad) = (hist(), 0);
@@ -990,7 +999,7 @@ fn reads(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
     }
     span.finish(out, "get_1t", keys.len(), 0);
     out.lat("get_1t", &h);
-    check(bad, "get_1t");
+    check_reads(out, "get_1t", bad);
     // (b) four threads, get, the same keys split four ways.
     timed_reads(
         store,
@@ -1006,25 +1015,30 @@ fn reads(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
             usize::from(got != expect(data, want[0]))
         },
     );
-    // (c) multi_get, 100 random keys per batch.
-    timed_reads(
-        store,
-        (&keys, &want),
-        1,
-        100,
-        "mget_random",
-        out,
-        |r, keys, want, h| {
-            let mut bad = 0;
-            let t = Instant::now();
-            store.multi_get(keys, false, r, |j, v| {
-                bad += usize::from(v.map(<[u8]>::len) != expect(data, want[j]));
-            });
-            rec(h, t);
-            bad
-        },
-    );
+    for (threads, case) in [(1, "mget_random"), (4, "mget_random_4t")] {
+        timed_reads(
+            store,
+            (&keys, &want),
+            threads,
+            100,
+            case,
+            out,
+            |r, keys, want, h| {
+                let mut bad = 0;
+                let t = Instant::now();
+                store.multi_get(keys, false, r, |j, v| {
+                    bad += usize::from(v.map(<[u8]>::len) != expect(data, want[j]));
+                });
+                rec(h, t);
+                bad
+            },
+        );
+    }
     // (d) multi_get, 100 adjacent keys per batch, sorted.
+    assert!(
+        data.recs.len() > 100,
+        "reduce TESSERA_BENCH_SCALE for sorted reads"
+    );
     let starts: Vec<usize> = (0..2000).map(|_| rng.n(data.recs.len() - 100)).collect();
     let sorted: Vec<KeyBuf> = starts
         .iter()
@@ -1041,10 +1055,14 @@ fn reads(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
     }
     span.finish(out, "mget_sorted", sorted.len(), 0);
     out.lat("mget_sorted", &h);
-    check(bad, "mget_sorted");
+    check_reads(out, "mget_sorted", bad);
 }
 
 fn scans(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
+    assert!(
+        !data.scan_groups.is_empty(),
+        "reduce TESSERA_BENCH_SCALE for scans"
+    );
     let picks: Vec<usize> = (0..20_000)
         .map(|_| data.scan_groups[rng.n(data.scan_groups.len())])
         .collect();
@@ -1078,7 +1096,124 @@ fn scans(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
         format!("{:.1}", total as f64 / picks.len() as f64),
     );
     out.lat("scan", &h);
-    out.emit("scan", "errors", bad);
+    check_reads(out, "scan", bad);
+}
+
+/// Keep earlier snapshots pinned so only the serving layer differs.
+fn read_layers(out: &Out) {
+    use tessera::{Engine, KeyspaceOptions, Options, PartitionKey, PrefixFilter};
+    let mut opts = Options::default();
+    opts.partition_key = PartitionKey::Prefix(4);
+    opts.memtable_size = 32 << 20;
+    let e = Engine::in_memory(opts).unwrap();
+    let ks = e
+        .keyspace_with(
+            "probe",
+            KeyspaceOptions::default().prefix_filter(PrefixFilter::Prefix(4)),
+        )
+        .unwrap();
+    let start = Instant::now();
+    let keys: Vec<Vec<[u8; 8]>> = (0..256u64)
+        .map(|g| (0..200).map(|i| ((g << 32) + i).to_be_bytes()).collect())
+        .collect();
+    out.emit("layers", "generate_us", start.elapsed().as_micros());
+    for group in keys.iter().rev() {
+        for k in group.iter().rev() {
+            ks.put(k, &[k[7]; 19]).unwrap();
+        }
+    }
+    assert_eq!(e.engine_stats().waiting_files, 0);
+    let active = e.snapshot();
+    e.flush().unwrap();
+    let waiting = e.snapshot();
+    let n = e.engine_stats().waiting_files;
+    out.emit("layers", "waiting_files", n);
+    assert!(n > 0);
+    while tessera::diagnostics::advance_folds(&e).unwrap() {}
+    e.wait_for_compaction().unwrap();
+    let packed = e.snapshot();
+    assert_eq!(e.engine_stats().waiting_files, 0);
+    for (label, snap) in [
+        ("active", &active),
+        ("waiting", &waiting),
+        ("packed", &packed),
+    ] {
+        for op in ["point", "batch", "first", "prefix", "range"] {
+            for threads in [1, 4] {
+                let name = format!("layer_{label}_{op}_{threads}t");
+                let ready = Barrier::new(threads);
+                let start = OnceLock::new();
+                let (total, end) = thread::scope(|scope| {
+                    let mut workers = Vec::new();
+                    for tid in 0..threads {
+                        let (ready, start, ks, keys) = (&ready, &start, &ks, &keys);
+                        workers.push(scope.spawn(move || {
+                            let mut r = snap.reader();
+                            let call = |r: &mut tessera::Reader<'_>, i: usize| {
+                                let group = &keys[(i * 197 + tid * 11) % keys.len()];
+                                match op {
+                                    "point" => {
+                                        let k = &group[(i * 7) % 200];
+                                        assert_eq!(r.get(ks, k).unwrap().unwrap()[0], k[7]);
+                                    }
+                                    "batch" => {
+                                        let m = r.multi_get(ks, &group[..100]).unwrap();
+                                        assert_eq!(m[99].unwrap()[0], 99);
+                                    }
+                                    "first" => {
+                                        assert_eq!(
+                                            r.prefix(ks, &group[0][..4]).next().unwrap().unwrap().0,
+                                            &group[0]
+                                        );
+                                    }
+                                    _ => {
+                                        let mut scan = if op == "prefix" {
+                                            r.prefix(ks, &group[0][..4])
+                                        } else {
+                                            r.range(ks, group[0]..=group[199])
+                                        };
+                                        let mut n = 0;
+                                        while let Some(row) = scan.next().unwrap() {
+                                            black_box(row);
+                                            n += 1;
+                                        }
+                                        assert_eq!(n, 200);
+                                    }
+                                }
+                            };
+                            for i in 0..256 {
+                                call(&mut r, i);
+                            }
+                            ready.wait();
+                            let until =
+                                *start.get_or_init(Instant::now) + Duration::from_millis(175);
+                            let mut n = 0;
+                            while Instant::now() < until {
+                                for i in n..n + 16 {
+                                    call(&mut r, i);
+                                }
+                                n += 16;
+                            }
+                            (n, Instant::now())
+                        }));
+                    }
+                    workers
+                        .into_iter()
+                        .map(|w| w.join().unwrap())
+                        .reduce(|(n, t), (m, u)| (n + m, t.max(u)))
+                        .unwrap()
+                });
+                out.emit(
+                    &name,
+                    "ops_s",
+                    format!(
+                        "{:.1}",
+                        total as f64 / end.duration_since(*start.get().unwrap()).as_secs_f64()
+                    ),
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

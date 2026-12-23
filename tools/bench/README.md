@@ -18,7 +18,7 @@ built with `make static_lib DEBUG_LEVEL=0 PORTABLE=1 USE_RTTI=1` under
 The wrapper mounts a temporary APFS RAM disk at `/Volumes/tessbench` for
 RocksDB and detaches it on exit.
 
-Cases are `load,update,reads,scan,bulk` (default) and `reader_scale,writer_scale,zipf,items`
+Cases are `load,update,reads,scan,bulk` (default) and `reader_scale,writer_scale,zipf,items,layers`
 by request. Read cases load and update first. Datasets are `A,B` by default,
 plus `C` for small records. Tessera runs in memory. Each child process has a
 300-second deadline and a memory guard of 8 GiB RSS plus used RAM-disk bytes
@@ -229,7 +229,7 @@ deletes, a 220k-key point-read set with 10% misses, multi-get batches of
 100 random or adjacent keys, 20k prefix scans per case, and 64 MiB sorted bulk
 batches: Tessera writes each as one `WriteBatch`, which it builds into runs
 outside its lock, and RocksDB ingests each as an SST file. Four-thread point
-reads and random multi-get cycle through the query set in 1.5 s windows,
+reads and random multi-get cycle through the query set in 600 ms windows,
 starting after all readers warm up. Write amplification includes drains. Load and update report batch latency separately from
 the maintenance drain.
 
@@ -249,8 +249,7 @@ describes a sample and `peak_waiting_rows` records a high-water mark.
 
 Additional selectable cases:
 
-- `reader_scale`: 1, 2, 4, 8 reader threads (plus `maxt` at available
-  parallelism when larger), measuring latest-state `Reader` and (on Tessera)
+- `reader_scale`: one and four threads, measuring latest-state `Reader` and (on Tessera)
   `Snapshot` readers over uniform and scrambled Zipfian (θ = 0.99) lookups,
   both read-only and with one background writer offering 20k records/s in
   256-record batches. Every read is checked against the oracle.
@@ -262,9 +261,13 @@ Additional selectable cases:
   `Engine::write`; `TESSERA_BENCH_WRITER_THREADS` (such as `1,2,3,4`) sets the
   writer counts; `TESSERA_BENCH_WRITER_RECORDS` (one count, or `case=count`
   entries) stops each case at a fixed record count instead of after 1.5 s.
+- `layers` pins snapshots of the same keys in the active table, waiting
+  files and packed files. Compare a point read, 100-key batch, first row,
+  full prefix and bounded range at one and four threads. It runs once for
+  Tessera under the first dataset label, with a 175 ms window per row.
 - `items` runs in its own child, once per engine under the first dataset
   label, even when selected with other cases. It runs
-  point gets, all-item scans and each size bin at one and four threads,
+  point gets, all-item scans and each populated size bin at one and four threads for 650 ms,
   reporting decoded blocks per operation and shared cache probes on Tessera.
   `TESSERA_BENCH_ITEMS` items (default 8,192, divided by
   `TESSERA_BENCH_SCALE`) of 100 to 2,000 records, uniform by item, keyed
