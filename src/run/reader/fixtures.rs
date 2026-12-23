@@ -44,11 +44,6 @@ impl Run {
         total
     }
 
-    /// Returns whether the run stores no records.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     /// Whether the run provably holds no version of `key`: the key is outside
     /// its range, or its filter rules the key out. This opens nothing, and
     /// `hash` caches the key's hash across runs.

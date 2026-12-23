@@ -93,6 +93,8 @@ fn runs(seed: u64, cases: usize) {
     // Runs with a usable partition filter, with a key spanning blocks, with
     // a key at the limit, and with no records.
     let mut reach = [0; 4];
+    // Absent keys, and those a key filter ruled out.
+    let mut absent = [0; 2];
     for case in 0..cases {
         let count = 1 + rng.below(300);
         let mut keys = case_keys(&mut rng, count);
@@ -200,8 +202,13 @@ fn runs(seed: u64, cases: usize) {
                 assert_eq!(found, want, "{context} {probe:02x?}");
                 let viewed = read.view().get(probe, &mut lookups).unwrap().map(|v| v.seq);
                 assert_eq!(viewed, want.as_ref().map(|w| w.0), "{context}");
+                let excluded = read.excludes(probe, &mut None);
+                if want.is_none() && read.filter_bytes() > 0 {
+                    absent[0] += 1;
+                    absent[1] += usize::from(excluded);
+                }
                 if want.is_some() {
-                    assert!(!read.excludes(probe, &mut None), "{context} {probe:02x?}");
+                    assert!(!excluded, "{context} {probe:02x?}");
                     if let Some(p) = rule.probe(probe) {
                         assert!(!read.excludes_prefix(&p), "{context} {probe:02x?}");
                     }
@@ -299,6 +306,7 @@ fn runs(seed: u64, cases: usize) {
         }
     }
     assert!(reach.iter().all(|&n| n > 0), "{reach:?}");
+    assert!(absent[1] * 100 > absent[0] * 97, "{absent:?}");
 }
 
 #[test]

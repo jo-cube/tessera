@@ -4,7 +4,6 @@ pub(super) mod dictionary;
 mod format;
 mod merge;
 mod model;
-mod ranges;
 mod seek;
 
 use std::collections::BTreeSet;

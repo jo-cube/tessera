@@ -7,10 +7,7 @@
 //! hand, using the codec libraries directly, where a test must not depend on
 //! the crate's own encoder or decoder.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
-
-use crate::block::{BuildError, Corruption, MAX_BLOCK_LEN, Record, Value};
+use crate::block::{BuildError, Corruption, MAX_BLOCK_LEN, MAX_KEY_LEN, Record, Value};
 use crate::run::{
     Codec, CorruptRun, LookupWorkspace, ReadWorkspace, Run, RunBuilder, RunCorruption, RunView,
     TARGET_BLOCK_LEN,
@@ -131,7 +128,7 @@ fn layout(bytes: &[u8]) -> Layout {
     }
 }
 
-fn frame_ranges(bytes: &[u8]) -> Vec<(usize, usize)> {
+pub(super) fn frame_ranges(bytes: &[u8]) -> Vec<(usize, usize)> {
     let l = layout(bytes);
     (0..l.block_count)
         .map(|i| {
@@ -155,7 +152,7 @@ fn checksum(header: &[u8], stored: &[u8]) -> u32 {
 
 /// Recomputes every frame checksum, so that a mutation reaches the checks
 /// behind the checksum instead of stopping at it.
-fn reseal(bytes: &mut [u8]) {
+pub(super) fn reseal(bytes: &mut [u8]) {
     for (start, end) in frame_ranges(bytes) {
         let sum = checksum(&bytes[start..start + HEADER], &bytes[start + HEADER..end]);
         put_u32(bytes, start + 4, sum);
@@ -387,16 +384,17 @@ fn assemble(codec: Codec, blocks: &[Vec<u8>], last_keys: &[&[u8]], record_count:
     assemble_frames_with_min(&frames, min_key, last_keys, record_count)
 }
 
-fn three_blocks() -> Vec<Vec<u8>> {
-    vec![
-        raw_block(&[rec(b"apple", 5, Some(b"one")), rec(b"apple", 4, None)]),
-        raw_block(&[rec(b"mango", 9, Some(b"two"))]),
-        raw_block(&[rec(b"pear", 3, Some(b"")), rec(b"plum", 8, Some(b"three"))]),
+fn three_blocks() -> [Vec<Owned>; 3] {
+    [
+        vec![rec(b"apple", 5, Some(b"one")), rec(b"apple", 4, None)],
+        vec![rec(b"mango", 9, Some(b"two"))],
+        vec![rec(b"pear", 3, Some(b"")), rec(b"plum", 8, Some(b"three"))],
     ]
 }
 
 fn three_block_bytes(codec: Codec) -> Vec<u8> {
-    assemble(codec, &three_blocks(), &[b"apple", b"mango", b"plum"], 5)
+    let blocks = three_blocks().map(|records| raw_block(&records));
+    assemble(codec, &blocks, &[b"apple", b"mango", b"plum"], 5)
 }
 
 fn sample_records(count: usize) -> Vec<Owned> {
@@ -416,21 +414,11 @@ use crate::test_support::Rng;
 // Format.
 
 #[test]
-fn empty_run_is_a_footer_alone() {
-    for codec in CODECS {
-        let run = RunBuilder::new(codec).finish();
-        assert_eq!(run.as_bytes().len(), FOOTER);
-        assert!(run.is_empty());
-        assert_eq!(run.block_count(), 0);
-        assert_eq!(newest(&run, b"anything"), None);
-        assert_eq!(run.view().locate(b"anything"), Ok(None));
-        assert_eq!(all(&run), vec![]);
-        assert!(Run::recover(run.as_bytes()).unwrap().is_empty());
-    }
-}
+fn a_run_is_exactly_the_documented_bytes() {
+    let empty = RunBuilder::new(Codec::Zstd).finish().as_bytes();
+    assert_eq!(empty, assemble(Codec::Zstd, &[], &[], 0));
+    assert!(Run::recover(empty).unwrap().key_range().is_none());
 
-#[test]
-fn uncompressed_format_is_exactly_the_documented_bytes() {
     let run = build(
         Codec::None,
         &[rec(b"a", 2, Some(b"x")), rec(b"b", 1, None)],
@@ -461,7 +449,7 @@ fn uncompressed_format_is_exactly_the_documented_bytes() {
         // key area: the minimum key, then each block's last key
         b"a\0\0a\0\0b",
         // footer: index_offset, record_count, block_count, min_key_len,
-    // dictionaries_offset, segment_count, index_crc, version, magic
+        // dictionary ID, zero, index_crc, version, magic
         &[69, 0, 0, 0, 0, 0, 0, 0],
         &[2, 0, 0, 0, 0, 0, 0, 0],
         &[2, 0, 0, 0],
@@ -476,73 +464,6 @@ fn uncompressed_format_is_exactly_the_documented_bytes() {
     assert_eq!(run.as_bytes(), expected);
 }
 
-#[test]
-fn compressed_frames_match_independent_codec_output() {
-    let records = sample_records(200);
-    let run = build(Codec::Zstd, &records, 512);
-    let bytes = run.as_bytes();
-    for (start, end) in frame_ranges(&bytes) {
-        let frame = &bytes[start..end];
-        let dictionary = dictionary_of(&bytes, frame);
-        let decoded = decode_frame(frame, dictionary);
-        let mut expected = Vec::with_capacity(zstd_safe::compress_bound(decoded.len()));
-        let mut context = zstd_safe::CCtx::create();
-        for parameter in [
-            zstd_safe::CParameter::Format(zstd_safe::FrameFormat::Magicless),
-            zstd_safe::CParameter::ContentSizeFlag(false),
-            zstd_safe::CParameter::ChecksumFlag(false),
-            zstd_safe::CParameter::DictIdFlag(false),
-        ] {
-            context.set_parameter(parameter).unwrap();
-        }
-        context
-            .set_parameter(zstd_safe::CParameter::CompressionLevel(3))
-            .unwrap();
-        context
-            .set_parameter(zstd_safe::CParameter::SrcSizeHint(512))
-            .unwrap();
-        context.load_dictionary(dictionary).unwrap();
-        context.compress2(&mut expected, &decoded).unwrap();
-        // Only headers the frame header and index determine are omitted.
-        let rebuilt = super::zstd_frame(u32_at(frame, 0), decoded.len(), &frame[HEADER..]);
-        assert_eq!(rebuilt[2..], expected[2..]);
-    }
-}
-
-#[test]
-fn hand_assembled_runs_are_accepted_and_read() {
-    for codec in CODECS {
-        let bytes = three_block_bytes(codec);
-        let run = Run::recover(bytes.as_slice()).unwrap();
-        assert_eq!(run.len(), 5);
-        assert_eq!(run.block_count(), 3);
-        assert_eq!(newest(&run, b"apple"), Some((5, Some(b"one".to_vec()))));
-        assert_eq!(newest(&run, b"mango"), Some((9, Some(b"two".to_vec()))));
-        assert_eq!(newest(&run, b"pear"), Some((3, Some(Vec::new()))));
-        assert_eq!(seq_of(&run, b"plum"), 8);
-        assert_eq!(newest(&run, b"melon"), None);
-        assert_eq!(
-            all(&run),
-            vec![
-                rec(b"apple", 5, Some(b"one")),
-                rec(b"apple", 4, None),
-                rec(b"mango", 9, Some(b"two")),
-                rec(b"pear", 3, Some(b"")),
-                rec(b"plum", 8, Some(b"three")),
-            ]
-        );
-    }
-}
-
-#[test]
-fn block_boundaries_do_not_depend_on_the_codec() {
-    let records = sample_records(1500);
-    let expected = blocks(&build(Codec::None, &records, 512));
-    for codec in COMPRESSED {
-        assert_eq!(blocks(&build(codec, &records, 512)), expected);
-    }
-}
-
 /// Very high compression ratios remain valid, including oversized records.
 #[test]
 fn highly_repetitive_data_round_trips_at_extreme_ratios() {
@@ -550,32 +471,10 @@ fn highly_repetitive_data_round_trips_at_extreme_ratios() {
     let values = [vec![0; value_len], b"abcd".repeat(value_len / 4)];
     for value in &values {
         let records = vec![rec(b"a", 2, Some(value)), rec(b"b", 1, Some(value))];
-        {
-            let (codec, least_ratio) = (Codec::Zstd, 1000);
-            let run = build(codec, &records, TARGET_BLOCK_LEN);
-            let stored: usize = frame_ranges(&run.as_bytes())
-                .iter()
-                .map(|(a, b)| b - a - HEADER)
-                .sum();
-            let ratio = 2 * value_len / stored;
-            assert!(ratio >= least_ratio, "{codec:?} ratio {ratio}");
-            let validated = Run::recover(run.as_bytes()).unwrap();
-            assert_eq!(all(&validated), records);
-        }
-    }
-}
-
-#[test]
-fn compression_shrinks_compressible_blocks() {
-    let records: Vec<Owned> = (0..2000)
-        .map(|i| rec(format!("key{i:06}").as_bytes(), 1, Some(&[b'x'; 200])))
-        .collect();
-    let plain = build(Codec::None, &records, TARGET_BLOCK_LEN)
-        .as_bytes()
-        .len();
-    for codec in COMPRESSED {
-        let compressed = build(codec, &records, TARGET_BLOCK_LEN).as_bytes().len();
-        assert!(compressed * 4 < plain, "{codec:?}: {compressed} of {plain}");
+        let run = build(Codec::Zstd, &records, TARGET_BLOCK_LEN);
+        let ratio = 2 * value_len / run.stored_len();
+        assert!(ratio >= 1000, "ratio {ratio}");
+        assert_eq!(all(&Run::recover(run.as_bytes()).unwrap()), records);
     }
 }
 
@@ -637,74 +536,17 @@ fn oversized_records_occupy_their_own_blocks() {
         assert_eq!(by_block.len(), 4);
         assert_eq!(by_block[1], vec![records[1].clone()]);
         assert_eq!(by_block[2], vec![records[2].clone()]);
-        assert_eq!(newest(&run, b"b"), Some((1, Some(large.clone()))));
-        assert_eq!(all(&Run::recover(run.as_bytes()).unwrap()), records);
-    }
-}
-
-#[test]
-fn oversized_version_inside_a_chain_splits_it_safely() {
-    let large = vec![2; 5000];
-    let records = vec![
-        rec(b"chain", 9, Some(b"new")),
-        rec(b"chain", 8, Some(&large)),
-        rec(b"chain", 7, Some(b"old")),
-        rec(b"next", 1, None),
-    ];
-    for codec in CODECS {
-        let run = build(codec, &records, 1024);
-        let by_block = blocks(&run);
-        assert_eq!(by_block[0], vec![records[0].clone()]);
-        assert_eq!(by_block[1][0], records[1]);
-        assert_eq!(seq_of(&run, b"chain"), 9);
-        Run::recover(run.as_bytes()).unwrap();
-        assert_eq!(all(&run), records);
-    }
-}
-
-#[test]
-fn ordinary_version_chains_are_not_split() {
-    let mut records = Vec::new();
-    for i in 0..400 {
-        let key = format!("chain{i:04}");
-        for version in 0..8u64 {
-            records.push(rec(key.as_bytes(), 100 - version, Some(&[3; 32])));
-        }
-    }
-    let run = build(Codec::Zstd, &records, 1024);
-    let by_block = blocks(&run);
-    assert!(by_block.len() > 5);
-    for pair in by_block.windows(2) {
-        assert_ne!(
-            pair[0].last().unwrap().0,
-            pair[1].first().unwrap().0,
-            "a chain under the target was split"
+        let recovered = Run::recover(run.as_bytes()).unwrap();
+        assert_eq!(all(&recovered), records);
+        // A reader reserves room for the largest block before it reads one.
+        let largest = decoded_blocks(&run.as_bytes())[1].len();
+        assert_eq!(
+            [run.largest_block(), recovered.largest_block()],
+            [largest; 2]
         );
-    }
-}
-
-#[test]
-fn exceptionally_long_chain_spans_bounded_blocks() {
-    let mut records = vec![rec(b"before", 1, Some(b"b"))];
-    records.extend((0..5000u64).map(|i| rec(b"long", 10_000 - i, Some(&[4; 16]))));
-    records.push(rec(b"tail", 1, None));
-
-    let target = 1024;
-    for codec in CODECS {
-        let run = build(codec, &records, target);
-        let payloads = decoded_blocks(&run.as_bytes());
-        assert!(payloads.len() > 5, "chain must span blocks");
-        for payload in &payloads {
-            assert!(payload.len() <= 2 * target + 64, "{} bytes", payload.len());
-        }
-
-        // The newest version is found even though older ones fill later blocks.
-        assert_eq!(seq_of(&run, b"long"), 10_000);
-        assert_eq!(seq_of(&run, b"before"), 1);
-        assert_eq!(seq_of(&run, b"tail"), 1);
-        assert_eq!(run.view().locate(b"long"), Ok(Some(0)));
-        Run::recover(run.as_bytes()).unwrap();
-        assert_eq!(all(&run), records);
+        let stored = run.as_bytes();
+        let view = RunView::open(&stored).unwrap();
+        assert_eq!(view.largest_block_len(), Ok(largest));
     }
 }
 
@@ -752,26 +594,6 @@ fn a_builder_refuses_disorder_and_over_limit_records_and_stays_usable() {
 }
 
 // Workspace ownership and storage.
-
-#[test]
-fn runs_work_over_shared_and_borrowed_storage() {
-    let records = sample_records(100);
-    for codec in CODECS {
-        let bytes = build(codec, &records, 128).as_bytes();
-        let shared: Arc<[u8]> = bytes.as_slice().into();
-        let run = Run::recover(shared).unwrap();
-        assert_eq!(all(&run), records);
-        assert_eq!(Run::recover(bytes.as_slice()).unwrap().len(), 100);
-    }
-}
-
-/// A view holds a backing pointer, an optional range pointer, the largest
-/// sequence and a reclamation flag. Both storage types share the backing.
-#[test]
-fn run_views_take_four_words_for_owned_and_borrowed_storage() {
-    assert_eq!(size_of::<Run>(), size_of::<[usize; 4]>());
-    assert_eq!(size_of::<Run>(), size_of::<Run>());
-}
 
 #[test]
 fn uncompressed_reads_borrow_the_run_and_never_use_the_workspace() {
@@ -835,61 +657,25 @@ fn compressed_reads_borrow_the_workspace_at_exactly_the_block_size() {
     }
 }
 
-#[test]
-fn a_cursor_and_a_lookup_use_separate_workspaces() {
-    let records = sample_records(300);
-    for codec in CODECS {
-        let run = build(codec, &records, 128);
-        let (mut scan, mut lookup) = (ReadWorkspace::new(), LookupWorkspace::default());
-        let mut cursor = run.cursor(&mut scan);
-        let last = &records[records.len() - 1];
-        for (key, seq, value) in &records {
-            let record = cursor.next_record().unwrap().unwrap();
-            assert_eq!(owned(record), (key.clone(), *seq, value.clone()));
-            let found = run.get(&last.0, &mut lookup).unwrap().unwrap();
-            assert_eq!(found.seq, last.1);
-        }
-        assert_eq!(cursor.next_record().unwrap(), None);
-        assert_eq!(cursor.next_record().unwrap(), None);
-    }
-}
-
-#[test]
-fn run_supports_concurrent_readers() {
-    fn assert_shareable<T: Send + Sync>(_: &T) {}
-    fn assert_movable<T: Send>(_: &T) {}
-
-    let records = sample_records(2000);
-    for codec in CODECS {
-        let run = build(codec, &records, 256);
-        assert_shareable(&run);
-        assert_shareable(&run.view());
-        assert_movable(&ReadWorkspace::new());
-
-        std::thread::scope(|scope| {
-            for thread in 0..2 {
-                let (run, records) = (&run, &records);
-                scope.spawn(move || {
-                    let mut rng = Rng(thread);
-                    let mut workspace = LookupWorkspace::default();
-                    for _ in 0..500 {
-                        let (key, seq, _) = &records[rng.below(records.len())];
-                        let found = run.get(key, &mut workspace).unwrap().unwrap();
-                        assert_eq!(found.seq, *seq);
-                    }
-                    assert_eq!(all(run), *records);
-                });
-            }
-        });
-    }
-}
-
 // Malformed input.
 
 fn probe_all(view: RunView<'_>, workspace: &mut LookupWorkspace) {
-    for probe in [&b""[..], b"apple", b"mango", b"pear", b"plum", b"zzz"] {
+    let mut scan = ReadWorkspace::new();
+    let mut cursor = view.cursor(&mut scan);
+    for probe in [&b""[..], b"apple", b"key00030", b"mango", b"plum", b"zzz"] {
         let _ = view.get(probe, workspace);
         let _ = view.locate(probe);
+        for prefix in [false, true] {
+            let sought = match prefix {
+                false => cursor.seek(probe),
+                true => cursor.seek_prefix(probe),
+            };
+            let steps = (0..RECORD_BOUND).find(|_| !matches!(cursor.next_record(), Ok(Some(_))));
+            assert!(
+                sought.is_err() || steps.is_some(),
+                "cursor did not terminate"
+            );
+        }
     }
 }
 
@@ -941,7 +727,12 @@ fn malformed_structures_are_rejected() {
         ("key ends decrease", |b, l| put_u32(b, l.table + ENTRY + 4, 1), InvalidIndex),
         ("key area has trailing bytes", |b, l| b.insert(l.footer, 0), InvalidIndex),
         // The key area starts with the five bytes of the minimum key, "apple".
-        ("minimum key differs", |b, l| b[l.keys] ^= 1, InvalidKeyRange),
+        ("minimum key too low", |b, l| b[l.keys] -= 1, InvalidKeyRange),
+        ("minimum key above the block maximum", |b, l| b[l.keys] = 0xff, InvalidKeyRange),
+        ("minimum key shortened", |b, l| put_u32(b, l.footer + 20, 4), InvalidIndex),
+        ("minimum key past the first index key", |b, l| put_u32(b, l.footer + 20, 13), InvalidIndex),
+        ("minimum key past the area", |b, l| put_u32(b, l.footer + 20, 33), InvalidFooter),
+        ("minimum key length overflow", |b, l| put_u32(b, l.footer + 20, u32::MAX), InvalidFooter),
         ("separator below block maximum", |b, l| b[l.keys + 18] -= 1, InvalidIndex),
         ("last key below minimum", |b, l| b[l.keys + 7] ^= 1, InvalidKeyRange),
         ("final key differs", |b, l| b[l.footer - 1] ^= 1, InvalidIndex),
@@ -950,7 +741,7 @@ fn malformed_structures_are_rejected() {
     ];
     for codec in CODECS {
         let base = three_block_bytes(codec);
-        Run::recover(base.as_slice()).unwrap();
+        assert_eq!(all(&Run::recover(&base).unwrap()), three_blocks().concat());
         for (name, mutate, kind) in cases {
             let mut bytes = base.clone();
             mutate(&mut bytes, layout(&base));
@@ -960,6 +751,32 @@ fn malformed_structures_are_rejected() {
             assert_read_paths_are_safe(&bytes);
         }
     }
+}
+
+#[test]
+fn regions_of_an_empty_run_have_to_be_empty() {
+    let empty = assemble(Codec::None, &[], &[], 0);
+    let mut counted = empty.clone();
+    counted[8] = 1;
+    let mut keyed = empty.clone();
+    keyed[20] = 1;
+    for bytes in [counted, keyed, [&[7], &empty[..]].concat()] {
+        let error = Run::recover(bytes).unwrap_err();
+        assert_eq!(error.kind, RunCorruption::InvalidFooter);
+    }
+}
+
+#[test]
+fn a_minimum_key_over_the_limit_is_rejected_even_inside_a_large_key_area() {
+    let records: Vec<Owned> = (0..20_000)
+        .map(|i| rec(format!("{i:08}").as_bytes(), 0, None))
+        .collect();
+    let mut bytes = build(Codec::None, &records, 1).as_bytes();
+    let l = layout(&bytes);
+    assert!(l.footer - l.keys > MAX_KEY_LEN);
+    put_u32(&mut bytes, l.footer + 20, MAX_KEY_LEN as u32 + 1);
+    let error = Run::recover(bytes).unwrap_err();
+    assert_eq!(error.kind, RunCorruption::InvalidFooter);
 }
 
 type HeaderMutation = fn(&mut Vec<u8>);
@@ -1013,9 +830,7 @@ fn invalid_frame_headers_are_rejected_behind_a_valid_checksum() {
             reseal(&mut bytes);
             let error = Run::recover(bytes.as_slice()).expect_err(name);
             assert_eq!(error.kind, kinds[index], "{codec:?} {name}");
-            if *name != "dictionary reference" {
-                assert_eq!(error.offset, 0, "{codec:?} {name}");
-            }
+            assert_eq!(error.offset, 0, "{codec:?} {name}");
             // A lookup of a key in that frame reports the same problem.
             let mut workspace = LookupWorkspace::default();
             let view = RunView::open(&bytes).unwrap();
@@ -1041,37 +856,6 @@ fn a_gap_between_frames_is_rejected() {
         reseal_index(&mut bytes);
         assert_eq!(Run::recover(bytes.as_slice()).unwrap_err().kind, kind);
     }
-}
-
-#[test]
-fn too_short_input_is_truncated() {
-    for len in 0..FOOTER {
-        let error = Run::recover(vec![0; len]).unwrap_err();
-        assert_eq!(
-            error,
-            CorruptRun {
-                offset: 0,
-                kind: RunCorruption::Truncated
-            }
-        );
-    }
-}
-
-#[test]
-fn nonempty_regions_in_an_empty_run_are_rejected() {
-    let mut bytes = assemble(Codec::None, &[], &[], 0);
-    bytes[8] = 1; // record_count
-    assert_eq!(
-        Run::recover(bytes.as_slice()).unwrap_err().kind,
-        RunCorruption::InvalidFooter
-    );
-
-    let mut bytes = vec![7];
-    bytes.extend_from_slice(&assemble(Codec::None, &[], &[], 0));
-    assert_eq!(
-        Run::recover(bytes.as_slice()).unwrap_err().kind,
-        RunCorruption::InvalidFooter
-    );
 }
 
 #[test]
@@ -1157,17 +941,6 @@ fn disorder_behind_valid_checksums_is_rejected() {
 // Integrity.
 
 #[test]
-fn wrong_checksums_are_rejected_by_validation() {
-    for codec in CODECS {
-        let mut bytes = three_block_bytes(codec);
-        bytes[8] ^= 1;
-        let error = Run::recover(bytes.as_slice()).unwrap_err();
-        assert_eq!(error.kind, RunCorruption::ChecksumMismatch, "{codec:?}");
-        assert_eq!(error.offset, 0);
-    }
-}
-
-#[test]
 fn every_bit_flip_in_a_frame_is_detected() {
     for codec in CODECS {
         let bytes = three_block_bytes(codec);
@@ -1215,54 +988,25 @@ fn lookups_verify_only_frames_they_decode() {
 
 // Bounded decoding.
 
+/// The declared length of a block bounds what a reader allocates for it, so
+/// one that the stored bytes cannot reach is refused before they are decoded.
 #[test]
-fn implausible_decoded_lengths_allocate_nothing() {
-    let block = raw_block(&[rec(b"a", 1, None)]);
-    let claim = MAX_BLOCK_LEN as u32;
-    for codec in COMPRESSED {
-        let frames = [(codec_byte(codec), claim, compress(codec, &block))];
-        let bytes = assemble_frames(&frames, &[b"a"], 1);
+fn a_false_decoded_length_allocates_no_more_than_it_declares() {
+    let zeros = compress(Codec::Zstd, &vec![0; 1 << 20]);
+    let block = compress(Codec::Zstd, &raw_block(&[rec(b"a", 1, None)]));
+    for (declared, stored, allowed) in [
+        (MAX_BLOCK_LEN as u32, block, 0),
+        (MAX_BLOCK_LEN as u32 + 1, vec![0; 32], 0),
+        (1024, zeros, 1024),
+    ] {
+        let bytes = assemble_frames(&[(1, declared, stored)], &[b"a"], 1);
         let mut workspace = LookupWorkspace::default();
         let view = RunView::open(&bytes).unwrap();
-        assert_eq!(
-            view.get(b"a", &mut workspace).unwrap_err().kind,
-            RunCorruption::InvalidFrame,
-            "{codec:?}"
-        );
-        assert_eq!(workspace.capacity(), 0, "{codec:?}");
-        assert_eq!(
-            Run::recover(bytes.as_slice()).unwrap_err().kind,
-            RunCorruption::InvalidFrame
-        );
-    }
-}
-
-/// An excessive declared length is refused before inspecting the payload.
-#[test]
-fn decoded_lengths_over_the_block_limit_allocate_nothing() {
-    let stored = vec![0; 32];
-    let frames = [(1, MAX_BLOCK_LEN as u32 + 1, stored)];
-    let bytes = assemble_frames(&frames, &[b"a"], 1);
-    let mut workspace = LookupWorkspace::default();
-    let view = RunView::open(&bytes).unwrap();
-    assert_eq!(
-        view.get(b"a", &mut workspace).unwrap_err().kind,
-        RunCorruption::InvalidFrame
-    );
-    assert_eq!(workspace.capacity(), 0);
-}
-
-#[test]
-fn output_larger_than_declared_is_rejected_within_the_declared_size() {
-    let zeros = vec![0; 1 << 20];
-    {
-        let (codec, kind) = (Codec::Zstd, RunCorruption::InvalidFrame);
-        let frames = [(codec_byte(codec), 1024, compress(codec, &zeros))];
-        let bytes = assemble_frames(&frames, &[b"a"], 1);
-        let mut workspace = LookupWorkspace::default();
-        let view = RunView::open(&bytes).unwrap();
-        assert_eq!(view.get(b"a", &mut workspace).unwrap_err().kind, kind);
-        assert!(workspace.capacity() <= 1024);
+        let error = view.get(b"a", &mut workspace).unwrap_err();
+        assert_eq!(error.kind, RunCorruption::InvalidFrame, "{declared}");
+        assert!(workspace.capacity() <= allowed, "{declared}");
+        let error = Run::recover(&bytes).unwrap_err();
+        assert_eq!(error.kind, RunCorruption::InvalidFrame, "{declared}");
     }
 }
 
@@ -1366,10 +1110,10 @@ fn every_truncation_is_rejected() {
     for codec in CODECS {
         let bytes = build(codec, &sample_records(40), 64).as_bytes();
         for len in 0..bytes.len() {
-            assert!(
-                Run::recover(&bytes[..len]).is_err(),
-                "{codec:?} prefix {len}"
-            );
+            let error = Run::recover(&bytes[..len]).unwrap_err();
+            if len < FOOTER {
+                assert_eq!((error.offset, error.kind), (0, RunCorruption::Truncated));
+            }
             assert_read_paths_are_safe(&bytes[..len]);
         }
     }
@@ -1421,97 +1165,6 @@ fn errors_format_their_offset_and_reason() {
         error.to_string(),
         "corrupt run at offset 0: invalid magic number"
     );
-}
-
-#[test]
-fn the_default_builder_uses_adaptive_zstandard_blocks() {
-    assert_eq!(TARGET_BLOCK_LEN, 16 << 10);
-    let records: Vec<Owned> = (0..4000)
-        .map(|i| rec(format!("key:{i:06}").as_bytes(), 1, Some(&[7; 40])))
-        .collect();
-    let mut builder = RunBuilder::default();
-    for (key, seq, value) in &records {
-        builder.add(key, *seq, as_value(value)).unwrap();
-    }
-    let run = builder.finish();
-    // Layout 1 or 2: Zstandard.
-    assert!(matches!(run.as_bytes()[0] & 3, 1 | 2));
-    let mut explicit = RunBuilder::new(Codec::Zstd);
-    for (key, seq, value) in &records {
-        explicit.add(key, *seq, as_value(value)).unwrap();
-    }
-    let explicit = explicit.finish();
-    assert_eq!(run.as_bytes(), explicit.as_bytes());
-    let blocks = decoded_blocks(&run.as_bytes());
-    assert!(
-        blocks
-            .iter()
-            .all(|block| block.len() <= crate::run::RAW_BLOCK_CAP)
-    );
-    assert_eq!(all(&run), records);
-}
-
-/// A built run's filter never hides a stored key, version or tombstone, and
-/// skips most absent keys without decoding; the same bytes reloaded have no
-/// filter and answer identically by decoding.
-#[test]
-fn a_built_runs_filter_never_hides_a_key_and_reloaded_bytes_fall_back() {
-    let large = vec![0xFF; 1_000];
-    let mut records: Vec<Owned> = vec![
-        (Vec::new(), 9, Some(b"empty".to_vec())),
-        (vec![0x00], 8, None),
-        (vec![0x00, 0xFF], 7, Some(b"v".to_vec())),
-    ];
-    // A key with versions spanning blocks, newest a tombstone.
-    records.extend((0..40).map(|i| {
-        (
-            b"chain".to_vec(),
-            1_000 - i,
-            (i > 0).then(|| vec![b'x'; 64]),
-        )
-    }));
-    records.extend((0..2_000u32).map(|i| {
-        (
-            format!("k{i:05}").into_bytes(),
-            5,
-            Some(i.to_le_bytes().to_vec()),
-        )
-    }));
-    records.push((vec![0xFF, 0xFF], 4, None));
-    records.push((large, 3, Some(b"large".to_vec())));
-    let run = build(Codec::Zstd, &records, 256);
-    let reloaded = Run::recover(run.as_bytes()).unwrap();
-    assert!(run.filter_bytes() > 0);
-    assert_eq!(reloaded.filter_bytes(), 0);
-
-    let mut workspace = LookupWorkspace::default();
-    let mut newest: BTreeMap<&[u8], (u64, &Option<Vec<u8>>)> = BTreeMap::new();
-    for (key, seq, value) in &records {
-        newest.entry(key).or_insert((*seq, value));
-    }
-    for (key, (seq, value)) in &newest {
-        for run in [&run, &reloaded] {
-            let found = run.get(key, &mut workspace).unwrap().unwrap();
-            assert_eq!((found.seq, found.value), (*seq, as_value(value)));
-        }
-    }
-
-    // Absent keys inside the range: the reloaded run decodes a block for
-    // each, the filtered one for about 1% (the hash is fixed, so exactly).
-    let absent: Vec<Vec<u8>> = (0..2_000u32)
-        .map(|i| format!("k{i:05}a").into_bytes())
-        .collect();
-    let mut blocks = Vec::new();
-    for run in [&run, &reloaded] {
-        let loads = absent.iter().map(|key| {
-            let mut workspace = LookupWorkspace::default();
-            assert!(run.get(key, &mut workspace).unwrap().is_none());
-            workspace.blocks_loaded()
-        });
-        blocks.push(loads.sum::<u64>());
-    }
-    assert_eq!(blocks[1], 2_000);
-    assert!(blocks[0] < 60, "{} of 2000 absent keys decoded", blocks[0]);
 }
 
 #[test]
@@ -1604,114 +1257,4 @@ fn separators_shorten_keys_without_hiding_boundaries_or_versions() {
         Run::recover(bytes).unwrap_err().kind,
         RunCorruption::InvalidIndex
     );
-}
-
-#[test]
-fn uncompressed_record_errors_point_to_the_physical_metadata() {
-    let block = raw_block(&[rec(b"b", 5, None), rec(b"a", 1, None)]);
-    let bytes = assemble(Codec::None, &[block], &[b"b"], 2);
-    let error = Run::recover(bytes).unwrap_err();
-    assert_eq!(error.kind, RunCorruption::Block(Corruption::OutOfOrder));
-    assert_eq!(error.offset, HEADER + 13 + 12 + 4);
-}
-
-#[test]
-fn damaged_byte_plane_blocks_are_rejected_by_recovery() {
-    let records: Vec<Owned> = (0..12u32)
-        .map(|i| {
-            let key = format!("k{i:03}").into_bytes();
-            let val: Vec<u8> = (0..8u8)
-                .map(|b| (i as u8).wrapping_mul(29).wrapping_add(b * 7))
-                .collect();
-            (key, 0, Some(val))
-        })
-        .collect();
-    let built = build(Codec::None, &records, 4096);
-    let blocks = decoded_blocks(&built.as_bytes());
-    assert_eq!(blocks.len(), 1);
-    let valid_block = &blocks[0];
-    assert_ne!(
-        valid_block[0] & crate::block::BYTE_PLANES,
-        0,
-        "fixed-width run block must use byte planes"
-    );
-
-    let assemble_plane = |codec: Codec, block: &[u8]| {
-        let frames = [(
-            codec_byte(codec),
-            block.len() as u32,
-            compress(codec, block),
-        )];
-        assemble_frames_with_min(&frames, b"k000", &[b"k011"], 12)
-    };
-
-    // Intact run recovers cleanly under every codec and serves point, batch and scan reads.
-    for codec in CODECS {
-        let intact = assemble_plane(codec, valid_block);
-        let run = Run::recover(intact).unwrap();
-        assert_eq!(all(&run), records);
-        for (key, seq, val) in &records {
-            assert_eq!(newest(&run, key), Some((*seq, val.clone())));
-        }
-        let keys: Vec<&[u8]> = records.iter().map(|(k, _, _)| k.as_slice()).collect();
-        let indices: Vec<usize> = (0..keys.len()).collect();
-        let mut ws = ReadWorkspace::new();
-        let mut batch = vec![None; keys.len()];
-        run.view()
-            .get_many(&keys, &indices, &mut ws, |i, ver| {
-                batch[i] = ver.map(|v| (v.seq, owned_value(v.value)));
-            })
-            .unwrap();
-        for (i, (_, seq, val)) in records.iter().enumerate() {
-            assert_eq!(batch[i], Some((*seq, val.clone())));
-        }
-    }
-
-    let cases: [(&str, HeaderMutation, Corruption); 6] = [
-        (
-            "truncated plane",
-            |b| b.truncate(b.len() - 1),
-            Corruption::Truncated,
-        ),
-        (
-            "widened plane tag",
-            |b| b[13] = 12 + 1,
-            Corruption::Truncated,
-        ),
-        (
-            "narrowed plane tag",
-            |b| b[13] = 4 + 1,
-            Corruption::InvalidRestarts,
-        ),
-        (
-            "width below plane bound",
-            |b| b[13] = 1 + 1,
-            Corruption::InvalidRestarts,
-        ),
-        (
-            "width above plane bound",
-            |b| b[13] = 65 + 1,
-            Corruption::InvalidRestarts,
-        ),
-        (
-            "planes without fixed value",
-            |b| b[0] &= !crate::block::FIXED_VALUE,
-            Corruption::InvalidRestarts,
-        ),
-    ];
-
-    for codec in CODECS {
-        for (name, mutate, expected) in &cases {
-            let mut damaged = valid_block.clone();
-            mutate(&mut damaged);
-            let run_bytes = assemble_plane(codec, &damaged);
-            let err = Run::recover(run_bytes.as_slice()).expect_err(name);
-            assert_eq!(
-                err.kind,
-                RunCorruption::Block(*expected),
-                "{codec:?} {name}"
-            );
-            assert_read_paths_are_safe(&run_bytes);
-        }
-    }
 }

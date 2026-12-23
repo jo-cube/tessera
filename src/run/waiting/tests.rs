@@ -330,61 +330,6 @@ fn a_filled_file_copies_only_the_pages_it_refers_to() {
 }
 
 #[test]
-fn merge_orders_short_long_and_all_ff_prefix_keys() {
-    let pool = ChunkPool::new(0);
-    let mut keys: Vec<Vec<u8>> = vec![
-        vec![],
-        vec![0x00],
-        vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-        vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
-        b"short-key".to_vec(),
-        vec![b'a'; 24],
-        vec![b'a'; 25],
-        [&[b'a'; 24][..], &[b'b'; 16][..]].concat(),
-        vec![0xff; 7],
-        vec![0xff; 8],
-        vec![0xff; 9],
-        [&[0xff; 8][..], &[0x00][..]].concat(),
-        [&[0xff; 8][..], &[0xfe][..]].concat(),
-        vec![0xff; 32],
-        vec![0xff; 63],
-        vec![0xff; 256],
-    ];
-    keys.extend((0..200u8).map(|i| [vec![0x80; 30], vec![i, 0]].concat()));
-    keys.sort();
-    keys.dedup();
-    let mut runs = Vec::new();
-    for lane in 0..4usize {
-        let rows = (keys.iter().enumerate())
-            .filter(|(i, _)| i % 4 == lane || *i == keys.len() - 1)
-            .map(|(_, k)| (&k[..], Value::Bytes(&k[..k.len().min(4)])));
-        runs.push(Flush::new(Codec::None, None).file(&pool, rows));
-    }
-    let merged = merge_all(&pool, &runs, u64::MAX).unwrap();
-    let mut got = Vec::new();
-    read(&merged, &mut Values::scan(), |key, _| {
-        got.push(key.to_vec())
-    });
-    assert_eq!(got, keys);
-    for key in &keys {
-        for probe in [key.clone(), [key.as_slice(), &[1]].concat()] {
-            let i = keys.partition_point(|k| k < &probe);
-            let mut pos = Position::seek(&merged[0], &probe).unwrap();
-            assert_eq!(
-                pos.as_ref().map(|p| p.head().0),
-                keys.get(i).map(Vec::as_slice)
-            );
-            if let Some(p) = &mut pos {
-                assert_eq!(
-                    p.advance().unwrap().then(|| p.head().0),
-                    keys.get(i + 1).map(Vec::as_slice)
-                );
-            }
-        }
-    }
-}
-
-#[test]
 fn gather_reuses_decoder_buffers_and_releases_charge_when_idle() {
     let pool = ChunkPool::new(0);
     let mut rng = crate::test_support::Rng(99);

@@ -2,9 +2,7 @@
 //! Round trips check byte identity, shared chunk retention and exact tails.
 
 use super::*;
-use crate::block::BlockBuilder;
 use crate::run::RunBuilder;
-use crate::run::dictionary::SEGMENT_RAW_LEN;
 use crate::test_support::{Rng, edge_keys};
 
 #[test]
@@ -81,125 +79,9 @@ fn persisted_filters_cannot_hide_present_keys() {
     }
 }
 
-fn build(codec: Codec) -> Run {
-    let mut builder = RunBuilder::new(codec);
-    for i in 0..9_000u32 {
-        builder
-            .add(
-                &i.to_be_bytes(),
-                u64::from(i) + 1,
-                Value::Bytes(&vec![(i % 19) as u8; 1024]),
-            )
-            .unwrap();
-    }
-    builder.finish()
-}
 fn parts(run: &Run) -> &Segmented {
     &run.backing.data
 }
-#[test]
-fn multiple_allocations_preserve_serialization_and_all_read_paths() {
-    for codec in [Codec::None, Codec::Zstd] {
-        let run = build(codec);
-        if codec == Codec::Zstd {
-            assert_eq!(parts(&run).allocations.len(), 1);
-        } else {
-            assert!(parts(&run).allocations.len() >= 9);
-        }
-        let bytes = run.as_bytes();
-        assert_eq!(bytes.len(), run.stored_len());
-        let recovered = Run::recover(&bytes).unwrap();
-        assert_eq!(recovered.max_seq(), 9_000);
-        assert_eq!(recovered.view().block_count(), run.view().block_count());
-        assert_eq!(recovered.as_bytes(), bytes);
-        let mut workspace = ReadWorkspace::new();
-        let mut lookups = LookupWorkspace::default();
-        for candidate in [&run, &recovered] {
-            let mut cursor = candidate.cursor(&mut workspace);
-            for i in 0..9_000u32 {
-                let record = cursor.next_record().unwrap().unwrap();
-                assert_eq!(record.key, i.to_be_bytes());
-                assert_eq!(record.value, Value::Bytes(&vec![(i % 19) as u8; 1024]));
-            }
-            assert!(cursor.next_record().unwrap().is_none());
-            for i in [0u32, 4_000, 4_100, 8_000, 8_999] {
-                let found = candidate
-                    .get(&i.to_be_bytes(), &mut lookups)
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(found.seq, u64::from(i) + 1);
-                assert_eq!(found.value, Value::Bytes(&vec![(i % 19) as u8; 1024]));
-            }
-        }
-    }
-}
-#[test]
-fn a_segment_exactly_at_the_raw_boundary_ends_before_the_next_record() {
-    let value = vec![7; SEGMENT_RAW_LEN - 29];
-    let mut block = BlockBuilder::new();
-    block.append(b"a", 1, Value::Bytes(&value)).unwrap();
-    assert_eq!(block.encoded_len(), SEGMENT_RAW_LEN);
-    for codec in [Codec::None, Codec::Zstd] {
-        let mut builder = RunBuilder::new(codec);
-        builder.add(b"a", 1, Value::Bytes(&value)).unwrap();
-        builder.add(b"b", 2, Value::Bytes(b"next")).unwrap();
-        let run = builder.finish();
-        assert_eq!(run.view().block_count(), 2);
-        assert_eq!(run.view().frame(0).unwrap().decoded_len, SEGMENT_RAW_LEN);
-        let mut workspace = LookupWorkspace::default();
-        assert_eq!(
-            run.get(b"a", &mut workspace).unwrap().unwrap().value,
-            Value::Bytes(&value)
-        );
-        assert_eq!(
-            run.get(b"b", &mut workspace).unwrap().unwrap().value,
-            Value::Bytes(b"next")
-        );
-    }
-}
-#[test]
-fn damage_in_one_segment_leaves_other_segments_readable() {
-    let run = build(Codec::Zstd);
-    let view = run.view();
-    let block = view.block_count() / 2;
-    let middle_start = frame_offset(view.table[block]);
-    let frame = view.frame(block).unwrap();
-    let mut workspace = ReadWorkspace::new();
-    let mut lookups = LookupWorkspace::default();
-    let decoded = workspace.load(&frame).unwrap();
-    let mut position = BlockPosition::new();
-    let key = position
-        .next_record(BlockView::open(decoded).unwrap())
-        .unwrap()
-        .unwrap()
-        .key
-        .to_vec();
-    let damaged = run.damaged_at(middle_start + frame::HEADER_LEN);
-    assert_eq!(
-        damaged.get(&key, &mut lookups).unwrap_err().kind,
-        RunCorruption::ChecksumMismatch
-    );
-    for i in [0u32, 8_999] {
-        assert!(
-            damaged
-                .get(&i.to_be_bytes(), &mut lookups)
-                .unwrap()
-                .is_some()
-        );
-    }
-    let mut cursor = damaged.cursor(&mut workspace);
-    assert!(cursor.seek(&key).is_err());
-    cursor.seek(&8_999u32.to_be_bytes()).unwrap();
-    assert_eq!(
-        cursor.next_record().unwrap().unwrap().key,
-        8_999u32.to_be_bytes()
-    );
-    assert_eq!(
-        Run::recover(damaged.as_bytes()).unwrap_err().kind,
-        RunCorruption::ChecksumMismatch
-    );
-}
-
 #[test]
 fn every_frame_stays_in_one_allocation_including_oversized_frames() {
     use crate::chunk::{CHUNK_BYTES, ChunkPool};

@@ -13,12 +13,6 @@ impl<'a> RunView<'a> {
         self.table.len()
     }
 
-    /// Returns the number of segments.
-    #[cfg(test)]
-    pub(crate) fn segment_count(self) -> usize {
-        0
-    }
-
     /// The `(records, payload_bytes)` of `block` if every record has
     /// sequence 0 and a value, or `None`. Views of borrowed bytes report
     /// `None` for every block.
