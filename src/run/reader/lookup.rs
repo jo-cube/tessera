@@ -24,8 +24,6 @@ pub(super) const ABSENT_STREAK: u8 = 3;
 /// dictionary, since each call names its dictionary.
 #[derive(Default)]
 pub(crate) struct LookupWorkspace {
-    /// Reused directory traversal scratch, storing ranks rather than sources.
-    pub(in crate::run) candidates: crate::run::logical::LookupQueue,
     buffers: [DecodeSlot; 2],
     gathered: [ValueBuffer; 2],
     /// The common point get loads one block; the second buffer preserves a
@@ -119,7 +117,7 @@ enum Located<'a> {
 
 impl LookupWorkspace {
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.capacity() + self.candidates.capacity() * size_of::<(u64, usize, usize)>()
+        self.capacity()
     }
 
     /// Returns owned decoding capacity; shared block bytes are excluded.
@@ -200,10 +198,6 @@ impl LookupWorkspace {
 
     /// Releases evicted shared blocks and owned scratch larger than `bytes`.
     pub(crate) fn trim(&mut self, bytes: usize) {
-        self.candidates.clear();
-        if self.candidates.capacity() * size_of::<(u64, usize, usize)>() > bytes {
-            self.candidates = crate::run::logical::LookupQueue::new();
-        }
         for (buffer, memo) in self.buffers.iter_mut().zip(&mut self.memo) {
             if buffer.trim(bytes) {
                 *memo = None;

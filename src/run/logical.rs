@@ -2,7 +2,6 @@
 //! prune only inputs that cannot decide a key; equal deciding sequences are
 //! checked for conflicting copies so input order cannot choose a value.
 
-use std::collections::BinaryHeap;
 use std::fmt;
 
 #[cfg(test)]
@@ -10,16 +9,13 @@ use crate::block::Value;
 
 use super::CorruptRun;
 #[cfg(test)]
-use super::cache::BlockCache;
-#[cfg(test)]
 use super::filter::PrefixProbe;
 
 #[cfg(test)]
 use super::merge::MergeCursor;
 use super::merge::MergeWorkspace;
-use super::reader::LookupWorkspace;
 #[cfg(test)]
-use super::reader::{Found, Run, RunView};
+use super::reader::{Found, LookupWorkspace, Run, RunView};
 
 /// A fixed collection of immutable runs, read as the latest state of each key.
 ///
@@ -41,18 +37,13 @@ pub struct RunSet<'a> {
     runs: &'a [RunView<'a>],
 }
 
-/// Reusable storage for logical reads: a [`MergeWorkspace`] for scans, which
-/// keeps a buffer per run, storage for point lookups, which keeps two
-/// whatever the number of runs, and one key.
+/// Scan buffers and the last key decided by the merge.
 #[derive(Debug, Default)]
 pub struct LogicalWorkspace {
     pub(crate) merge: MergeWorkspace,
-    lookup: LookupWorkspace,
     pub(crate) key: Vec<u8>,
-    #[cfg(feature = "diagnostics")]
-    filter_probes: u64,
-    #[cfg(feature = "diagnostics")]
-    filter_false_positives: u64,
+    #[cfg(test)]
+    lookup: LookupWorkspace,
 }
 
 /// The latest live value of a key.
@@ -138,65 +129,34 @@ pub(super) fn conflict(key: &[u8], seq: u64, lower: usize, higher: usize) -> Rea
 
 impl LogicalWorkspace {
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.merge.retained_bytes() + self.lookup.retained_bytes() + self.key.capacity()
+        self.merge.retained_bytes() + self.key.capacity()
     }
 
+    pub(crate) fn trim(&mut self, bytes: usize) {
+        self.merge.trim(bytes);
+    }
+}
+
+#[cfg(test)]
+impl LogicalWorkspace {
     /// Creates an empty workspace, which allocates nothing until first used.
-    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Returns the decoded-block bytes retained across all inputs.
-    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub fn capacity(&self) -> usize {
         self.merge.capacity() + self.lookup.capacity()
     }
 
-    /// Returns the bytes held by decompression contexts, which Zstandard
-    /// allocates outside the Rust heap.
-    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
-    pub fn context_bytes(&self) -> usize {
-        self.merge.context_bytes() + self.lookup.context_bytes()
-    }
-
     /// Returns how many blocks reads through this workspace have loaded.
-    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub fn blocks_loaded(&self) -> u64 {
         self.merge.blocks_loaded() + self.lookup.blocks_loaded()
     }
 
     /// Returns how many times they decoded a block's values.
-    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub fn values_loaded(&self) -> u64 {
         self.merge.values_loaded() + self.lookup.values_loaded()
-    }
-
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn filter_probes(&self) -> u64 {
-        self.filter_probes
-    }
-
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn filter_false_positives(&self) -> u64 {
-        self.filter_false_positives
-    }
-
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn crc_bytes(&self) -> u64 {
-        self.merge.crc_bytes() + self.lookup.crc_bytes()
-    }
-
-    /// Raw bytes in blocks loaded through this workspace.
-    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
-    pub fn decoded_bytes(&self) -> u64 {
-        self.merge.decoded_bytes() + self.lookup.decoded_bytes()
-    }
-
-    /// Releases decoding buffers larger than `bytes`.
-    pub(crate) fn trim(&mut self, bytes: usize) {
-        self.merge.trim(bytes);
-        self.lookup.trim(bytes);
     }
 }
 
@@ -269,53 +229,21 @@ where
     I: IntoIterator<Item: LookupInput<'a>>,
     'a: 'r,
 {
-    latest_from(InOrder(runs.into_iter().enumerate()), key, workspace, None)
-}
-
-/// Finds the latest version over the runs `source` offers, each with its
-/// position, which a conflict reports. The source is told the sequence number of the newest
-/// version found so far, and may stop offering runs once none it has left can
-/// hold a version at or above it; one that does can still be checked for a
-/// conflicting copy. Blocks are shared through `cache`, if given.
-#[cfg(test)]
-pub(crate) fn latest_from<'a, 'r, S>(
-    mut source: S,
-    key: &[u8],
-    workspace: &'r mut LogicalWorkspace,
-    cache: Option<&BlockCache>,
-) -> Result<Option<LiveValue<'r>>, ReadError>
-where
-    S: LookupSource<'a>,
-    'a: 'r,
-{
     let lookup = &mut workspace.lookup;
-    lookup.candidates.clear();
     let mut newest = None;
     let mut hash = None;
     // Held until every run is read: a later run may supersede both copies.
     let mut disagreement = None;
-    while let Some((input, run)) =
-        source.next_run(key, newest.map(|(_, seq, _)| seq), &mut lookup.candidates)
-    {
+    for (input, run) in runs.into_iter().enumerate() {
         if newest.is_some_and(|(_, seq, _)| run.max_seq() < seq) {
             continue;
-        }
-        #[cfg(feature = "diagnostics")]
-        let probed = run.probes_filter(key);
-        #[cfg(feature = "diagnostics")]
-        if probed {
-            workspace.filter_probes += 1;
         }
         if run.excludes(key, &mut hash) {
             continue;
         }
         // Decodes into the buffer the newest version is not in.
         let buffer = newest.map_or(0, |(_, _, found): (_, _, Found<'_>)| 1 - found.buffer);
-        let Some((seq, found)) = lookup.get(run.view(), key, buffer, cache)? else {
-            #[cfg(feature = "diagnostics")]
-            if probed {
-                workspace.filter_false_positives += 1;
-            }
+        let Some((seq, found)) = lookup.get(run.view(), key, buffer, None)? else {
             continue;
         };
         match newest {
@@ -343,46 +271,7 @@ where
     )
 }
 
-/// Reusable pending bounds and rank ranges. A zero-length range names a run;
-/// a nonempty range names an index page. No entry owns or borrows a source.
-pub(crate) type LookupQueue = BinaryHeap<(u64, usize, usize)>;
-
-/// The runs a lookup reads, offered one at a time.
-#[cfg(test)]
-pub(crate) trait LookupSource<'a> {
-    type Run: LookupInput<'a>;
-
-    /// Returns the next run that may hold a version of `key`, with its
-    /// position, or `None` when none is left. With `floor`, the sequence
-    /// number of the newest version found, a source may end early once every
-    /// run it has left holds only older versions; it must still offer a run
-    /// that may hold a version with exactly that sequence number.
-    fn next_run(
-        &mut self,
-        key: &[u8],
-        floor: Option<u64>,
-        queue: &mut LookupQueue,
-    ) -> Option<(usize, Self::Run)>;
-}
-
-/// Every run, in the order given; positions count from 0.
-#[cfg(test)]
-struct InOrder<I>(I);
-
-#[cfg(test)]
-impl<'a, R, I> LookupSource<'a> for InOrder<I>
-where
-    R: LookupInput<'a>,
-    I: Iterator<Item = (usize, R)>,
-{
-    type Run = R;
-
-    fn next_run(&mut self, _: &[u8], _: Option<u64>, _: &mut LookupQueue) -> Option<(usize, R)> {
-        self.0.next()
-    }
-}
-
-/// A run as [`latest_from`] reads it: what rules it out without opening it,
+/// A run as [`latest_in`] reads it: what rules it out without opening it,
 /// and the view it reads otherwise.
 #[cfg(test)]
 pub(crate) trait LookupInput<'a>: Copy {
@@ -394,11 +283,6 @@ pub(crate) trait LookupInput<'a>: Copy {
     fn excludes(self, key: &[u8], hash: &mut Option<u64>) -> bool;
 
     fn view(self) -> RunView<'a>;
-
-    #[cfg(feature = "diagnostics")]
-    fn probes_filter(self, _key: &[u8]) -> bool {
-        false
-    }
 }
 
 /// A bare view has no filter and no sequence bound, so it is always read; a
@@ -426,14 +310,6 @@ impl<'a, B: AsRef<[u8]>> LookupInput<'a> for &'a Run<B> {
 
     fn excludes(self, key: &[u8], hash: &mut Option<u64>) -> bool {
         Run::excludes(self, key, hash)
-    }
-
-    #[cfg(feature = "diagnostics")]
-    fn probes_filter(self, key: &[u8]) -> bool {
-        self.filter().is_some()
-            && self
-                .key_range()
-                .is_some_and(|range| range.min <= key && key <= range.max)
     }
 
     fn view(self) -> RunView<'a> {

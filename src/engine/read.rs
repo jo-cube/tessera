@@ -962,24 +962,19 @@ impl<'a> Reader<'a> {
     #[cfg(any(test, feature = "diagnostics"))]
     fn cumulative(&self) -> ReaderCounters {
         let Buffers { logical, multi, .. } = &self.buffers;
+        let merge = &logical.merge;
         let mut total = ReaderCounters {
-            blocks_loaded: logical.blocks_loaded() + multi.blocks_loaded(),
-            values_loaded: logical.values_loaded() + multi.values_loaded(),
-            decoded_bytes: logical.decoded_bytes() + multi.decoded_bytes(),
-            #[cfg(feature = "diagnostics")]
-            filter_probes: logical.filter_probes(),
-            #[cfg(not(feature = "diagnostics"))]
+            blocks_loaded: merge.blocks_loaded() + multi.blocks_loaded(),
+            values_loaded: merge.values_loaded() + multi.values_loaded(),
+            decoded_bytes: merge.decoded_bytes() + multi.decoded_bytes(),
             filter_probes: 0,
-            #[cfg(feature = "diagnostics")]
-            filter_false_positives: logical.filter_false_positives(),
-            #[cfg(not(feature = "diagnostics"))]
             filter_false_positives: 0,
             #[cfg(feature = "diagnostics")]
-            crc_bytes: logical.crc_bytes() + multi.crc_bytes(),
+            crc_bytes: merge.crc_bytes() + multi.crc_bytes(),
             #[cfg(not(feature = "diagnostics"))]
             crc_bytes: 0,
-            capacity: logical.capacity() + multi.capacity(),
-            context_bytes: logical.context_bytes() + multi.context_bytes(),
+            capacity: merge.capacity() + multi.capacity(),
+            context_bytes: merge.context_bytes() + multi.context_bytes(),
         };
         if let Some(point) = &self.buffers.point {
             point.count(&mut total);
