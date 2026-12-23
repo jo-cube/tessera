@@ -3,8 +3,7 @@
 
 use super::super::keyspaces::KeyPrefix;
 use super::*;
-use crate::memtable::Record;
-use crate::memtable::{Key, TableView};
+use crate::memtable::{Key, Record, TableView};
 use crate::run::waiting::persist::Object;
 
 /// The boundaries of a commit, in the order they are reached. Production code

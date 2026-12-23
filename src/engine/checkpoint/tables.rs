@@ -2,8 +2,8 @@
 //! checkpoint's ceiling, held beside its runs and never published as runs.
 //!
 //! Each file holds one cohort's records with sequence numbers in
-//! `(from, to]`: the records written or overwritten since the cohort's
-//! previous file. Little-endian throughout:
+//! `(from, to]`: the latest visible updates to live keys since the cohort's
+//! previous file, including deletions. Little-endian throughout:
 //!
 //! | Field | Bytes |
 //! | --- | --- |
@@ -15,8 +15,7 @@
 use super::super::keyspaces::KeyPrefix;
 use super::*;
 use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Value};
-use crate::memtable::FrozenMemtable;
-use crate::memtable::Record;
+use crate::memtable::{FrozenMemtable, Record};
 
 const TABLE_MAGIC: [u8; 8] = *b"TSRTBL\0\x02";
 const HEADER_LEN: usize = 56;

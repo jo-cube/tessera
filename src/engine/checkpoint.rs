@@ -1,35 +1,18 @@
-//! Checkpoints: the state at one sequence number, written to a directory and
-//! read back from it.
+//! A checkpoint saves the state at one sequence ceiling. The writer pins views
+//! under the partition and metadata locks, then releases them before file I/O.
+//! Each `ckpt-<20-digit generation>` contains a [`Manifest`] referring to
+//! shared files in `data/`.
 //!
-//! A commit pins the state under every lock, which copies no record, and
-//! writes it while writers go on (`write.rs`). Its data files are shared by all
-//! generations and never change (`files.rs`, `tables.rs`). A generation has
-//! one file of its own, the [`Manifest`], which lists the data files it needs
-//! and holds the rest of the state. `CURRENT` names the committed generation.
+//! Sync new data and its directory before the manifest. Sync the manifest
+//! and its directories before renaming the synced `CURRENT.tmp` to `CURRENT`.
+//! A crash before the rename leaves the previous selection in place. After
+//! the rename the choice is uncertain until the store directory sync succeeds.
+//! Only then try to remove files outside the last two generations.
 //!
-//! A commit reaches the disk in this order:
-//!
-//! 1. the data files that the directory lacks, each synced
-//!    before it gets its name;
-//! 2. the manifest in the new folder `ckpt-<20-digit generation>`;
-//! 3. `CURRENT.tmp`, renamed over `CURRENT`, which is the commit;
-//! 4. the removal of files that neither this generation nor the one before
-//!    it needs, once the rename is synced.
-//!
-//! Steps 1 to 3 are each synced before the next. So a crash before the rename
-//! leaves `CURRENT` naming the previous generation, of which nothing has been
-//! touched, and a crash after it leaves a new generation that is complete.
-//! The next commit removes what is left over.
-//!
-//! Opening reads exactly the generation in `CURRENT`, checks every file and
-//! changes none (`recover.rs`). The writer runs the checks of the manifest
-//! and of the schedule in it before it commits, so that no commit replaces a
-//! generation that opens by one that does not.
-//!
-//! This holds on a local POSIX file system on which syncing files and folders
-//! and renaming work as specified, with no other program changing the
-//! directory. [`lock`] keeps other engines out. Checksums find damage and
-//! cannot repair it.
+//! Commit checks the manifest and schedule, but may reuse data by length.
+//! Recovery follows `CURRENT` and checks the referenced files. Checksums can
+//! detect damage, not repair it. These operations rely on local file and
+//! directory sync, atomic rename and exclusive use of the directory.
 
 use crate::chunk::{ChunkPool, free_reserve};
 

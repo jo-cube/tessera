@@ -1,17 +1,8 @@
-//! The data files of a checkpoint directory: what they are called, what they
-//! hold, and how one is written, reused, read and removed.
-//!
-//! All generations share them. A data file is named by its ID, and no ID is
-//! given twice, so a file never changes: a new one is written under a
-//! temporary name, synced and renamed. Under its final name it is whole.
-//!
-//! The data folder holds dictionaries, packed runs and their filters,
-//! waiting files and unflushed table records.
-//!
-//! A manifest lists the files its generation needs, each with its length and
-//! checksum. A commit writes only those the directory does not have. It takes
-//! a file of the recorded length for whole and does not read it: opening
-//! checks every byte of every file.
+//! Generations share immutable files in `data/`. A dictionary name has 16
+//! hex digits. Packed runs with filters, waiting objects and table files
+//! use 32. Write new files under temporary names, sync and rename them.
+//! Reuse tests the recorded length. Opening checks the file against the
+//! length and checksum in the manifest.
 
 use super::*;
 
@@ -184,9 +175,9 @@ pub(super) fn run_file_len(run: &Run) -> u64 {
         as u64
 }
 
-/// Writes `run`'s file: the run, the words of its key filter and of its
-/// prefix filter, then the prefix rule's tag `u64`, the length of the key
-/// filter `u32`. The manifest checks the entire file.
+/// Writes the run, whole-key and prefix filters, then the prefix rule tag
+/// (`u64`) and whole-key filter length (`u32`). Returns the length and
+/// CRC-32 of the entire file for the manifest.
 pub(super) fn encode_run(run: &Run, out: impl Write) -> io::Result<Stamp> {
     let mut out = Summed::buffered(out);
     for bytes in run.chunks() {
