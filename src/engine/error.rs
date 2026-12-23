@@ -32,7 +32,8 @@ pub enum ErrorKind {
     Locked,
     /// A filesystem or thread startup failure.
     Io,
-    /// Stored data failed a check.
+    /// Data failed a check, a referenced file is missing or the checkpoint
+    /// format is unsupported.
     Corruption,
     /// The engine was closed.
     Stopped,
@@ -146,8 +147,10 @@ impl Error {
     }
 
     /// For an error from [`Engine::write_each`], the positions in its batch
-    /// whose operations were not applied, ascending: every position if the
-    /// call failed before applying any. Empty for errors from other calls.
+    /// whose operations were not applied, in ascending zero-based order.
+    /// If no operation was applied the slice contains every position.
+    /// Empty for errors from other calls. Use `.iter().copied()` to iterate
+    /// by value while the error is alive.
     ///
     /// [`Engine::write_each`]: crate::Engine::write_each
     pub fn unapplied_indices(&self) -> &[usize] {

@@ -2,14 +2,12 @@
 //! processing, written in safe Rust. It supports atomic batches across named
 //! keyspaces, consistent snapshots and explicit checkpoints.
 //!
-//! By default, sorted runs use Zstandard compression. Data is persisted to
-//! disk only on [`Engine::checkpoint`] or [`Engine::checkpoint_with`]. There is
-//! no write-ahead log: writes since the latest checkpoint are lost when the
-//! engine closes or the process exits.
+//! Only [checkpoints](#checkpoints) save state to disk. There is no
+//! write-ahead log. Keep enough input to replay changes since the saved
+//! state, including writes that raced the checkpoint.
 //!
-//! For task recipes, option trade-offs and internals see `README.md`,
-//! `docs/guide.md`, `docs/options.md`, `docs/performance.md` and
-//! `ARCHITECTURE.md` in the repository.
+//! See the [guide](https://github.com/jo-cube/tessera/blob/main/docs/guide.md)
+//! and [options reference](https://github.com/jo-cube/tessera/blob/main/docs/options.md).
 //!
 //! ```
 //! use tessera::{Engine, Options, WriteBatch};
@@ -53,52 +51,52 @@
 //!
 //! # Engines, keyspaces and reads
 //!
-//! [`Engine::open`] recovers a directory and holds `LOCK` until close;
-//! [`Engine::in_memory`] has no directory. `Engine`, [`Keyspace`] and
-//! [`Snapshot`] are cheap `Clone + Send + Sync` handles; dropping the last
-//! `Engine` and `Keyspace` handle (or calling [`Engine::close`]) stops workers
-//! and releases `LOCK` without writing. Writes spread across memtable
-//! partitions by [`Options::partition_key`]. [`Engine::keyspace_with`] sets
-//! a keyspace's [`KeyspaceOptions`], such as a [`PrefixFilter`] that lets
-//! prefix scans skip runs that lack the prefix; checkpoints save them.
-//! Keep one [`Reader`] per thread: [`Reader::get`], [`Reader::multi_get`] and
-//! [`Scan`] return values borrowing the reader's pooled buffers.
+//! [`Engine::open`] holds a directory lock. [`Engine::in_memory`] has no
+//! directory. Use [`Engine::keyspace`] to open or create a keyspace and
+//! [`Engine::existing_keyspace`] when a missing name matters.
+//!
+//! [`Engine::write`] makes a whole batch visible together. For independent
+//! updates [`Engine::write_each`] can succeed in part. On error inspect
+//! [`Error::unapplied_indices`] before retrying.
+//!
+//! Keep one [`Reader`] per thread. [`Reader::get`] and [`Reader::multi_get`]
+//! borrow the reader. A [`Scan`] lends one record at a time. For an owned
+//! value use [`Keyspace::get`].
 //!
 //! # Caches
 //!
-//! Two opt-in caches serve point reads that miss the memtables. The record
-//! cache ([`Options::record_cache_size`]) keeps the results of exact keys,
-//! tagged with the keyspace's publication generation. Rewriting files keeps
-//! that generation. Snapshots skip this cache. The block cache
-//! ([`Options::block_cache_size`]) shares decompressed blocks between reader
-//! threads and snapshots, for threads reading keys stored near each other.
-//! Both are off by default; see `docs/guide.md` for which fits a workload,
-//! sizing and charges.
+//! After a memtable miss, [`Options::record_cache_size`] enables reuse
+//! of exact answers, including misses, for latest gets and multi-gets.
+//! [`Options::block_cache_size`] shares decoded packed blocks across
+//! single-key gets, including through snapshots. Both default to zero.
+//! Scans bypass both.
 //!
 //! # Snapshots
 //!
-//! [`Engine::snapshot`] pins the published files and any tables needed to
-//! read all keyspaces at one moment. It holds no locks and remains
-//! readable after [`Engine::close`]. It keeps alive the
-//! memtables and runs it sees ([`Stats::snapshot_bytes`]), so drop it once
-//! read.
+//! Share an [`Engine::snapshot`] across readers for one view of all
+//! keyspaces, even after [`Engine::close`]. Keep the original keyspace
+//! handles for lookups. Drop the snapshot when finished so retired tables
+//! and files can be released. See [`Stats::snapshot_bytes`].
 //!
 //! # Memory
 //!
-//! [`Options::memory_limit`] sets a writer admission budget across keyspaces
-//! (at least 2 MiB, unlimited by default). Charged memory can exceed it,
-//! and it does not cap process RSS. Writers can evict cache entries and
-//! wait for reclamation. If relief cannot make room, the write fails with
-//! [`ErrorKind::MemoryLimit`]. See `docs/guide.md` for accounting and limits.
+//! [`Options::memory_limit`] controls writer admission and recovery across
+//! keyspaces. The engine can exceed this budget. Measure process memory
+//! separately from [`Stats::memory_used`]. A write can wait for background
+//! work or fail with [`ErrorKind::MemoryLimit`] even when stored files fit.
 //!
 //! # Checkpoints
 //!
-//! [`Engine::checkpoint`] and [`Engine::checkpoint_with`] persist every
-//! keyspace incrementally while writes continue, flushing nothing: they reuse
-//! unchanged run files, write the memtable records changed since the previous
-//! checkpoint and commit atomically by renaming `CURRENT`. Recovery validates every
-//! checksum, frame, dictionary, record, filter and cross-run copy before
-//! returning. Durability assumes a local POSIX filesystem with working `fsync`.
+//! [`Engine::checkpoint`] and [`Engine::checkpoint_with`] save one view of
+//! all keyspaces without forcing a flush. The engine reuses unchanged files,
+//! replaces `CURRENT` by atomic rename and syncs the directory. On error
+//! check [`Error::checkpoint_committed`]. Use a local POSIX filesystem
+//! with working advisory locks and file and directory sync.
+//!
+//! Closing takes no checkpoint. On reopen, a missing `CURRENT` starts an
+//! empty store. An unsupported checkpoint returns [`ErrorKind::Corruption`].
+//! See [migration](https://github.com/jo-cube/tessera/blob/main/docs/releases.md#moving-to-a-new-format)
+//! before upgrading a 0.7.0 store.
 //!
 //! # Panics
 //!

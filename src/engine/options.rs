@@ -15,49 +15,43 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Options {
-    /// Writer admission budget in bytes, at least 2 MiB. `None`
+    /// Writer admission and recovery budget in bytes, at least 2 MiB. `None`
     /// (the default) is unlimited. Less room can cause earlier rotations and
     /// longer writer waits. See [Memory](crate#memory).
     pub memory_limit: Option<usize>,
     /// Target charge across partitions for memtable rotation
-    /// (default 64 MiB). A record is charged its key, its value, a 1–5 byte
-    /// keyspace prefix and 80 bytes, so this also bounds the largest record.
-    /// Larger tables combine more writes before flushing. With a memory
-    /// limit the rotation target is at most one twenty-fourth of it.
+    /// (default 64 MiB, range `85..=usize::MAX / 2`). Each record must
+    /// fit with its key, value, 1–5 byte keyspace prefix and 80 bytes of
+    /// overhead, even on replacement. A [`MAX_VALUE_LEN`] value therefore
+    /// needs a larger setting. A memory limit lowers the rotation target
+    /// to at most one twenty-fourth of that limit.
     pub memtable_size: usize,
     /// Workers shared by flushes, key merges, gathers, folds and dictionary
     /// training. At least one, defaulting to half the CPUs rounded down
-    /// with a minimum of one. More workers can drain writes faster when
-    /// CPU and workspace permit.
+    /// with a minimum of one.
     /// Recovery uses one thread with [`Self::memory_limit`]. Otherwise its
     /// thread budget is `max(background_threads, min(available_cpus, 4))`.
     pub background_threads: usize,
     /// How new packed blocks and waiting value pages are stored (default [`Compression::Zstd`]).
     pub compression: Compression,
     /// The target **stored** bytes of a block, after compression, from 1
-    /// byte to 4 KiB (default 1 KiB). Smaller blocks decode less per point
-    /// read and compress worse. The raw cap is 64 times the target.
-    /// A record exceeding the cap occupies a block of its own.
-    /// [`Compression::Uncompressed`] ignores the target and uses
-    /// 16 KiB raw blocks.
+    /// byte to 4 KiB (default 1 KiB). Compressed blocks normally hold at
+    /// most 64 times the target in raw bytes. An oversized record can
+    /// occupy its own block. [`Compression::Uncompressed`] targets 16 KiB
+    /// of raw data per block. The option also affects workspace estimates.
     pub block_size: usize,
-    /// Bytes of latest values and misses kept for gets and multi-gets that miss the
-    /// memtables (default 0, no cache). Publishing new data in a keyspace
-    /// invalidates its older entries.
-    /// Each entry charges allocator-rounded key and value buffers plus 128
-    /// bytes toward [`Self::memory_limit`], which caps the cache at a
-    /// sixteenth of the limit; writers waiting for memory evict
-    /// entries first. Worth it when readers' hot keys are not the ones being
-    /// written; see the [guide](crate#caches).
+    /// Budget for latest values and misses from gets and multi-gets
+    /// that miss the memtables. Publishing new data in a keyspace
+    /// invalidates its older entries. Snapshot reads bypass this cache.
+    ///
+    /// The default is zero (off). The maximum setting is `usize::MAX / 2`.
+    /// Each cache's effective capacity is separately limited to one
+    /// sixteenth of [`Self::memory_limit`] when set. See [Caches](crate#caches).
     pub record_cache_size: usize,
-    /// Bytes of decoded packed blocks shared by point readers (default 0).
-    /// Waiting pages, multi-gets and scans bypass this cache. A point read that misses its thread's last decoded blocks
-    /// looks here before decompressing; a block enters on its second request.
-    /// Entries hold raw blocks (see [`Self::block_size`]) and are
-    /// charged toward [`Self::memory_limit`], which caps this cache at a
-    /// sixteenth of the limit, separately from the record cache; writers
-    /// waiting for memory evict entries first. Worth it when threads read
-    /// keys stored near each other; see the [guide](crate#caches).
+    /// Budget for sharing decoded packed blocks between single-key
+    /// lookups. Waiting pages, multi-gets and scans bypass this cache.
+    /// A repeated request can admit a block if there is room.
+    /// The default and limits match [`Self::record_cache_size`].
     pub block_cache_size: usize,
     /// Which bytes of a key pick its memtable partition, in every keyspace
     /// (default [`PartitionKey::WholeKey`]). See [`PartitionKey`] for
@@ -236,14 +230,12 @@ fn check(setting: &str, value: usize, min: usize, max: usize, reason: &str) -> R
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Compression {
-    /// Zstandard level 3, with per-keyspace trained dictionaries and adaptive
-    /// blocks.
+    /// Zstandard with adaptive packed blocks and optional dictionaries.
     #[default]
     Zstd,
-    /// Raw 16 KiB blocks, read in place.
+    /// Raw packed blocks targeting 16 KiB and uncompressed waiting pages.
     Uncompressed,
-    /// Zstandard level 3 with uncompressed literals. This can speed up
-    /// point reads at the cost of larger runs.
+    /// Zstandard with literal compression disabled.
     ZstdFastDecode,
 }
 impl Compression {

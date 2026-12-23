@@ -550,19 +550,13 @@ enum Source<'a> {
 /// Reads of the latest state, from [`Engine::reader`], or of a snapshot,
 /// from [`Snapshot::reader`]. Point and batch results borrow reader buffers.
 ///
-/// A reader owns buffers reused from the calling thread and engine. Dropping
-/// it returns one idle set to that thread. Memory pressure, engine drop or
-/// thread exit can free idle buffers. The reader reuses decoding storage,
-/// contexts and result vectors without allocation once they have enough
-/// capacity. Values borrow it until its next call. Use one reader per
-/// thread. A moved reader returns buffers on its new thread. A reader
-/// implements `Send` and has no `Sync` implementation.
-/// Point lookups memoize up to two decoded candidate blocks in
-/// their existing buffers, using immutable run identities without owning runs.
-/// Any block up to the retained scratch bound (1 MiB per buffer, at most 2 MiB
-/// across both point-lookup buffers per idle thread/engine set) is memoized;
-/// larger single-record buffers are neither memoized nor retained when the
-/// reader is dropped.
+/// Use one reader per thread. A reader is `Send` and cannot be shared
+/// by reference between threads. Dropping it can return its buffers to
+/// the current thread's pool for this engine, even after a move. Memory
+/// pressure, engine drop or thread exit can release idle buffers.
+///
+/// A reader can reuse up to two decoded packed blocks across single-key
+/// lookups. Blocks larger than 1 MiB bypass this local reuse.
 ///
 /// ```compile_fail,E0277
 /// fn shared<T: Sync>(_: &T) {}
@@ -687,8 +681,8 @@ impl<'a> Reader<'a> {
 
     /// The values of `keys` in `keyspace`, one per key in input order,
     /// duplicates and misses included, all from one state. The result
-    /// derefs to a slice of `Option<&[u8]>` and borrows the reader until its
-    /// next call; its vector is reused across calls.
+    /// derefs to a slice of `Option<&[u8]>`. Drop the result to return
+    /// its vector before calling the reader again.
     ///
     /// Keys are looked up in sorted order, so sorted input saves a sort.
     ///
@@ -753,6 +747,7 @@ impl<'a> Reader<'a> {
 
     /// A scan of the live keys of `keyspace` that start with `prefix`, in
     /// ascending bytewise order. An empty prefix selects every key.
+    /// [`Scan::next`] reports setup errors on the first step.
     pub fn prefix(&mut self, keyspace: &Keyspace, prefix: &[u8]) -> Scan<'_> {
         self.scan(keyspace, Bounds::Prefix(prefix))
     }
@@ -760,6 +755,7 @@ impl<'a> Reader<'a> {
     /// A scan of the live keys of `keyspace` within `range`, in ascending
     /// bytewise order: any std range of byte-string keys, `..`, or a pair of
     /// [`Bound`]s. An empty or inverted range yields nothing.
+    /// [`Scan::next`] reports setup errors on the first step.
     ///
     /// ```
     /// # let engine = tessera::Engine::in_memory(Default::default())?;
@@ -1237,9 +1233,10 @@ pub(super) struct Limit<'r> {
 /// # Ok(()) }
 /// ```
 ///
-/// It merges the memtables with the runs: a memtable's update beats older
-/// tables and the runs, so a deletion there hides the key, and no value is
-/// copied.
+/// Newer records hide older ones, including when the newest record is
+/// a deletion. A scan already started can finish after a keyspace drop
+/// or [`Engine::close`]. The reader may keep the sources pinned until its
+/// next call or drop.
 pub struct Scan<'r> {
     pub(super) tables: tables::Tables<'r>,
     /// Whether the record the tables stand on has been used.

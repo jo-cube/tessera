@@ -39,7 +39,8 @@ pub(crate) fn segments_slice(bytes: &[u8], delim: u8, count: usize) -> Option<&[
 /// runs or run-level filters (see [`PrefixFilter`]). It decides what one
 /// partition can serve alone:
 ///
-/// - A [`WriteBatch`] whose keys share routing bytes locks one partition.
+/// - A [`WriteBatch`] whose keys share routing bytes can use one partition's
+///   write queue. Rotation and ingestion can still involve other partitions.
 /// - [`Reader::prefix`] reads one partition when its prefix contains a
 ///   complete partition key, and [`Reader::range`] when the longest common
 ///   prefix of its two bounds does. Other scans, and every scan under
@@ -86,7 +87,7 @@ pub enum PartitionKey {
     /// none. If it returns `n` for a scan prefix, it must return `n` for every
     /// key starting with that prefix, or scans may miss keys.
     ///
-    /// Rules compare equal by function identity ([`std::ptr::fn_addr_eq`]).
+    /// Equality compares function addresses (see [`std::ptr::fn_addr_eq`]).
     Custom(fn(&[u8]) -> Option<usize>),
 }
 
@@ -201,7 +202,7 @@ pub enum PrefixFilter {
     /// `delim` (`count >= 1`; levels past 64 are not indexed), indexed
     /// together in one filter per run.
     ///
-    /// A scan at any indexed level skips runs that cannot hold its prefix. On
+    /// A negative probe can rule out a file before decoding a block. On
     /// bottom runs each level faces the 16-record density gate on its own, so
     /// a run keeps whichever levels are dense enough and a finer scan falls
     /// back to the deepest kept coarser level.

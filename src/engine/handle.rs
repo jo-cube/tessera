@@ -135,9 +135,8 @@ impl Drop for Shared {
 /// keyspaces. All clones share it; it runs until [`Engine::close`] or until
 /// the last `Engine` and [`Keyspace`] handle is dropped. `Send + Sync`.
 ///
-/// Nothing is written to disk except by [`Engine::checkpoint`] and
-/// [`Engine::checkpoint_with`]: closing or dropping the engine loses every
-/// write since the last checkpoint.
+/// Only [`Engine::checkpoint`] and [`Engine::checkpoint_with`] save user
+/// data. Closing or dropping the engine discards unsaved changes.
 ///
 /// Methods that take the engine's state lock panic if a panic poisoned it;
 /// see [Panics](crate#panics).
@@ -148,15 +147,11 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Opens the engine stored in `dir`, creating the directory and syncing
-    /// its parent if it is missing: recovers the checkpoint its `CURRENT`
-    /// file names, or starts empty if there is none. The engine holds
-    /// `dir/LOCK` until it closes.
-    ///
-    /// Recovery reads and checks every file of exactly that checkpoint
-    /// before it returns, and never falls back to an older one. Run, table and
-    /// dictionary files left by an interrupted first checkpoint are removed by
-    /// the next one.
+    /// Creates `dir` if needed and holds its exclusive `LOCK` until close.
+    /// Keep the path stable. Recovery checks the generation named by
+    /// `CURRENT` and never falls back to an earlier one. **Without `CURRENT`
+    /// the engine starts empty**, even if data files remain in the directory.
+    /// A later checkpoint can remove those files.
     ///
     /// # Errors
     /// [`ErrorKind::Config`] for invalid options (checked before touching
@@ -165,8 +160,8 @@ impl Engine {
     /// it do not fit the memory limit;
     /// [`ErrorKind::Locked`] if another engine or process holds the lock;
     /// [`ErrorKind::Corruption`] if a checkpoint file fails its checks or has
-    /// a format this version does not read;
-    /// [`ErrorKind::Io`] if the directory or a file cannot be read or a
+    /// a format this version does not read, or if a referenced file is missing;
+    /// [`ErrorKind::Io`] for other filesystem errors or if a
     /// worker thread cannot start. A failed open leaves no worker running
     /// and releases the lock.
     pub fn open(dir: impl AsRef<Path>, options: Options) -> Result<Engine> {
@@ -238,8 +233,7 @@ impl Engine {
     /// its [`KeyspaceOptions`] stay unchanged. Names are 1 to
     /// [`MAX_KEYSPACE_NAME_LEN`] bytes of ASCII letters, digits, `_`, `.` and
     /// `-`, compared exactly. An engine holds at most 4096 live keyspaces. A
-    /// created keyspace is durable from the next checkpoint that starts after
-    /// creation returns.
+    /// checkpoint saves the keyspaces live at the instant it captures.
     ///
     /// # Errors
     /// [`ErrorKind::InvalidInput`] for a name outside the rules, or when
@@ -341,9 +335,8 @@ impl Engine {
     /// Its handles, and batches naming it, then fail with
     /// [`ErrorKind::KeyspaceDropped`]; snapshots taken before keep reading
     /// it. The name can be created again, as a distinct keyspace that
-    /// handles of the dropped one do not reach. Dropping is durable from the
-    /// next checkpoint that starts after the drop returns (a checkpoint
-    /// already past its cut keeps the keyspace at its cut).
+    /// handles of the dropped one do not reach. A checkpoint that already
+    /// captured the keyspace keeps it. Save another checkpoint to persist the drop.
     ///
     /// # Errors
     /// [`ErrorKind::InvalidInput`] for a name outside the rules;
@@ -359,7 +352,7 @@ impl Engine {
     ///
     /// A large batch of strictly ascending keys, or any batch charged over
     /// [`Options::memtable_size`], is built into runs outside partition locks,
-    /// so other writes and reads proceed meanwhile.
+    /// though publication can wait for earlier writes and block overlapping keys.
     ///
     /// # Errors
     /// [`ErrorKind::InvalidInput`] for a key over [`MAX_KEY_LEN`], a value
@@ -388,6 +381,8 @@ impl Engine {
     /// when operations must become visible together.
     ///
     /// Success means all operations applied. An empty batch changes nothing.
+    /// On failure the applied operations need not form a prefix. Retrying
+    /// the whole batch could overwrite intervening writes.
     ///
     /// # Errors
     /// As [`Engine::write`]. The call stops at the first part that fails;
@@ -445,7 +440,9 @@ impl Engine {
 
     /// Commits a checkpoint of every keyspace into [`Engine::path`], keeping
     /// the metadata of the committed checkpoint on disk, if it had any. See
-    /// [Checkpoints](crate#checkpoints).
+    /// [Checkpoints](crate#checkpoints). A checkpoint can omit writes
+    /// that finish during its file I/O. It never advances application
+    /// offsets on its own.
     ///
     /// # Errors
     /// [`ErrorKind::Config`] for an in-memory engine, [`ErrorKind::Stopped`]
@@ -463,8 +460,8 @@ impl Engine {
 
     /// Commits a checkpoint as [`Engine::checkpoint`] does, with
     /// `metadata`, at most [`MAX_METADATA_LEN`] bytes, in the same atomic
-    /// commit. [`Engine::metadata`] returns it, then and after the engine
-    /// is opened again.
+    /// commit. An empty slice saves `Some(empty)`. See [`Engine::metadata`]
+    /// for the effect of a failed checkpoint.
     ///
     /// To match an input offset to the saved state, pause relevant writers
     /// from before choosing the offset until this call returns. The engine
@@ -535,7 +532,8 @@ impl Engine {
     }
 
     /// Samples memory and storage. Charges can change while sampling.
-    /// Stored and logical bytes cover runs and exclude memtables.
+    /// Storage figures cover published files and exclude memtables. Shared
+    /// files count once, including records outside the visible ranges.
     ///
     /// # Panics
     /// Panics if the state lock is poisoned.
@@ -563,7 +561,7 @@ impl Engine {
         }
     }
 
-    /// The engine's directory, or `None` for an in-memory engine.
+    /// The path passed to [`Engine::open`], or `None` for an in-memory engine.
     pub fn path(&self) -> Option<&Path> {
         self.shared.dir.as_deref()
     }
@@ -818,13 +816,12 @@ impl fmt::Debug for Keyspace {
 #[non_exhaustive]
 pub struct Stats {
     /// Bytes charged to writer admission: memtables, runs and their filters
-    /// and indexes, shared dictionaries and prepared tables, retained snapshot
-    /// sources, real build output, admitted workspace (including dictionary
+    /// and indexes, shared dictionaries and prepared tables, retired
+    /// sources, build output, workspace (including dictionary
     /// training), unused checked-out pool capacity, record- and block-cache
     /// entries, catalog pages and idle reader buffers, including unused
-    /// active memtable credit. Free pool chunks are not charged: the limit
-    /// sets a share aside for them. An admission budget, not a process
-    /// memory figure.
+    /// active memtable credit. The limit reserves space separately for free
+    /// pool chunks. Measure process memory separately.
     pub memory_used: usize,
     /// [`Options::memory_limit`].
     pub memory_limit: Option<usize>,
@@ -840,9 +837,9 @@ pub struct Stats {
     /// scans, dropped keyspaces and transient publication cleanup); excludes
     /// retired dictionaries.
     pub snapshot_bytes: usize,
-    /// Point-read blocks found in the block cache, without decompressing.
+    /// Shared block cache hits. Local reuse makes no shared probe.
     pub block_cache_hits: u64,
-    /// Point-read blocks looked up in the block cache and decompressed.
+    /// Shared block cache probes that missed.
     pub block_cache_misses: u64,
     /// The part of `memory_used` the block cache is charged.
     pub block_cache_bytes: usize,

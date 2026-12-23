@@ -1,6 +1,5 @@
-//! Owned, reusable atomic write batches. Operations retain insertion order
-//! and share a byte arena; complete preflight precedes any publication so
-//! rejected batches consume no sequences and expose no partial writes.
+//! A batch owns its bytes and remembers insertion order. `write` commits
+//! the whole list. `write_each` may commit independent partitions separately.
 
 use super::*;
 use std::ops::Range;
