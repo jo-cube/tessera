@@ -550,12 +550,29 @@ mod tests {
         let sources = vec![page(&pool, b"first"), copy(&pool, b"other", 4)];
         let stream = keys.finish(&pool, sources);
         assert!(restore(&pool, stream, 0).is_none());
+
+        // The second and third copies overlap beyond the end of the first.
+        let extent = |skipped, bytes: &'static [u8]| Extent {
+            id: 1,
+            skipped,
+            bytes,
+        };
+        let mut copies = [extent(0, b"ab"), extent(1, b"bcd"), extent(3, b"de")];
+        assert!(consistent(&mut copies));
+        copies[2].bytes = b"xe";
+        assert!(!consistent(&mut copies));
     }
 
     #[test]
-    fn two_keys_cannot_claim_the_same_value_slot() {
+    fn each_key_must_name_a_distinct_slot_that_exists() {
         let pool = ChunkPool::new(0);
         let stream = stream(&pool, page(&pool, b"value"), 5, &[b"a", b"b"]);
+        assert!(restore(&pool, stream, 0).is_none());
+
+        // The page holds one value, in slot 0.
+        let mut keys = Encoder::new(1, crate::PrefixFilter::None);
+        keys.push(b"a", Meta { addr: 1, len: 5 }).unwrap();
+        let stream = keys.finish(&pool, vec![page(&pool, b"value")]);
         assert!(restore(&pool, stream, 0).is_none());
     }
 
