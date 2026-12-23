@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-BALLAST = "block::tests::blocks_read_like_their_records_in_every_flag_shape"
+BALLAST = "block::tests::blocks_read_like_their_records_in_every_layout"
 
 
 def main():
