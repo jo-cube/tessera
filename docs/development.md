@@ -16,7 +16,8 @@ CI and `scripts/validate.sh` use the same `justfile` recipes.
 | `just fmt` | `cargo fmt --check` (`cargo fmt` fixes formatting) |
 | `just clippy` | all targets with default and all features, plus the library and `counters` with only `diagnostics`, warnings denied |
 | `just test` | `test-default` followed by `test-diagnostics` |
-| `just test-default` | unit, integration and doc tests with default features |
+| `just test-default` | `test-guide`, then unit, integration and doc tests with default features |
+| `just test-guide` | build the default library and run the Rust examples in `docs/guide.md` with rustdoc |
 | `just test-diagnostics` | library tests whose path contains `diagnostics` and the four integration targets that require it |
 | `just doc` | rustdoc with warnings and `missing_docs` denied |
 | `just examples` | runs every example in `examples/`; each asserts its own output |
@@ -35,13 +36,16 @@ CI and `scripts/validate.sh` use the same `justfile` recipes.
 These are the recipes inside CI and validation. Use the
 [container commands](#container-validation) below for local execution.
 
-`just package` verifies the built archive and checks its contents. Commit before running it.
+The [README](../README.md) runs as a library doc test. The
+[guide](guide.md) is outside the crate archive, so its examples have a
+separate recipe. Run `scripts/validate.sh exec 300 just test-guide` while
+editing it. Commit before verifying the archive with `just package`.
 
-The default suite includes bounded mutation tests, a concurrent sequence model
-(20-second process deadline) and a five-keyspace model with drops, snapshots,
-reopens and checkpoints taken inside flushes, compactions and ingestion. `just long` runs longer variants (splitting keyspace seeds 3–7 and
-8–11 across two threads). Set `TESSERA_TEST_SEED=<u64>` to vary campaign seeds
-reproducibly, for example:
+The default suite includes a concurrent sequence model with a 20-second
+child process deadline and a [store model](../tests/model.rs) covering
+panics, crashes, concurrent checkpoints and reopen with different options.
+`just long` runs extended campaigns. To vary campaign seeds reproducibly
+set `TESSERA_TEST_SEED` to an unsigned 64-bit integer, for example with
 `scripts/validate.sh exec 300 env TESSERA_TEST_SEED=7 just long`.
 Large-allocation boundary tests run only in the container via
 `scripts/validate.sh limits`.
@@ -84,11 +88,11 @@ model and partition tests 20 times alone and 20 times with `--load`.
 
 ## Container validation
 
-Run tests, Clippy, fault injection and any unbounded workload through
-`scripts/validate.sh`, not directly on macOS (macOS cannot enforce a
-per-process memory ceiling). Each step runs in an offline Linux container
-inside Colima (4 GiB VM, 3 GiB cgroup with no swap, 2 CPUs, 256 pids, 512 MiB
-`/tmp` tmpfs and a per-step timeout). Image builds and dependency fetches use the network. Validation runs offline.
+On macOS use `scripts/validate.sh` for tests, Clippy, examples and fault
+injection. The runner sets a 3 GiB memory limit with no swap, 2 CPUs,
+256 pids, a 512 MiB `/tmp` tmpfs and a timeout per step. Allow room in
+the VM for Docker as well. Image builds and dependency fetches use the
+network. Validation runs offline.
 
 ```sh
 colima start
@@ -114,29 +118,27 @@ Each test step builds and runs its suite under one timeout. CI also checks the
 package and builds the release library. Use `full` to include both locally
 along with the large-allocation tests.
 
-`coverage` builds the default tests (not doctests) with
-`-C instrument-coverage` in a target directory of their own, runs them, and
-writes `DIR/coverage.txt` (default `target/coverage`): covered and total
-lines for each library file and directory, from the image's `llvm-profdata`
-and `llvm-cov`, and `DIR/uncovered.txt`: each library line no test reached,
-as `path:line`, to compare two runs line by line. Test code, `#[cfg(test)]`
-modules and `tests/`, is left out, so removing a test lowers a number only if
-a library line loses its last test.
+`coverage` instruments the default unit and integration tests and the
+diagnostics selection in a separate target directory. It skips doctests
+and the guide. Compare `coverage.txt` for line totals and `uncovered.txt`
+for missed library lines. The default output directory is `target/coverage`.
+See [coverage.py](../scripts/coverage.py) for test code exclusions.
 
-Each step prints exit status, peak memory, OOM kills, wall time and bytes
-written. To test a separate worktree or copy, set `TESSERA_SOURCE=$PWD`. Each
-git checkout or worktree has its own build cache. The first run after the
-checkout is deleted removes its cache.
-Any other copy gets a cache for that run only. Wrap long runs with
-`caffeinate -i` so host idle sleep cannot pause the VM under the step timeout.
-Check `docker --context colima ps -q --filter label=tessera.validate` before
-starting so two containers do not contend for the VM's RAM, and stop Colima
-when done if nothing else is using it.
+Each bounded step prints exit status, peak memory including page cache,
+OOM kills, wall time, `disk_written` and `tmp_left` in MiB for the last two.
+The write count is a lower bound from the container at step exit. It
+excludes tmpfs and can miss later writeback.
+
+To test another checkout set `TESSERA_SOURCE` to its absolute path.
+Each checkout has its own build cache. A later invocation prunes caches
+whose source paths have disappeared. An exported copy gets a temporary
+cache. Use `caffeinate -i` for long runs. Before starting, check
+`docker --context colima ps -q --filter label=tessera.validate` and
+`pgrep -f tessera-bench`. Run one container or benchmark at a time.
 
 ## Tests
 
-The names of a layer's tests list what it promises. Its model then checks all
-of that together on random input:
+Start at the suite for the layer you changed.
 
 | Layer | Model |
 | --- | --- |
@@ -173,19 +175,19 @@ of that together on random input:
 
 ## Checking for regressions
 
-Use two complementary tools before merging performance-sensitive changes:
+Use both tools before merging performance-sensitive changes.
 
-1. **Work and memory counters (container):** the hidden `diagnostics` feature
+1. **Work and memory counters.** The hidden `diagnostics` feature
    exposes work by destination, write amplification, decoded bytes and wait
    counters. Run `tools/counters.rs` as `--example counters` under container
-   limits (add `,tools-memory` on Linux for Rust heap tracking):
+   limits. Add `,tools-memory` on Linux for Rust heap tracking.
    ```sh
    scripts/validate.sh exec 600 cargo run --locked --release \
      --features diagnostics --example counters -- --scale 4 A B
    ```
    See [tools/README.md](../tools/README.md) for all scenarios and audit flags.
-2. **Timings on macOS**. Run
-   `TESSERA_BENCH_SCALE=128 tools/bench/ab.py dev . --control -- --case load,reads --dataset C`.
+2. **Timings on macOS.** Run
+   `caffeinate -i env TESSERA_BENCH_SCALE=128 tools/bench/ab.py dev . --control -- --case load,reads --dataset C`.
    See the [comparison guide](../tools/bench/README.md#ab-comparisons)
    for six-round ordering, exclusions and how to interpret the ranges.
    Keep environment files and raw output out of commits. For the command
@@ -193,7 +195,7 @@ Use two complementary tools before merging performance-sensitive changes:
 
 ## Commits
 
-Use [Conventional Commits](https://www.conventionalcommits.org):
+Use the [Conventional Commits](https://www.conventionalcommits.org) form
 `type(scope): lower-case imperative summary`, at most 72 characters, with no
 attribution trailers (`Co-Authored-By`, `Signed-off-by`, etc.).
 
@@ -208,8 +210,8 @@ start its body with `<!-- curated -->` on its own line. Preparation removes
 the marker, requires nonempty notes and omits the generated list. Preview
 the result as described in [Releasing](releases.md#releasing).
 
-In the generated list, `feat`, `fix`
-and `perf` map to Features, Fixes and Performance; any `api`-scoped commit
-maps to API; `test`, `ci`, `chore` and `docs` are omitted unless scoped `api`;
-all others go under Other. Append `!` after the type or scope for breaking
+In the generated list any `api` scope goes under API. Otherwise `feat`,
+`fix` and `perf` go under Features, Fixes and Performance. The script
+omits `test`, `ci`, `chore` and `docs` and groups the rest under Other.
+Append `!` after the type or scope for breaking
 changes.
