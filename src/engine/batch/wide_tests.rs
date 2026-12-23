@@ -2,13 +2,10 @@ use super::*;
 use crate::test_support::HANG_GUARD;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Instant;
 
 fn setup() -> (Engine, Keyspace, Vec<Vec<u8>>) {
     let engine = Engine::in_memory(Options {
         partitions: Some(4),
-        // Limited catalog writes run alone and do not form helper groups.
-        memory_limit: None,
         ..Options::default()
     })
     .unwrap();
@@ -50,14 +47,14 @@ fn pause(
     let (release, wait) = mpsc::channel();
     let wait = Mutex::new(wait);
     let once = AtomicBool::new(true);
-    *engine.core.wide.hook.lock().unwrap() = Some(Arc::new(move |e| match e {
+    engine.core.hooks.wide.set(move |e| match e {
         Event::Leading if once.swap(false, Ordering::Relaxed) => {
             events.send(e).unwrap();
             wait.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
         }
         Event::Queued => events.send(e).unwrap(),
         _ => f(e),
-    }));
+    });
     (rx, release)
 }
 
@@ -112,12 +109,12 @@ fn reads_beside_a_half_written_batch_neither_wait_nor_see_it() {
     let (resume, go) = mpsc::channel();
     let go = Mutex::new(go);
     let first = AtomicBool::new(true);
-    *engine.core.wide.hook.lock().unwrap() = Some(Arc::new(move |event| {
+    engine.core.hooks.wide.set(move |event| {
         if event == Event::Between && first.swap(false, Ordering::Relaxed) {
             events.send(event).unwrap();
             let _ = go.lock().unwrap().recv();
         }
-    }));
+    });
     let before = thread::scope(|s| {
         let release = resume;
         let writer = s.spawn(|| engine.write(&update).unwrap());
@@ -136,7 +133,7 @@ fn reads_beside_a_half_written_batch_neither_wait_nor_see_it() {
 }
 
 #[test]
-fn wide_snapshot_cannot_cut_a_helper_group() {
+fn a_snapshot_cannot_cut_a_helper_group() {
     let (engine, ks, keys) = setup();
     let (leader, follower) = (batch(&ks, &keys, 1), batch(&ks, &keys, 2));
     engine.write(&leader).unwrap();
@@ -160,28 +157,17 @@ fn wide_snapshot_cannot_cut_a_helper_group() {
         let x = arrived.recv_timeout(HANG_GUARD).unwrap();
         let y = arrived.recv_timeout(HANG_GUARD).unwrap();
         assert_ne!(x, y);
-        let (started, ready) = mpsc::channel();
-        let shared = &engine;
-        let snap = scope.spawn(move || {
-            started.send(()).unwrap();
-            shared.snapshot()
-        });
-        ready.recv_timeout(HANG_GUARD).unwrap();
         for part in &engine.core.partitions {
             assert!(matches!(
                 part.state.try_read(),
                 Err(std::sync::TryLockError::WouldBlock)
             ));
         }
-        {
-            // A catalog snapshot can finish before either writer commits.
-            let pinned = snap.join().unwrap();
-            for key in &keys {
-                assert_eq!(
-                    pinned.reader().get(&ks, key).unwrap(),
-                    Some([1, 15].as_slice())
-                );
-            }
+        // A snapshot waits for neither writer.
+        let pinned = engine.snapshot();
+        for key in &keys {
+            let found = pinned.reader().get(&ks, key).unwrap().map(<[u8]>::to_vec);
+            assert_eq!(found, Some(vec![1, 15]));
         }
         resume.send(()).unwrap();
         resume.send(()).unwrap();
@@ -212,17 +198,18 @@ fn a_flush_failure_before_a_wide_group_applies_reaches_its_writers() {
         expect(&rx, Event::Leading);
         let second = scope.spawn(|| engine.write(&follower));
         expect(&rx, Event::Queued);
-        *engine.core.waves.before.lock().unwrap() = Some(Arc::new(|_| {
-            Err(CompactionError::OutputLimit { bytes: 2, limit: 1 })
-        }));
+        engine
+            .core
+            .waves
+            .hooks
+            .before
+            .set(|_| Err(CompactionError::Stale));
         assert!(matches!(engine.flush(), Err(BackgroundError::Failed(_))));
-        *engine.core.waves.before.lock().unwrap() = None;
+        engine.core.waves.hooks.before.clear();
         release.send(()).unwrap();
         for writer in [first, second] {
-            assert_eq!(
-                writer.join().unwrap().unwrap_err().kind(),
-                ErrorKind::MemoryLimit
-            );
+            let refused = writer.join().unwrap().unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::Background);
         }
     });
     assert_eq!(engine.core.current_seq(), 1);
@@ -234,8 +221,55 @@ fn a_flush_failure_before_a_wide_group_applies_reaches_its_writers() {
     assert_eq!(ks.get(b"earlier").unwrap().unwrap(), b"safe");
 }
 
+/// Small batches that queue behind a small one form a group of their own once
+/// it is applied.
 #[test]
-fn wide_overlapping_updates_follow_returned_ranges() {
+fn a_flush_failure_behind_a_small_batch_reaches_only_those_that_follow_it() {
+    let (engine, ks, keys) = setup();
+    let hooks = (&engine.core.hooks, &engine.core.waves.hooks);
+    let [first, second, third] = [1, 2, 3].map(|value| {
+        let mut batch = WriteBatch::new();
+        for key in &keys {
+            batch.put(&ks, key, &[value]);
+        }
+        batch
+    });
+    let flush = hooks.1.fail_next();
+    ks.put(b"earlier", b"safe").unwrap();
+    assert_eq!(engine.core.freeze_if(|_| true), Some(true));
+    flush.reached();
+    let half = hooks.0.after_multi_batch_partition.stop();
+    let (events, queued) = mpsc::channel();
+    hooks.0.wide.set(move |event| {
+        if event == Event::Queued {
+            events.send(event).unwrap();
+        }
+    });
+    thread::scope(|scope| {
+        let leader = scope.spawn(|| engine.write(&first));
+        half.reached();
+        let followers = [&second, &third].map(|batch| scope.spawn(|| engine.write(batch)));
+        for _ in &followers {
+            expect(&queued, Event::Queued);
+        }
+        flush.release();
+        crate::test_support::wait_until(|| engine.core.waves.failure().is_some());
+        half.release();
+        leader.join().unwrap().unwrap();
+        for follower in followers {
+            let refused = follower.join().unwrap().unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::Background);
+        }
+    });
+    for key in &keys {
+        assert_eq!(ks.get(key).unwrap().unwrap(), [1]);
+    }
+    engine.flush().unwrap();
+    assert_eq!(ks.get(b"earlier").unwrap().unwrap(), b"safe");
+}
+
+#[test]
+fn overlapping_updates_follow_returned_ranges() {
     let (engine, ks, keys) = setup();
     let batches = [1, 2, 3].map(|v| batch(&ks, &keys, v));
     let (rx, release) = pause(&engine, |_| {});
@@ -258,16 +292,13 @@ fn wide_overlapping_updates_follow_returned_ranges() {
             assert_eq!(h.join().unwrap(), first + (i as u64 + 1) * 64);
         }
     });
-    for (i, key) in keys.iter().enumerate() {
-        assert_eq!(
-            engine.get_seq(key),
-            Some((first + 189 + i as u64, vec![3, 15]))
-        );
+    for key in &keys {
+        assert_eq!(engine.ks().get(key).unwrap().unwrap(), [3, 15]);
     }
 }
 
 #[test]
-fn wide_dropped_member_consumes_no_range_or_live_update() {
+fn a_dropped_member_consumes_no_range_or_live_update() {
     let (engine, ks, keys) = setup();
     let doomed = engine.keyspace("doomed").unwrap();
     let mut rejected = batch(&ks, &keys, 9);
@@ -302,8 +333,13 @@ fn wide_dropped_member_consumes_no_range_or_live_update() {
 }
 
 #[test]
-fn wide_participant_panic_returns_all_claims_and_releases_queue() {
-    for fault in [Event::Claimed, Event::Published] {
+fn a_participant_panic_returns_all_claims_and_releases_queue() {
+    for faults in [
+        &[Event::Claimed][..],
+        &[Event::Published],
+        &[Event::Claimed, Event::Published],
+        &[Event::Inserted, Event::Published],
+    ] {
         let (engine, ks, keys) = setup();
         let (first, second) = (batch(&ks, &keys, 1), batch(&ks, &keys, 2));
         let (tx, claimed) = mpsc::channel();
@@ -315,7 +351,7 @@ fn wide_participant_panic_returns_all_claims_and_releases_queue() {
             if e == Event::Published {
                 claimed.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
             }
-            if e == fault {
+            if faults.contains(&e) {
                 panic!("injected participant panic");
             }
         });
@@ -329,7 +365,9 @@ fn wide_participant_panic_returns_all_claims_and_releases_queue() {
                 (leader.join(), Event::Published),
                 (helper.join(), Event::Claimed),
             ] {
-                if event == fault {
+                if faults.contains(&event)
+                    || event == Event::Claimed && faults.contains(&Event::Inserted)
+                {
                     assert!(result.is_err());
                 } else {
                     result.unwrap().unwrap();
@@ -339,14 +377,14 @@ fn wide_participant_panic_returns_all_claims_and_releases_queue() {
         for key in &keys {
             assert_eq!(ks.get(key).unwrap(), Some(vec![2, 15]));
         }
-        *engine.core.wide.hook.lock().unwrap() = None;
+        engine.core.hooks.wide.clear();
         engine.write(&first).unwrap();
-        assert!(!engine.core.wide.lock().busy);
+        assert!(matches!(engine.core.wide.lock().phase, Phase::Idle));
     }
 }
 
 #[test]
-fn wide_late_helper_joins_leaders_own_group_beside_a_snapshot() {
+fn a_late_helper_joins_the_group_of_its_leader_beside_a_snapshot() {
     let (engine, ks, keys) = setup();
     let (init, first, late_batch) = (
         batch(&ks, &keys, 1),
@@ -363,7 +401,7 @@ fn wide_late_helper_joins_leaders_own_group_beside_a_snapshot() {
     let hgo_rx = Mutex::new(hgo_rx);
     let pub_once = AtomicBool::new(true);
     let ins_once = AtomicBool::new(true);
-    *engine.core.wide.hook.lock().unwrap() = Some(Arc::new(move |e| match e {
+    engine.core.hooks.wide.set(move |e| match e {
         Event::Published if pub_once.swap(false, Ordering::Relaxed) => {
             pub_tx.send(()).unwrap();
             lgo_rx.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
@@ -373,34 +411,23 @@ fn wide_late_helper_joins_leaders_own_group_beside_a_snapshot() {
             hgo_rx.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
         }
         _ => {}
-    }));
+    });
     thread::scope(|scope| {
         let leader = scope.spawn(|| engine.write_seq(&first).unwrap());
         pub_rx.recv_timeout(HANG_GUARD).unwrap();
         let late = scope.spawn(|| engine.write_seq(&late_batch).unwrap());
         ins_rx.recv_timeout(HANG_GUARD).unwrap();
-        let (started, ready) = mpsc::channel();
-        let shared = &engine;
-        let snap = scope.spawn(move || {
-            started.send(()).unwrap();
-            shared.snapshot()
-        });
-        ready.recv_timeout(HANG_GUARD).unwrap();
         for part in &engine.core.partitions {
             assert!(matches!(
                 part.state.try_read(),
                 Err(std::sync::TryLockError::WouldBlock)
             ));
         }
-        {
-            // A catalog snapshot can finish before either writer commits.
-            let pinned = snap.join().unwrap();
-            for key in &keys {
-                assert_eq!(
-                    pinned.reader().get(&ks, key).unwrap(),
-                    Some([1, 15].as_slice())
-                );
-            }
+        // A snapshot waits for neither writer.
+        let pinned = engine.snapshot();
+        for key in &keys {
+            let found = pinned.reader().get(&ks, key).unwrap().map(<[u8]>::to_vec);
+            assert_eq!(found, Some(vec![1, 15]));
         }
         lgo_tx.send(()).unwrap();
         hgo_tx.send(()).unwrap();
@@ -423,13 +450,13 @@ fn wide_late_helper_joins_leaders_own_group_beside_a_snapshot() {
             assert_eq!(ks.get(key).unwrap(), Some(vec![3, 15]));
         }
     });
-    assert!(!engine.core.wide.lock().busy);
+    assert!(matches!(engine.core.wide.lock().phase, Phase::Idle));
 }
 
 // A leader panic fails its helpers only while none of the group is applied.
 // Once the group is applied and visible, helpers receive their sequences.
 #[test]
-fn wide_leader_panic_fails_helpers_only_before_the_group_applies() {
+fn a_leader_panic_fails_helpers_only_before_the_group_applies() {
     for fault in [Event::Grouped, Event::Applied] {
         let (engine, ks, keys) = setup();
         let (first, second, third) = (
@@ -474,37 +501,35 @@ fn wide_leader_panic_fails_helpers_only_before_the_group_applies() {
             let expected = Some(vec![if applied { 2 } else { 0 }, 15]);
             assert_eq!(ks.get(key).unwrap(), expected);
         }
-        assert!(!engine.core.wide.lock().busy);
-        *engine.core.wide.hook.lock().unwrap() = None;
+        assert!(matches!(engine.core.wide.lock().phase, Phase::Idle));
+        engine.core.hooks.wide.clear();
         engine.write(&third).unwrap();
         for key in &keys {
             assert_eq!(ks.get(key).unwrap(), Some(vec![3, 15]));
         }
-        assert!(!engine.core.wide.lock().busy);
+        assert!(matches!(engine.core.wide.lock().phase, Phase::Idle));
     }
 }
 
 #[test]
-fn wide_parked_waiter_wakes_and_oversubscribed_writers_complete() {
-    // Deterministically exercise the park -> notify_one wake path on WaitSlot.
+fn a_parked_waiter_wakes_and_diagnostics_count_it() {
     let (sender, slot) = wait_pair();
     #[cfg(feature = "diagnostics")]
     let wakes_before = leader_wakes_this_thread();
     thread::scope(|s| {
         let waiter = s.spawn(|| slot.recv());
-        let deadline = Instant::now() + HANG_GUARD;
-        while !slot.state.lock().unwrap().parked {
-            assert!(Instant::now() < deadline, "waiter failed to park");
-            thread::yield_now();
-        }
+        crate::test_support::wait_until(|| slot.state.lock().unwrap().parked);
         assert!(sender.send(Reply::Done(Ok(42), None)));
         assert!(matches!(waiter.join().unwrap(), Ok(Reply::Done(Ok(42), _))));
     });
     #[cfg(feature = "diagnostics")]
     assert_eq!(leader_wakes_this_thread() - wakes_before, 1);
+}
 
-    // Oversubscribe with 3x more writers than cores across mixed small and
-    // helper-eligible multi-partition batches.
+/// Three times as many writers as cores mix small batches with ones that
+/// helpers can join.
+#[test]
+fn oversubscribed_writers_complete() {
     let (engine, ks, keys) = setup();
     let threads = (thread::available_parallelism().map_or(4, std::num::NonZero::get) * 3).max(16);
     let barrier = std::sync::Barrier::new(threads);
@@ -581,5 +606,52 @@ fn wide_parked_waiter_wakes_and_oversubscribed_writers_complete() {
         engine.core.current_seq(),
         total_ops.load(Ordering::Relaxed) as u64
     );
-    assert!(!engine.core.wide.lock().busy);
+    assert!(matches!(engine.core.wide.lock().phase, Phase::Idle));
+}
+
+#[test]
+fn limited_wide_writers_share_a_group_and_split_at_the_reserve() {
+    for pinned in [false, true] {
+        let engine = Engine::in_memory(Options {
+            partitions: Some(4),
+            memory_limit: Some(64 << 20),
+            ..Options::default()
+        })
+        .unwrap();
+        let ks = engine.ks();
+        let keys = partition_keys(&ks);
+        let puts = batch(&ks, &keys, 1);
+        engine.write(&puts).unwrap();
+        let mut deletes = WriteBatch::new();
+        for key in &keys {
+            deletes.delete(&ks, key);
+        }
+        let ledger = engine.core.chunks.ledger();
+        let (ceiling, reserve) = ledger.writer_limits();
+        let _pin = pinned.then(|| {
+            ledger.charge(
+                crate::ledger::Account::Runs,
+                ceiling + reserve / 2 - ledger.used(),
+            )
+        });
+        let (rx, release) = pause(&engine, |_| {});
+        thread::scope(|scope| {
+            let first = scope.spawn(|| engine.write_seq(&puts));
+            expect(&rx, Event::Leading);
+            let next = scope.spawn(|| engine.write_seq(&deletes));
+            expect(&rx, Event::Queued);
+            release.send(()).unwrap();
+            let result = first.join().unwrap();
+            if pinned {
+                assert!(matches!(result, Err(UpdateError::MemoryLimit { .. })));
+                assert_eq!(next.join().unwrap(), Ok(68));
+            } else {
+                assert_eq!(result, Ok(128));
+                assert_eq!(next.join().unwrap(), Ok(132));
+            }
+        });
+        for key in &keys {
+            assert_eq!(ks.get(key).unwrap(), None);
+        }
+    }
 }

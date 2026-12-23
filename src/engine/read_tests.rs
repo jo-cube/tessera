@@ -1,6 +1,65 @@
 use super::*;
 use std::sync::mpsc;
 
+impl Snapshot {
+    /// The last sequence number this snapshot sees.
+    pub(in crate::engine) fn last_seq(&self) -> u64 {
+        self.view.last_seq
+    }
+}
+
+impl Pool {
+    /// Idle buffer sets on this thread.
+    pub(in crate::engine) fn len(&self) -> usize {
+        self.local(|slot| usize::from(slot.buffers.is_some()))
+            .unwrap_or(0)
+    }
+}
+
+impl<'a> Reader<'a> {
+    /// As [`ReaderDiagnostics::counters`](super::diagnostics::ReaderDiagnostics::counters).
+    pub(in crate::engine) fn counters(&self) -> ReaderCounters {
+        self.reader_counters()
+    }
+
+    /// This reader with fresh buffers instead of pooled ones, so that its
+    /// capacity reflects only its own reads.
+    pub(in crate::engine) fn unpooled(mut self) -> Self {
+        self.buffers = Buffers::default();
+        self.initial = ReaderCounters::default();
+        self
+    }
+
+    /// The capacity of the vector multi-get results are collected into.
+    pub(in crate::engine) fn result_capacity(&self) -> usize {
+        self.buffers.results.capacity()
+    }
+
+    /// The address of the value buffer, which pooling keeps.
+    pub(in crate::engine) fn value_buffer(&self) -> (usize, usize) {
+        (
+            self.buffers.value.as_ptr().addr(),
+            self.buffers.value.capacity(),
+        )
+    }
+
+    pub(in crate::engine) fn has_cached_dirs(&self) -> bool {
+        self.buffers
+            .dir_cache
+            .as_ref()
+            .is_some_and(|cache| cache.is_populated())
+    }
+}
+
+impl ReaderCache {
+    pub(in crate::engine) fn is_populated(&self) -> bool {
+        self.pins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+}
+
 fn engine() -> Engine {
     Engine::in_memory(Options::default()).unwrap()
 }
@@ -260,7 +319,7 @@ fn a_writer_can_reclaim_idle_buffers_but_skips_a_lookup_in_progress() {
     pool.with_buffers(|buffers| buffers.lower = vec![0; 4096]);
     assert_eq!(pool.len(), 0, "growth beyond the budget clears the slot");
     assert_eq!(ledger.held(Account::Readers), 0);
-    let _held = ledger.charge(Account::Runs, ceiling - ledger.used() - 4096);
+    let full = ledger.charge(Account::Runs, ceiling - ledger.used() - 4096);
     pool.with_buffers(|buffers| buffers.value = vec![7; 8192]);
     assert!(ledger.used() >= ceiling);
     pool.with_buffers(|buffers| {
@@ -273,6 +332,27 @@ fn a_writer_can_reclaim_idle_buffers_but_skips_a_lookup_in_progress() {
     ks.put(b"k", b"v").unwrap();
     assert_eq!(ledger.held(Account::Readers), 0);
     assert_eq!(ks.get(b"k").unwrap().as_deref(), Some(&b"v"[..]));
+
+    // As many threads give their buffers as it takes.
+    drop(full);
+    for (over, left) in [(2048, 4096), (6144, 0)] {
+        std::thread::scope(|scope| {
+            let ((idle, is_idle), (done, wait)) = (mpsc::channel(), mpsc::channel::<()>());
+            let other = scope.spawn(move || {
+                pool.with_buffers(|buffers| buffers.value = vec![7; 4096]);
+                idle.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            is_idle.recv().unwrap();
+            pool.with_buffers(|buffers| buffers.value = vec![7; 4096]);
+            let _full = ledger.charge(Account::Runs, ceiling + over - ledger.used());
+            pool.reclaim_idle(ceiling);
+            assert_eq!(ledger.held(Account::Readers), left);
+            drop(done);
+            // Unlike the end of the scope, this waits until its buffers are gone.
+            other.join().unwrap();
+        });
+    }
 }
 
 #[test]
@@ -300,4 +380,56 @@ fn diagnostics_warm_pooled_lookups_make_no_global_shared_writes() {
         .reader_pool
         .with_buffers(|buffers| buffers.lower = vec![0; 8192]);
     assert_eq!((shared_writes::this_thread() - before).global, 1);
+}
+
+#[test]
+fn an_idle_reader_releases_an_oversized_value_of_a_snapshot_or_a_scan() {
+    let engine = engine();
+    let ks = engine.keyspace("rows").unwrap();
+    let big = vec![7; RETAINED_BYTES + 1];
+    ks.put(b"big", &big).unwrap();
+    let snapshot = engine.snapshot();
+    assert_eq!(
+        snapshot.reader().get(&ks, b"big").unwrap(),
+        Some(big.as_slice())
+    );
+    assert!(engine.reader().buffers.retained_bytes() < RETAINED_BYTES);
+
+    // Keys in order are packed at once, others wait beside their values.
+    for earlier in [b"a", b"z"] {
+        ks.put(earlier, b"small").unwrap();
+        ks.put(b"big", &big).unwrap();
+        engine.flush().unwrap();
+        let mut reader = engine.reader();
+        let mut scan = reader.range(&ks, &b"big"[..]..);
+        assert_eq!(scan.next().unwrap(), Some((&b"big"[..], &big[..])));
+        drop(scan);
+        drop(reader);
+        assert!(engine.reader().buffers.retained_bytes() < RETAINED_BYTES);
+    }
+}
+
+#[test]
+#[cfg(feature = "diagnostics")]
+fn diagnostics_warm_reads_share_no_admission_lock() {
+    let engine = engine();
+    let ks = engine.ks();
+    ks.put(b"k", b"value").unwrap();
+    let mut reader = engine.reader();
+    let mut read = || {
+        assert_eq!(reader.get(&ks, b"k").unwrap(), Some(&b"value"[..]));
+        let keys = [b"k", b"z", b"k"];
+        assert_eq!(
+            reader.multi_get(&ks, &keys).unwrap()[2],
+            Some(&b"value"[..])
+        );
+        assert!(reader.prefix(&ks, b"k").next().unwrap().is_some());
+    };
+    read();
+    let before = shared_writes::this_thread();
+    read();
+    assert_eq!(
+        shared_writes::this_thread() - before,
+        shared_writes::SharedWrites::default()
+    );
 }

@@ -68,9 +68,6 @@ pub(crate) enum UpdateError {
     },
     /// A keyspace the write names is not live.
     KeyspaceDropped,
-    /// Creating a keyspace would exceed the live keyspace limit, or the IDs are
-    /// used up.
-    Keyspaces,
     /// The engine closed while the write waited to execute.
     Stopped,
     /// The write-queue applier panicked before completing this request.
@@ -92,11 +89,6 @@ impl fmt::Display for UpdateError {
                 )
             }
             Self::KeyspaceDropped => f.write_str("the keyspace was dropped"),
-            Self::Keyspaces => write!(
-                f,
-                "an engine holds at most {} live keyspaces and 2^32 - 1 over its life",
-                keyspaces::MAX_KEYSPACES
-            ),
             Self::Stopped => f.write_str("the engine was closed"),
             Self::Worker => f.write_str("a background worker failed"),
             Self::ApplierPanicked => f.write_str("a write-queue applier panicked"),

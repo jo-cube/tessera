@@ -13,10 +13,6 @@ pub(super) trait Entry: Clone {
     fn ledger(&self) -> Option<&Arc<Ledger>> {
         None
     }
-    #[cfg(test)]
-    fn weight(&self) -> usize {
-        1
-    }
 }
 
 #[cfg(test)]
@@ -43,30 +39,13 @@ struct Page<T> {
     first: T,
     last: T,
     len: usize,
-    #[cfg(test)]
-    weight: usize,
     // Own allocation only: shared children and nested pages charge themselves.
     charge: Option<Charge>,
 }
 
 impl<T: Entry> Clone for Page<T> {
     fn clone(&self) -> Self {
-        #[cfg(test)]
-        CREATED.with(|n| n.set(n.get() + 1));
-        let mut page = Self {
-            body: self.body.clone(),
-            charge: self
-                .charge
-                .as_ref()
-                .map(|c| c.ledger().charge(Account::Directory, 0)),
-            first: self.first.clone(),
-            last: self.last.clone(),
-            len: 0,
-            #[cfg(test)]
-            weight: 0,
-        };
-        page.refresh();
-        page
+        Self::new(self.body.clone(), self.charge.as_ref().map(Charge::ledger))
     }
 }
 
@@ -84,8 +63,6 @@ impl<T: Entry> Page<T> {
             first: last.clone(),
             last,
             len: 0,
-            #[cfg(test)]
-            weight: 0,
         };
         page.refresh();
         page
@@ -105,13 +82,6 @@ impl<T: Entry> Page<T> {
             self.last = last.clone();
         }
         self.len = len;
-        #[cfg(test)]
-        {
-            self.weight = match &self.body {
-                Body::Leaf(entries) => entries.iter().map(Entry::weight).sum(),
-                Body::Branch(children) => children.iter().map(|p| p.weight).sum(),
-            };
-        }
         if let Some(charge) = &mut self.charge {
             let capacity = match &self.body {
                 Body::Leaf(entries) => entries.capacity() * size_of::<T>(),
@@ -139,47 +109,6 @@ impl<T: Entry> Page<T> {
             }
         }
         self.refresh();
-    }
-
-    #[cfg(test)]
-    fn by_weight(&self, mut at: usize) -> (&T, usize) {
-        match &self.body {
-            Body::Leaf(entries) => {
-                for entry in entries {
-                    if at < entry.weight() {
-                        return (entry, at);
-                    }
-                    at -= entry.weight();
-                }
-            }
-            Body::Branch(children) => {
-                for child in children {
-                    if at < child.weight {
-                        return child.by_weight(at);
-                    }
-                    at -= child.weight;
-                }
-            }
-        }
-        unreachable!("weight within a page");
-    }
-
-    #[cfg(test)]
-    fn prefix_weight(&self, mut at: usize) -> usize {
-        match &self.body {
-            Body::Leaf(entries) => entries[..at].iter().map(Entry::weight).sum(),
-            Body::Branch(children) => {
-                let mut sum = 0;
-                for child in children {
-                    if at < child.len {
-                        return sum + child.prefix_weight(at);
-                    }
-                    at -= child.len;
-                    sum += child.weight;
-                }
-                sum
-            }
-        }
     }
 
     fn width(&self) -> usize {
@@ -324,31 +253,6 @@ impl<T: Entry> Pages<T> {
         self.0.is_none()
     }
 
-    #[cfg(test)]
-    pub(super) fn allocations(&self, out: &mut std::collections::BTreeMap<usize, usize>) {
-        fn visit<T: Entry>(
-            page: &Arc<Page<T>>,
-            out: &mut std::collections::BTreeMap<usize, usize>,
-        ) {
-            let own = size_of::<Page<T>>()
-                + match &page.body {
-                    Body::Leaf(entries) => entries.capacity() * size_of::<T>(),
-                    Body::Branch(children) => children.capacity() * size_of::<Arc<Page<T>>>(),
-                };
-            if out.insert(Arc::as_ptr(page) as usize, own).is_some() {
-                return;
-            }
-            if let Body::Branch(children) = &page.body {
-                for child in children {
-                    visit(child, out);
-                }
-            }
-        }
-        if let Some(root) = &self.0 {
-            visit(root, out);
-        }
-    }
-
     pub(super) fn get(&self, at: usize) -> Option<&T> {
         if at >= self.len() {
             return None;
@@ -358,20 +262,6 @@ impl<T: Entry> Pages<T> {
     }
     pub(super) fn first(&self) -> Option<&T> {
         self.0.as_ref().map(|p| &p.first)
-    }
-    #[cfg(test)]
-    pub(super) fn weight(&self) -> usize {
-        self.0.as_ref().map_or(0, |p| p.weight)
-    }
-    #[cfg(test)]
-    pub(super) fn by_weight(&self, at: usize) -> (&T, usize) {
-        assert!(at < self.weight());
-        self.0.as_ref().unwrap().by_weight(at)
-    }
-    #[cfg(test)]
-    pub(super) fn prefix_weight(&self, at: usize) -> usize {
-        assert!(at <= self.len());
-        self.0.as_ref().map_or(0, |p| p.prefix_weight(at))
     }
     pub(super) fn set(&mut self, at: usize, entry: T) {
         assert!(at < self.len());
@@ -406,13 +296,13 @@ impl<T: Entry> Pages<T> {
         }
     }
     pub(super) fn insert(&mut self, at: usize, entry: T) {
-        let ledger = entry.ledger().cloned();
-        self.insert_in(at, entry, ledger.as_ref());
-    }
-    pub(super) fn insert_in(&mut self, at: usize, entry: T, ledger: Option<&Arc<Ledger>>) {
         assert!(at <= self.len());
         let Some(root) = &mut self.0 else {
-            self.0 = Some(Arc::new(Page::new(Body::Leaf(vec![entry]), ledger)));
+            let ledger = entry.ledger().cloned();
+            self.0 = Some(Arc::new(Page::new(
+                Body::Leaf(vec![entry]),
+                ledger.as_ref(),
+            )));
             return;
         };
         if let Some(right) = Arc::make_mut(root).insert(at, entry) {
@@ -440,27 +330,6 @@ impl<T: Entry> Pages<T> {
         removed
     }
 
-    #[cfg(test)]
-    pub(super) fn to_vec(&self) -> Vec<T> {
-        self.iter().cloned().collect()
-    }
-}
-
-impl<T: Entry> Extend<T> for Pages<T> {
-    fn extend<I: IntoIterator<Item = T>>(&mut self, entries: I) {
-        for entry in entries {
-            self.push(entry);
-        }
-    }
-}
-impl<T: Entry> FromIterator<T> for Pages<T> {
-    fn from_iter<I: IntoIterator<Item = T>>(entries: I) -> Self {
-        let entries: Vec<_> = entries.into_iter().collect();
-        let ledger = entries.first().and_then(Entry::ledger).cloned();
-        Self::from_iter_in(entries, ledger.as_ref())
-    }
-}
-impl<T: Entry> Pages<T> {
     pub(super) fn from_iter_in(
         entries: impl IntoIterator<Item = T>,
         ledger: Option<&Arc<Ledger>>,
@@ -506,12 +375,6 @@ impl<T: Entry> Index<usize> for Pages<T> {
         self.get(at).expect("rank within the sequence")
     }
 }
-impl<T: Entry + std::fmt::Debug> std::fmt::Debug for Pages<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
-    }
-}
-
 pub(super) struct Iter<'a, T> {
     pages: &'a Pages<T>,
     next: usize,
@@ -548,17 +411,38 @@ impl<T: Entry> DoubleEndedIterator for Iter<'_, T> {
     }
 }
 impl<T: Entry> ExactSizeIterator for Iter<'_, T> {}
-impl<'a, T: Entry> IntoIterator for &'a Pages<T> {
-    type Item = &'a T;
-    type IntoIter = Iter<'a, T>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl<T: Entry> Pages<T> {
+        pub(in crate::engine) fn allocations(
+            &self,
+            out: &mut std::collections::BTreeMap<usize, usize>,
+        ) {
+            fn visit<T: Entry>(
+                page: &Arc<Page<T>>,
+                out: &mut std::collections::BTreeMap<usize, usize>,
+            ) {
+                let own = size_of::<Page<T>>()
+                    + match &page.body {
+                        Body::Leaf(entries) => entries.capacity() * size_of::<T>(),
+                        Body::Branch(children) => children.capacity() * size_of::<Arc<Page<T>>>(),
+                    };
+                if out.insert(Arc::as_ptr(page) as usize, own).is_some() {
+                    return;
+                }
+                if let Body::Branch(children) = &page.body {
+                    for child in children {
+                        visit(child, out);
+                    }
+                }
+            }
+            if let Some(root) = &self.0 {
+                visit(root, out);
+            }
+        }
+    }
 
     #[test]
     fn page_charges_follow_unique_allocations_through_shared_edits() {
@@ -611,10 +495,11 @@ mod tests {
             if step % 997 == 0 {
                 snapshots.push((pages.clone(), model.clone()));
             }
-            assert_eq!(pages.weight(), model.len());
+            assert_eq!(pages.len(), model.len());
             let at = rng as usize % model.len();
-            assert_eq!(pages.prefix_weight(at), at);
-            assert_eq!(pages.by_weight(at), (&model[at], 0));
+            assert_eq!(pages.get(at), model.get(at));
+            assert_eq!(pages.first(), model.first());
+            assert_eq!(pages.last(), model.last());
             // Whole walks cost a pass over every page, so every few steps.
             if step % 61 == 0 {
                 assert_eq!(pages.iter().copied().collect::<Vec<_>>(), model);
@@ -626,7 +511,7 @@ mod tests {
         }
         assert_eq!(pages.iter().copied().collect::<Vec<_>>(), model);
         for (old, want) in snapshots {
-            assert_eq!(old.to_vec(), want);
+            assert!(old.iter().copied().eq(want));
         }
         while !model.is_empty() {
             let at = model.len() / 2;
@@ -637,7 +522,7 @@ mod tests {
 
     #[test]
     fn ordered_search_crosses_pages_and_empty_roots() {
-        let pages: Pages<u64> = (0..7000).map(|n| n * 2).collect();
+        let pages = Pages::from_iter_in((0..7000u64).map(|n| n * 2), None);
         for n in 0..14002 {
             assert_eq!(
                 pages.partition_point(|value| *value < n),

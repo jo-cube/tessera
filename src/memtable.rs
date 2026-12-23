@@ -1,8 +1,8 @@
-//! Bounded mutable storage and its conversion into immutable runs.
+//! Bounded mutable storage.
 //!
 //! A [`Memtable`] accepts updates. [`Memtable::freeze`] consumes it and returns
-//! a [`FrozenMemtable`], which has no way to change, and
-//! [`FrozenMemtable::flush_with`] builds compressed runs from it.
+//! a [`FrozenMemtable`], which has no way to change and lends its records to
+//! the flush that writes them to files.
 //!
 //! # Versions
 //!
@@ -34,9 +34,9 @@
 //! # Memory
 //!
 //! A table admits an update only if its charged bytes stay within the budget.
-//! The charge is arena bytes used (including replaced updates), plus
-//! [`ENTRY_OVERHEAD`] per key. Overwrites and deletes append their key and
-//! value, and their links to what they replace, and never free anything. A
+//! The first record of each key costs its key, value and [`ENTRY_OVERHEAD`].
+//! Each replacement adds its key, value, header and links to older records.
+//! Deletes have no value. All versions stay until the table goes away. A
 //! full table must be rotated even when an overwrite would shrink its value.
 //!
 //! A view keeps the whole table, but a table's size is bounded, and so is what
@@ -50,13 +50,9 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Record, Value, Version};
+use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Value};
 use crate::chunk::ChunkPool;
 
-#[cfg(test)]
-use crate::run::TARGET_BLOCK_COMPRESSED;
-#[cfg(test)]
-use crate::run::{Encoding, Run, RunBuilder};
 mod arena;
 mod slots;
 mod tree;
@@ -68,7 +64,29 @@ pub use work::{TreeWork, take_tree_work};
 pub(crate) mod credit;
 
 #[cfg(test)]
+mod fixtures;
+#[cfg(test)]
 mod tests;
+
+/// One update visible at its sequence number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Record<'a> {
+    /// The stored key, including any keyspace prefix.
+    pub key: &'a [u8],
+    /// The record's sequence number.
+    pub seq: u64,
+    /// The record's value or tombstone.
+    pub value: Value<'a>,
+}
+
+/// The sequence number and payload of a record that a lookup found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Version<'a> {
+    /// The record's sequence number.
+    pub seq: u64,
+    /// The record's value or tombstone.
+    pub value: Value<'a>,
+}
 
 /// Bytes charged per key beyond the key and its value.
 ///
@@ -77,14 +95,8 @@ mod tests;
 /// allocator rounding.
 pub const ENTRY_OVERHEAD: usize = 80;
 
-/// Input per output run suggested for [`FrozenMemtable::flush_with`].
+/// Input per packed file of a flush, a fold or an ingestion.
 pub const TARGET_RUN_LEN: usize = 64 << 20;
-
-#[cfg(test)]
-pub use crate::run::MAX_TARGET_RUN_LEN;
-
-#[cfg(test)]
-const FLUSHABLE: &str = "frozen records are ordered and fit";
 
 /// A key as a table stores it: a prefix, such as a keyspace's, followed
 /// by the caller's key. Comparisons treat it as the two concatenated,
@@ -376,7 +388,7 @@ impl fmt::Display for TableError {
 
 impl std::error::Error for TableError {}
 
-/// An ordered, bounded table of the latest update to each key.
+/// An ordered, bounded table of all updates since its creation.
 ///
 /// See the [module documentation](self) for its version, sequence number and
 /// memory rules. Writes take `&mut self`: this type is single-writer.
@@ -388,16 +400,6 @@ impl Memtable {
     ///
     /// Updates must have sequence numbers above `after`. A table that follows
     /// a frozen one should pass [`FrozenMemtable::last_seq`] here.
-    #[cfg(test)]
-    pub fn new(budget: usize, after: Option<u64>) -> Self {
-        Self::in_pool(budget, after, &ChunkPool::new(0))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn in_pool(budget: usize, after: Option<u64>, pool: &ChunkPool) -> Self {
-        Self::in_pool_slot(budget, after, pool, 0)
-    }
-
     pub(crate) fn in_pool_slot(
         budget: usize,
         after: Option<u64>,
@@ -407,25 +409,12 @@ impl Memtable {
         Self(Table::new(budget, after, pool, slot))
     }
 
-    /// Sets `key` to `value` at sequence number `seq`.
+    /// Sets `key` to `value`, or stores a tombstone for it, at sequence
+    /// number `seq`.
     ///
     /// Key and value limits are checked first, then the sequence number, then
-    /// the budget. A rejected update changes nothing.
-    #[cfg(test)]
-    pub fn put(&mut self, key: &[u8], seq: u64, value: &[u8]) -> Result<(), TableError> {
-        self.write(Key::plain(key), seq, Value::Bytes(value))
-    }
-
-    /// Stores a tombstone for `key` at sequence number `seq`, under the same
-    /// rules as [`put`](Self::put).
-    #[cfg(test)]
-    pub fn delete(&mut self, key: &[u8], seq: u64) -> Result<(), TableError> {
-        self.write(Key::plain(key), seq, Value::Tombstone)
-    }
-
-    /// Sets `key` to `value`, or stores a tombstone for it, at sequence
-    /// number `seq`, as [`put`](Self::put) and [`delete`](Self::delete) do.
-    /// The limit on key length applies to `key.key` alone.
+    /// the budget. A rejected update changes nothing. The limit on key length
+    /// applies to `key.key` alone.
     pub(crate) fn write(
         &mut self,
         key: Key<'_>,
@@ -433,12 +422,6 @@ impl Memtable {
         value: Value<'_>,
     ) -> Result<(), TableError> {
         self.0.write(key, seq, value)
-    }
-
-    /// Returns the number of keys held, including tombstones.
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.0.len
     }
 
     /// Returns whether the table holds no keys.
@@ -509,23 +492,6 @@ impl TableView {
     #[inline]
     pub(crate) fn read<R>(&self, key: Key<'_>, read: impl FnOnce(Version<'_>) -> R) -> Option<R> {
         get(&self.tree, self.bound, key, read)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn bound(&self) -> u64 {
-        self.bound
-    }
-
-    /// How many handles there are to the table.
-    #[cfg(test)]
-    pub(crate) fn holders(&self) -> usize {
-        Arc::strong_count(&self.tree)
-    }
-
-    /// Whether both views show the same state of the same table.
-    #[cfg(test)]
-    pub(crate) fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.tree, &other.tree) && self.bound == other.bound
     }
 
     /// Limits the view to the updates up to sequence number `bound`.
@@ -642,39 +608,8 @@ impl FrozenMemtable {
         }
     }
 
-    /// Returns the latest update of `key`, which may be a tombstone, or `None`
-    /// if the table holds nothing for it.
-    #[cfg(test)]
-    pub fn get(&self, key: &[u8]) -> Option<Version<'_>> {
-        self.get_in(Key::plain(key))
-    }
-
-    /// The latest update of a prefixed key.
-    #[cfg(test)]
-    pub(crate) fn get_in(&self, key: Key<'_>) -> Option<Version<'_>> {
-        let tree = &self.table.tree.0;
-        let record = self.borrow(tree.find(key, &tree.arena().reading())?);
-        Some(Version {
-            seq: record.seq,
-            value: record.value,
-        })
-    }
-
     fn borrow(&self, row: arena::Row) -> Record<'_> {
         (self.table.tree.0.arena().borrow(row)).expect("a frozen table's pages are sealed")
-    }
-
-    /// Returns each key's latest update, in ascending key order.
-    #[cfg(test)]
-    pub fn iter(&self) -> Records<'_> {
-        self.iter_from_in(Key::plain(&[]))
-    }
-
-    /// Returns each update whose key is at or above `start`, in ascending key
-    /// order.
-    #[cfg(test)]
-    pub fn iter_from(&self, start: &[u8]) -> Records<'_> {
-        self.iter_from_in(Key::plain(start))
     }
 
     /// Each update at or above a prefixed key, in ascending key order.
@@ -703,12 +638,6 @@ impl FrozenMemtable {
         self.table.len
     }
 
-    /// Returns whether the table holds no keys.
-    #[cfg(test)]
-    pub fn is_empty(&self) -> bool {
-        self.table.len == 0
-    }
-
     /// Returns the sequence number a successor's updates must exceed, if any.
     pub fn last_seq(&self) -> Option<u64> {
         self.table.last_seq
@@ -722,40 +651,6 @@ impl FrozenMemtable {
     /// Observes this table's charge after publication, until its last view drops.
     pub(crate) fn retained_credit(&self) -> credit::RetainedCredit {
         self.table.tree.0.credit().retained()
-    }
-
-    /// Returns an iterator that builds this table's runs one at a time, with
-    /// the default codec and block length, as [`Self::flush_with`] does.
-    #[cfg(test)]
-    pub fn flush(&self, target_run_len: usize) -> Flush<'_> {
-        self.flush_with(target_run_len, Encoding::default(), TARGET_BLOCK_COMPRESSED)
-    }
-
-    /// Returns an iterator that builds this table's runs one at a time, with
-    /// `encoding` and an estimated compressed target of `target_block_compressed` bytes
-    /// (see [`RunBuilder::with_target_block_compressed`]).
-    ///
-    /// A run ends once its records reach `target_run_len` bytes of input,
-    /// reduced to [`MAX_TARGET_RUN_LEN`] if larger, so runs hold disjoint key
-    /// ranges. An empty table produces no runs. Every tombstone is written.
-    ///
-    /// The table is only borrowed. A caller that cannot use a run can drop the
-    /// iterator and flush again, which produces identical runs. The table and
-    /// the runs built so far coexist until the caller drops the table.
-    #[cfg(test)]
-    pub fn flush_with(
-        &self,
-        target_run_len: usize,
-        encoding: impl Into<Encoding>,
-        target_block_compressed: usize,
-    ) -> Flush<'_> {
-        Flush {
-            records: self.iter(),
-            pool: ChunkPool::new(0),
-            target: target_run_len.min(MAX_TARGET_RUN_LEN),
-            encoding: encoding.into(),
-            target_block_compressed,
-        }
     }
 }
 
@@ -791,50 +686,5 @@ impl Records<'_> {
 impl fmt::Debug for Records<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Records").finish_non_exhaustive()
-    }
-}
-
-/// The runs of a [`FrozenMemtable`], built as they are requested.
-#[cfg(test)]
-pub struct Flush<'a> {
-    pool: ChunkPool,
-    records: Records<'a>,
-    target: usize,
-    encoding: Encoding,
-    target_block_compressed: usize,
-}
-
-#[cfg(test)]
-impl Iterator for Flush<'_> {
-    type Item = Run<Vec<u8>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let mut record = self.records.next()?;
-        let mut builder =
-            RunBuilder::in_pool(self.encoding, self.target_block_compressed, &self.pool);
-        let mut input = 0;
-        loop {
-            builder
-                .add(record.key, record.seq, record.value)
-                .expect(FLUSHABLE);
-            input += crate::run::input_len(record.key, record.value);
-            if input >= self.target {
-                break;
-            }
-            let Some(next) = self.records.next() else {
-                break;
-            };
-            record = next;
-        }
-        Some(builder.finish())
-    }
-}
-
-#[cfg(test)]
-impl fmt::Debug for Flush<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Flush")
-            .field("target", &self.target)
-            .finish_non_exhaustive()
     }
 }

@@ -4,8 +4,6 @@
 
 use std::ops::Range;
 
-use super::CorruptRun;
-use super::reader::RunView;
 use crate::chunk::{CHUNK_BYTES, Chunk, ChunkPool};
 use crate::ledger::{Account, Charge};
 
@@ -208,73 +206,23 @@ impl Segmented {
     fn bytes(&self, piece: &Piece) -> &[u8] {
         &self.allocations[piece.allocation].bytes()[piece.range.clone()]
     }
-}
-
-/// Borrowed storage remains useful for validation and format tests; builders
-/// and recovery fill chunks and retain only exact index/footer buffers beside them.
-#[derive(Clone, Debug)]
-pub(super) enum RunData<B> {
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "borrowed storage keeps format tests generic")
-    )]
-    Contiguous(B),
-    Segmented(Segmented),
-}
-impl<B: AsRef<[u8]>> RunData<B> {
-    pub fn key_data(&self) -> &[u8] {
-        match self {
-            Self::Contiguous(data) => data.as_ref(),
-            Self::Segmented(data) => &data.tail,
-        }
-    }
-    pub fn view(&self) -> Result<RunView<'_>, CorruptRun> {
-        match self {
-            Self::Contiguous(data) => RunView::open(data.as_ref()),
-            Self::Segmented(data) => RunView::open_segmented(data),
-        }
-    }
     pub fn stored_len(&self) -> usize {
-        match self {
-            Self::Contiguous(data) => data.as_ref().len(),
-            Self::Segmented(data) => data.frames_len + data.tail.len(),
-        }
+        self.frames_len + self.tail.len()
     }
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub fn chunk_capacity(&self) -> usize {
-        match self {
-            Self::Contiguous(bytes) => bytes.as_ref().len(),
-            Self::Segmented(data) => data
-                .allocations
-                .iter()
-                .map(|chunk| chunk.bytes().len())
-                .sum(),
-        }
+        let allocations = self.allocations.iter();
+        allocations.map(|chunk| chunk.bytes().len()).sum()
     }
     /// Metadata beside serialized bytes. Pool capacity, including padding and
     /// the free reserve, is reported separately by the engine's pool counters.
     pub fn held_bytes(&self) -> usize {
-        match self {
-            Self::Contiguous(_) => 0,
-            Self::Segmented(data) => size_of_val(&*data.allocations) + size_of_val(&*data.frames),
-        }
+        size_of_val(&*self.allocations) + size_of_val(&*self.frames)
     }
     /// File order: frames, then the index/footer.
     pub fn chunks(&self) -> impl Iterator<Item = &[u8]> {
-        let count = match self {
-            Self::Contiguous(_) => 1,
-            Self::Segmented(data) => data.frames.len() + 1,
-        };
-        (0..count).map(move |at| match self {
-            Self::Contiguous(data) => data.as_ref(),
-            Self::Segmented(data) => {
-                if at < data.frames.len() {
-                    data.bytes(&data.frames[at])
-                } else {
-                    &data.tail
-                }
-            }
-        })
+        let frames = self.frames.iter().map(|piece| self.bytes(piece));
+        frames.chain([&*self.tail])
     }
 }
 

@@ -20,7 +20,7 @@ LOCK = ('version = 4\n\n[[package]]\nname = "crc32fast"\nversion = "1.5.0"\n'
         '[[package]]\nname = "tessera"\nversion = "0.1.0"\ndependencies = [\n "crc32fast",\n]\n')
 BENCH_LOCK = ('version = 4\n\n[[package]]\nname = "tessera"\nversion = "0.1.0"\n\n'
               '[[package]]\nname = "tessera-bench"\nversion = "0.1.0"\n')
-TOOL_LOCKS = ('tools/bench/Cargo.lock', 'tools/bench/replay/Cargo.lock', 'tools/entropy/Cargo.lock')
+TOOL_LOCKS = ('tools/bench/Cargo.lock',)
 
 
 class Repository(unittest.TestCase):
@@ -222,7 +222,7 @@ class Changelog(unittest.TestCase):
 
     def test_unreleased_notes_move_into_the_new_section(self):
         text = '# Changelog\n\n## Unreleased\n\nHand-written.\n\n## 0.1.0 - d\n\n- one\n'
-        section = release.changelog_entries([('a1', 'feat: x')], '0.2.0', 'd', release.unreleased_notes(text))
+        section = release.changelog_entries([('a1', 'feat: x')], '0.2.0', 'd', release.changelog_section(text, 'Unreleased'))
         self.assertEqual(release.prepend_section(text, '0.2.0', section),
                          '# Changelog\n\n## Unreleased\n\n## 0.2.0 - d\n\nHand-written.\n\n'
                          '### Features\n\n- x (a1)\n\n## 0.1.0 - d\n\n- one\n')
@@ -295,6 +295,19 @@ class Preparation(Repository):
             self.prep('0.2.0')
         self.assertEqual(self.git('status', '--porcelain'), '')
 
+    def test_prep_leaves_files_untouched_on_invalid_inputs(self):
+        self.write('CHANGELOG.md', '# Changelog\n')
+        self.commit('docs: no unreleased section')
+        with self.assertRaisesRegex(ValueError, 'Unreleased'):
+            self.prep('0.2.0')
+        self.assertEqual(self.git('status', '--porcelain'), '')
+        self.write('CHANGELOG.md', '# Changelog\n\n## Unreleased\n')
+        self.write('Cargo.lock', LOCK.replace('0.1.0', '0.0.9'))
+        self.commit('build: stale lock')
+        with self.assertRaisesRegex(ValueError, 'Cargo.lock'):
+            self.prep('0.2.0')
+        self.assertEqual(self.git('status', '--porcelain'), '')
+
     def test_prep_refuses_mistakes(self):
         self.commit('feat(engine): add a thing')
         with self.assertRaisesRegex(ValueError, 'older'):
@@ -359,15 +372,15 @@ class Package(unittest.TestCase):
                'Cargo.toml.orig\nLICENSE\nREADME.md\nexamples/basic.rs\nsrc/lib.rs\ntests/batch.rs\n')
 
     def test_consumer_files_pass(self):
-        self.assertEqual(len(release.check_package(self.LISTING)), 11)
+        self.assertEqual(len(release.check_package(self.LISTING.splitlines())), 11)
 
     def test_tooling_or_missing_files_fail(self):
         for extra in ['tools/bench/Cargo.toml', 'scripts/release.py', '.github/workflows/ci.yml',
                       '.work/notes.md', 'rust-toolchain.toml', 'justfile']:
             with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, 'does not need'):
-                release.check_package(self.LISTING + extra + '\n')
+                release.check_package([*self.LISTING.splitlines(), extra])
         with self.assertRaisesRegex(ValueError, 'missing: CHANGELOG.md'):
-            release.check_package(self.LISTING.replace('CHANGELOG.md\n', ''))
+            release.check_package(self.LISTING.replace('CHANGELOG.md\n', '').splitlines())
 
 
 class Publication(Repository):
@@ -624,11 +637,13 @@ class Pins(unittest.TestCase):
         ci = self.read('.github/workflows/ci.yml')
         toolchains = set(re.findall(r'toolchain: (\S+)', ci))
         self.assertEqual(toolchains, {channel, msrv + '.0'})
+        stress = self.read('.github/workflows/stress.yml')
+        self.assertEqual(re.findall(r'toolchain: (\S+)', stress), [channel])
         self.assertIn(f'FROM rust:{channel}-', self.read('scripts/validate.Dockerfile'))
         self.assertIn(f'tessera-validate:{channel}', self.read('scripts/validate.sh'))
 
     def test_every_action_is_pinned_to_a_commit(self):
-        for name in ['ci.yml', 'release.yml']:
+        for name in ['ci.yml', 'release.yml', 'stress.yml']:
             for use in re.findall(r'uses: (\S+)(.*)', self.read('.github/workflows/' + name)):
                 with self.subTest(workflow=name, action=use[0]):
                     if use[0].startswith('./'):

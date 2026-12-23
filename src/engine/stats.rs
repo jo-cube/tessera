@@ -118,10 +118,6 @@ pub struct EngineStats {
     pub flushes: u64,
     /// Stored bytes those flushes published.
     pub flushed_bytes: u64,
-    /// Live keyspaces. The file, byte and stripe figures above are totals,
-    /// or for `max_overlap`, `max_waiting_rows` and `max_stripes` the most, over
-    /// them; [`KeyspaceDetail`] gives each one's.
-    pub keyspaces: usize,
 }
 
 /// One keyspace's files and stripes, with the same interpretation of
@@ -225,4 +221,254 @@ fn publishing_a_flush_at_the_counter_limit_keeps_the_data_readable() {
     assert_eq!(stats.flushes, 0);
     assert_eq!(stats.flushed_bytes, report.run_bytes as u64 - 1);
     assert_eq!(e.reader().get(&ks, b"key").unwrap(), Some(&b"value"[..]));
+}
+
+impl Core {
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    pub(super) fn stats(&self) -> EngineStats {
+        let parts = self.read_all_partitions();
+        let shared = self.read_shared();
+        let mut retained = shared.retained();
+        // Catalog backings remain charged in Runs until final drop.
+        // Classify pins for reporting without charging the ledger twice.
+        let pins = self.waves.retained();
+        retained.sources += pins.sources;
+        retained.run_bytes += pins.run_bytes;
+        retained.held_bytes += pins.held_bytes;
+        let usage = self.usage_stats(&shared);
+        let (spaces, dictionaries) = self.keyspace_stats_in(&shared);
+        let sum = |field: fn(&KeyspaceDetail) -> usize| spaces.iter().map(field).sum::<usize>();
+        let most =
+            |field: fn(&KeyspaceDetail) -> usize| spaces.iter().map(field).max().unwrap_or(0);
+        let sum_usage = |a: MemoryUsage, b: MemoryUsage| MemoryUsage {
+            payload: a.payload + b.payload,
+            arena_bytes: a.arena_bytes + b.arena_bytes,
+            charged: a.charged + b.charged,
+            budget: a.budget + b.budget,
+        };
+        let active = parts.iter().fold(
+            MemoryUsage {
+                budget: self.memtable_budget,
+                ..MemoryUsage::default()
+            },
+            |acc, part| MemoryUsage {
+                budget: acc.budget,
+                ..sum_usage(acc, part.active.memory())
+            },
+        );
+        let visible = self.cohorts.visible();
+        let mut frozen_tables = 0usize;
+        let frozen = visible
+            .iter()
+            .flat_map(|c| c.tables())
+            .map(|t| {
+                frozen_tables += 1;
+                t.memory()
+            })
+            .reduce(sum_usage);
+
+        EngineStats {
+            build: self.chunks.counters(),
+            filter_bytes: sum(|space| space.filter_bytes),
+            index_bytes: sum(|space| space.index_bytes),
+            chunk_bytes_held: sum(|space| space.chunk_bytes_held),
+            block_bytes_live: sum(|space| space.block_bytes_live),
+            used: usage.used,
+            memory_limit: self.memory_limit,
+            memtable_bytes: usage.memtables,
+            snapshot_bytes: usage.snapshots + pins.bytes,
+            pool_unaccounted_bytes: usage.pool_unaccounted,
+            build_output_bytes: usage.build_output,
+            build_workspace_bytes: usage.build_workspace,
+            directory_bytes: usage.directory,
+            reader_bytes: usage.readers,
+            pool_reserve_bytes: usage.pool_reserve,
+            pool_in_use_bytes: usage.pool_in_use,
+            pool_reserve_limit: usage.pool_cap,
+            last_seq: self.current_seq(),
+            active,
+            frozen,
+            frozen_tables,
+            runs: sum(|space| space.runs),
+            run_bytes: sum(|s| s.run_bytes),
+            held_bytes: sum(|s| s.held_bytes) + usage.dictionaries.saturating_sub(dictionaries),
+            max_overlap: most(|space| space.max_overlap),
+            snapshots: Arc::strong_count(&self.snapshots) - 1,
+            retained_sources: retained.sources,
+            retained_bytes: usage.snapshots + pins.bytes,
+            retained_run_bytes: retained.run_bytes,
+            retained_held_bytes: retained.held_bytes,
+            max_waiting_rows: most(|s| s.waiting_rows),
+            waiting_files: sum(|space| space.waiting_files),
+            max_stripes: most(|space| space.stripes),
+            partitions: self.partitions.len(),
+            flushes: shared.flushes,
+            flushed_bytes: shared.flushed_bytes,
+        }
+    }
+
+    /// Stored bytes for each live keyspace, in name order.
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    pub(super) fn keyspace_stats(&self) -> Vec<KeyspaceDetail> {
+        self.keyspace_stats_in(&self.read_shared()).0
+    }
+
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    pub(super) fn keyspace_stats_in(&self, state: &SharedState) -> (Vec<KeyspaceDetail>, usize) {
+        // Stored dictionary bytes already occur in run_bytes. Subtract the
+        // same set from the ledger, including older dictionaries retained
+        // by a published file after training replaces the active one.
+        let mut dictionaries = 0;
+        let spaces = state
+            .names
+            .values()
+            .map(|id| {
+                let space = &state.keyspaces[id];
+                if let Some(pic) = self.waves.picture(*id) {
+                    let bytes = pic.dictionary_storage(space);
+                    dictionaries += bytes;
+                    return pic.detail(space, bytes);
+                }
+                let bytes = space.dictionary_storage();
+                dictionaries += bytes;
+                KeyspaceDetail {
+                    name: space.name.to_string(),
+                    run_bytes: bytes,
+                    stripes: 1,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        (spaces, dictionaries)
+    }
+
+    pub(super) fn storage(&self, id: u32, space: &KeyspaceState) -> (usize, usize, usize) {
+        if let Some(pic) = self.waves.picture(id) {
+            let (runs, bytes, logical) = pic.storage();
+            return (runs, bytes + pic.dictionary_storage(space), logical);
+        }
+        (0, space.dictionary_storage(), 0)
+    }
+}
+
+/// Shared partition-lock acquisitions by the threads of one stripe, on a cache
+/// line of their own so that counting them adds no sharing between readers.
+#[cfg(any(test, feature = "diagnostics"))]
+#[derive(Default)]
+#[repr(align(128))]
+struct ReadLocks(AtomicU64);
+
+/// Aligned so that waits and background builds, which write it, share no
+/// line with the engine's read-only settings.
+#[derive(Default)]
+#[repr(align(128))]
+#[cfg(any(test, feature = "diagnostics"))]
+pub(super) struct Progress {
+    #[cfg(feature = "diagnostics")]
+    pub(super) writer_wait_ns: AtomicU64,
+    #[cfg(feature = "diagnostics")]
+    pub(super) flush_wait_ns: AtomicU64,
+    #[cfg(feature = "diagnostics")]
+    pub(super) flush_busy_ns: AtomicU64,
+    #[cfg(feature = "diagnostics")]
+    pub(super) merge_busy_ns: AtomicU64,
+    #[cfg(feature = "diagnostics")]
+    pub(super) merge_thread_busy_ns: AtomicU64,
+    #[cfg(feature = "diagnostics")]
+    pub(super) memory_wait_ns: AtomicU64,
+    pub(super) gate_waits: AtomicU64,
+    pub(super) write_locks: AtomicU64,
+    pub(super) write_lock_wait_ns: AtomicU64,
+    read_locks: [ReadLocks; super::handle::OPEN_STRIPES],
+    #[cfg(test)]
+    pub(super) catalog_read_locks: AtomicU64,
+    pub(super) read_lock_wait_ns: AtomicU64,
+    pub(super) write_groups: AtomicU64,
+    pub(super) grouped_writes: AtomicU64,
+    pub(super) write_group_sizes: [AtomicU64; write_queue::GROUP_SIZE_BUCKETS],
+    pub(super) dictionary_trainings: AtomicU64,
+    pub(super) dictionary_adoptions: AtomicU64,
+}
+
+#[cfg(feature = "diagnostics")]
+pub(super) struct AtomicWaitCharge<'a> {
+    counter: &'a AtomicU64,
+    started: std::time::Instant,
+}
+#[cfg(feature = "diagnostics")]
+impl Drop for AtomicWaitCharge<'_> {
+    fn drop(&mut self) {
+        self.counter
+            .fetch_add(elapsed_ns(self.started), Ordering::Relaxed);
+    }
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+fn elapsed_ns(start: std::time::Instant) -> u64 {
+    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+impl Progress {
+    pub(super) fn record_write_group(&self, size: usize) {
+        self.write_groups.fetch_add(1, Ordering::Relaxed);
+        self.grouped_writes
+            .fetch_add(size as u64, Ordering::Relaxed);
+        self.write_group_sizes[write_queue::group_size_bucket(size)]
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts one exclusive partition-lock acquisition and the time from `start`
+    /// until it held the lock, the writer-priority gate included.
+    pub(super) fn note_write_lock(&self, start: std::time::Instant) {
+        let ns = elapsed_ns(start);
+        self.write_locks.fetch_add(1, Ordering::Relaxed);
+        self.write_lock_wait_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Counts one shared partition-lock acquisition on the thread's stripe.
+    pub(super) fn note_read_lock(&self) {
+        self.read_locks[super::handle::open_stripe()]
+            .0
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Adds the time since `waiting`, if the shared acquisition had to wait.
+    pub(super) fn note_read_wait(&self, waiting: Option<std::time::Instant>) {
+        if let Some(start) = waiting {
+            self.read_lock_wait_ns
+                .fetch_add(elapsed_ns(start), Ordering::Relaxed);
+        }
+    }
+
+    /// Shared state-lock acquisitions so far, over all stripes.
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn read_locks(&self) -> u64 {
+        self.read_locks
+            .iter()
+            .map(|stripe| stripe.0.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn flush_waiting(&self) -> AtomicWaitCharge<'_> {
+        AtomicWaitCharge {
+            counter: &self.flush_wait_ns,
+            started: std::time::Instant::now(),
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn memory_waiting(&self) -> AtomicWaitCharge<'_> {
+        AtomicWaitCharge {
+            counter: &self.memory_wait_ns,
+            started: std::time::Instant::now(),
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn waiting(&self) -> AtomicWaitCharge<'_> {
+        AtomicWaitCharge {
+            counter: &self.writer_wait_ns,
+            started: std::time::Instant::now(),
+        }
+    }
 }

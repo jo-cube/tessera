@@ -23,15 +23,16 @@ maps the repository and states the rules that apply to every change.
 - `src/chunk.rs` pools chunks. `src/ledger.rs` tracks charges.
   `src/engine/resources.rs` controls admission and `src/engine/diagnostics.rs`
   exposes internal counters to tools and tests.
-- `tests/` contains suites included by `src/engine.rs` for private hooks,
-  the standalone `process` test and four `diagnostics` integration targets
+- `src/engine.rs` includes the suites in `tests/` that use private hooks
+  from `src/engine/hooks.rs`. Start with `tests/model.rs` for the whole store.
+  The standalone targets are `process` and four that require `diagnostics`
   (`lookup_allocations`, `retention`, `ledger`, `workspace`). Other unit tests
   live with the modules they exercise.
 - `examples/`: runnable public API examples (`basic`, `keyspaces`,
   `hot_reads`, `materialized_view`, `stream_state`).
 - [`tools/`](tools/README.md) contains counters and memory probes.
   [`tools/bench/`](tools/bench/README.md) contains the comparison and replay
-  drivers. `tools/entropy/` measures compression.
+  drivers.
 - `scripts/`: `validate.sh` (Linux container runner), `repeat.py`,
   `release.py`, `coverage.py`.
 - `docs/`: [guide](docs/guide.md), [options](docs/options.md),
@@ -46,20 +47,21 @@ maps the repository and states the rules that apply to every change.
   commands, limits and how to test a separate source checkout.
 - **Safe Rust, no new dependencies.** Keep `#![forbid(unsafe_code)]`. Do not
   add crate dependencies beyond `crc32fast` and `zstd-safe` (bundled `zstd-sys`).
-- **Build every feature set.** Check both `cargo check --lib` and
+- **Check the library with and without diagnostics.** Check both `cargo check --lib` and
   `cargo check --lib --features diagnostics` (plus `cargo fmt --check`) before
   committing.
 - **No machine details or absolute bench numbers** in tracked files. Describe
   performance changes as relative directions.
-- **Regression checks.** Use `tools/bench/ab.py` and the `counters` example;
-  see [docs/development.md](docs/development.md#checking-for-regressions).
+- **Regression checks.** Use `tools/bench/ab.py` and the `counters` example
+  as described in [docs/development.md](docs/development.md#checking-for-regressions).
 - **Keep docs in sync.** Update [docs/options.md](docs/options.md),
   [docs/guide.md](docs/guide.md) or [ARCHITECTURE.md](ARCHITECTURE.md) when
-  behaviour or options change; state each fact once and link to it.
+  behaviour or options change. State each fact once and link to it.
+  [Guide and README examples run in validation](docs/development.md#recipes).
 
 ## Commits
 
-Use Conventional Commits: `type(scope): lower-case imperative summary`, at
+Use the Conventional Commits form `type(scope): lower-case imperative summary`, at
 most 72 characters, with no attribution trailers (`Co-Authored-By`,
 `Signed-off-by`, etc.). See [docs/development.md](docs/development.md#commits)
 for allowed types, scopes and changelog rules.

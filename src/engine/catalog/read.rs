@@ -3,7 +3,7 @@
 //! loading its record so a table can hide it without fetching a value.
 use super::super::read::End;
 use super::*;
-use crate::block::{Record, Version};
+use crate::block::{Record, Value};
 use crate::run::{CorruptRun, LookupWorkspace, MergeCursor, MergeWorkspace, RunList};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -56,29 +56,19 @@ impl Point {
         }
     }
 
-    #[cfg(test)]
-    pub(in crate::engine) fn get<'a>(
-        &'a mut self,
-        picture: &'a Picture,
-        key: &[u8],
-    ) -> Result<Option<Version<'a>>, CorruptRun> {
-        self.lookup(picture, key, None)
-    }
-
     pub(in crate::engine) fn lookup<'a>(
         &'a mut self,
         picture: &'a Picture,
         key: &[u8],
         cache: Option<&crate::run::BlockCache>,
-    ) -> Result<Option<Version<'a>>, CorruptRun> {
+    ) -> Result<Option<Value<'a>>, CorruptRun> {
         let mut hash = None;
         for (rank, row) in picture.rows.iter().enumerate().rev() {
             #[cfg(test)]
             {
                 self.rows += 1;
             }
-            let i = row.files.partition_point(|f| f.max_key() < key);
-            let Some(file) = row.files.get(i).filter(|f| f.bounds().0 <= key) else {
+            let Some(file) = row.at_or_after(key).filter(|f| f.bounds().0 <= key) else {
                 continue;
             };
             match &file.data {
@@ -95,10 +85,7 @@ impl Point {
                         self.key = pos.take_key();
                         if self.key == key {
                             self.waiting.reset();
-                            return Ok(Some(Version {
-                                seq: pos.head().1,
-                                value: self.waiting.load(&pos)?,
-                            }));
+                            return Ok(Some(self.waiting.load(&pos)?));
                         }
                     }
                     #[cfg(any(test, feature = "diagnostics"))]
@@ -107,29 +94,24 @@ impl Point {
                     }
                 }
                 Data::Packed(run) => {
+                    let probe = run.filter_matches(&mut hash, key);
                     #[cfg(any(test, feature = "diagnostics"))]
                     {
-                        self.filters += usize::from(run.filter().is_some());
+                        self.filters += usize::from(probe.is_some());
                     }
-                    if run.excludes(key, &mut hash) {
+                    if probe == Some(false) {
                         continue;
                     }
                     // A filtered stripe can interrupt a walk through the
                     // bottom block on every other key. Keep that block in
                     // the first slot while probing newer stripes.
                     let slot = usize::from(rank != 0);
-                    if let Some((_seq, found)) = self.packed.get(run.view(), key, slot, cache)? {
-                        return Ok(Some(Version {
-                            #[cfg(test)]
-                            seq: run.original(key),
-                            #[cfg(not(test))]
-                            seq: _seq,
-                            value: self.packed.value(found),
-                        }));
+                    if let Some(found) = self.packed.get(run.view(), key, slot, cache)? {
+                        return Ok(Some(self.packed.value(found)));
                     }
                     #[cfg(any(test, feature = "diagnostics"))]
                     {
-                        self.false_positives += usize::from(run.filter().is_some());
+                        self.false_positives += usize::from(probe.is_some());
                     }
                 }
             }
@@ -190,17 +172,27 @@ impl<'a> Head<'a> {
         row: &'a Row,
         age: usize,
         file: usize,
-        start: &[u8],
+        (start, probe): (&[u8], Option<&crate::run::PrefixProbe>),
         end: End<'_>,
     ) -> Result<Option<Self>, CorruptRun> {
         let Some(held) = row.files.get(file) else {
             return Ok(None);
         };
-        let start = start.max(held.bounds().0);
-        if !end.admits(start) {
+        let (first, last) = held.bounds();
+        let from = start.max(first);
+        if !end.admits(from) {
             return Ok(None);
         }
-        let Some(mut pos) = Position::seek_with(held.keys(), start, held.end(), spare)? else {
+        // An endpoint in bounds proves a match without a filter. Otherwise
+        // a negative rules out this file and all later ones in this row.
+        if let Some(probe) = probe
+            && first < start
+            && !end.admits(last)
+            && held.keys().excludes_prefix(probe)
+        {
+            return Ok(None);
+        }
+        let Some(mut pos) = Position::seek_with(held.keys(), from, held.end(), spare)? else {
             return Ok(None);
         };
         if !end.admits(pos.head().0) {
@@ -224,7 +216,14 @@ impl<'a> Head<'a> {
             return Ok(false);
         }
         let mut spare = self.pos.take_key();
-        if let Some(next) = Self::seek(&mut spare, self.row, self.age, self.file + 1, &[], end)? {
+        if let Some(next) = Self::seek(
+            &mut spare,
+            self.row,
+            self.age,
+            self.file + 1,
+            (&[], None),
+            end,
+        )? {
             *self = next;
             Ok(true)
         } else {
@@ -263,8 +262,6 @@ impl Scratch {
 }
 
 pub(in crate::engine) struct Scan<'a> {
-    #[cfg(test)]
-    picture: &'a Picture,
     packed: MergeCursor<'a>,
     waiting: BinaryHeap<Head<'a>>,
     scratch: &'a mut Scratch,
@@ -286,32 +283,24 @@ impl<'a> Scan<'a> {
         let groups = &mut scratch.groups;
         groups.clear();
         let mut heads: Vec<Head<'a>> = std::mem::take(&mut scratch.heads);
-        scratch.values.begin_scan();
         for (age, row) in picture.rows.iter().enumerate().rev() {
             if row.files.is_empty() {
                 continue;
             }
             if row.form == Form::Waiting {
                 let at = row.files.partition_point(|f| f.max_key() < start);
-                // The first file reaching start also rules out all later
-                // files if its last key is past the shared prefix.
-                if let Some(probe) = probe
-                    && row
-                        .files
-                        .get(at)
-                        .is_some_and(|f| f.keys().excludes_prefix(probe))
-                {
-                    continue;
-                }
                 let mut spare = scratch.keys.pop().unwrap_or_default();
-                if let Some(head) = Head::seek(&mut spare, row, age, at, start, end)? {
+                if let Some(head) = Head::seek(&mut spare, row, age, at, (start, probe), end)? {
                     heads.push(head);
-                } else {
+                } else if spare.capacity() != 0 {
                     scratch.keys.push(spare);
                 }
             } else {
                 groups.push(row.start..row.start + row.files.len());
             }
+        }
+        if !heads.is_empty() {
+            scratch.values.begin_scan();
         }
         let mut packed = MergeCursor::reuse(
             picture,
@@ -324,8 +313,6 @@ impl<'a> Scan<'a> {
             End::Range(bound) => packed.seek_range(start, bound, probe)?,
         }
         Ok(Self {
-            #[cfg(test)]
-            picture,
             packed,
             waiting: heads.into(),
             scratch,
@@ -337,8 +324,8 @@ impl<'a> Scan<'a> {
     }
 
     fn step(&mut self) -> Result<bool, CorruptRun> {
-        // Files in one packed row are disjoint and all sequences are
-        // zero. Once no waiting input remains, each key occurs once.
+        // Files in one packed row are disjoint. Once no waiting
+        // input remains, each key occurs once.
         // There is no need to copy it to suppress older versions.
         if self.scratch.groups.len() == 1 && self.waiting.is_empty() {
             return self.packed.advance();
@@ -357,7 +344,6 @@ impl<'a> Scan<'a> {
         } else {
             self.packed.advance()?;
         }
-        let waiting = self.waiting.peek().map(|h| h.pos.head());
         // A gather can finish ahead of an older waiting row. Its files
         // then follow that row's start in the packed concatenation.
         self.from_waiting = self.waiting.peek().is_some_and(|head| {
@@ -370,11 +356,11 @@ impl<'a> Scan<'a> {
                 })
         });
         let next = if self.from_waiting {
-            waiting
+            self.waiting.peek().map(|h| h.pos.head().0)
         } else {
-            self.packed.current_key()
+            self.packed.current_key().map(|(key, ..)| key)
         };
-        let Some((key, ..)) = next else {
+        let Some(key) = next else {
             return Ok(false);
         };
         self.started = true;
@@ -392,20 +378,12 @@ impl<'a> Scan<'a> {
         }
         self.step().inspect_err(|&e| self.failure = Some(e))
     }
-    pub(in crate::engine) fn head(&self) -> Option<(&[u8], u64, bool)> {
+    /// The key, and whether its newest update deletes it.
+    pub(in crate::engine) fn head(&self) -> Option<(&[u8], bool)> {
         if self.from_waiting {
             Some(self.waiting.peek()?.pos.head())
         } else {
-            let head = self.packed.current_key()?;
-            #[cfg(test)]
-            let head = (
-                head.0,
-                self.picture
-                    .run(self.packed.current_input()?)
-                    .original(head.0),
-                head.2,
-            );
-            Some(head)
+            self.packed.current_key()
         }
     }
     pub(in crate::engine) fn record(&mut self) -> Result<Record<'_>, CorruptRun> {
@@ -414,24 +392,19 @@ impl<'a> Scan<'a> {
         }
         if self.from_waiting {
             let pos = &self.waiting.peek().unwrap().pos;
-            let (key, seq, _) = pos.head();
             let value = self
                 .scratch
                 .values
                 .load(pos)
                 .inspect_err(|&e| self.failure = Some(e))?;
-            Ok(Record { key, seq, value })
+            Ok(Record {
+                key: pos.head().0,
+                value,
+            })
         } else {
-            #[cfg(test)]
-            let seq = self.head().expect("positioned scan").1;
-            let record = self
-                .packed
-                .current()
-                .inspect_err(|&e| self.failure = Some(e))?
-                .expect("positioned scan");
-            #[cfg(test)]
-            let record = Record { seq, ..record };
-            Ok(record)
+            let record = self.packed.current();
+            let record = record.inspect_err(|&e| self.failure = Some(e))?;
+            Ok(record.expect("positioned scan"))
         }
     }
     #[cfg(test)]

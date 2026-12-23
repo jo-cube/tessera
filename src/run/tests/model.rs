@@ -1,4 +1,4 @@
-//! The run layer's reference models. Keys come from the shared edge
+//! The reference model of a single run. Keys come from the shared edge
 //! generator and every encoding is drawn; expected results come from the
 //! generated records alone.
 
@@ -9,10 +9,7 @@ use super::{Owned, build_with, case_keys, edge_builder, edge_records, owned_reco
 use crate::PrefixFilter;
 use crate::block::Value;
 use crate::chunk::ChunkPool;
-use crate::run::{
-    LogicalWorkspace, MergeCursor, MergeWorkspace, PersistedFilters, ReadWorkspace, Run, RunSet,
-    RunView, SharedDictionary, latest_in,
-};
+use crate::run::{LookupWorkspace, PersistedFilters, ReadWorkspace, Run, SharedDictionary};
 use crate::test_support::{Rng, near};
 
 /// Bounds a collecting loop, so a cursor that stops advancing fails.
@@ -48,15 +45,6 @@ const RULES: [PrefixFilter; 8] = [
     },
 ];
 
-/// The newest version of each key.
-fn newest(records: &[Owned]) -> BTreeMap<&[u8], &Owned> {
-    let mut newest = BTreeMap::new();
-    for record in records {
-        newest.entry(record.0.as_slice()).or_insert(record);
-    }
-    newest
-}
-
 fn value_of(value: Value<'_>) -> Option<Vec<u8>> {
     match value {
         Value::Bytes(bytes) => Some(bytes.to_vec()),
@@ -64,7 +52,7 @@ fn value_of(value: Value<'_>) -> Option<Vec<u8>> {
     }
 }
 
-fn versions(run: &Run<Vec<u8>>, ws: &mut ReadWorkspace) -> Vec<Owned> {
+fn scan(run: &Run, ws: &mut ReadWorkspace) -> Vec<Owned> {
     let mut cursor = run.cursor(ws);
     let mut out = Vec::new();
     while let Some(record) = cursor.next_record().unwrap() {
@@ -74,15 +62,15 @@ fn versions(run: &Run<Vec<u8>>, ws: &mut ReadWorkspace) -> Vec<Owned> {
     out
 }
 
-/// Builds single runs of every encoding over edge keys, version chains,
-/// tombstones, empty and oversized values and extreme sequence numbers,
+/// Builds single runs of every encoding over edge keys, tombstones,
+/// empty and oversized values,
 /// with a partition rule drawn per run. One workspace serves every read, so
 /// stale state from a differently encoded block would show. Building the
 /// same records again gives the same bytes. Each run, and
 /// its bytes reloaded with its filters under the rule that built them,
 /// under another rule and with no filters:
 /// - iterates exactly the records, and reports their count and key range;
-/// - finds the newest version of every key, by lookup, view and batch, and
+/// - finds every key, by lookup, view and batch, and
 ///   nothing for probes near them, at every block boundary;
 /// - never has a key or partition filter rule out a present key, and never
 ///   probes a partition filter another rule built;
@@ -92,9 +80,12 @@ fn runs(seed: u64, cases: usize) {
     let dictionary = dictionary();
     let mut rng = Rng(seed);
     let mut ws = ReadWorkspace::new();
-    // Runs with a usable partition filter, with a key spanning blocks, with
+    let mut lookups = LookupWorkspace::default();
+    // Runs with a usable partition filter, with several blocks, with
     // a key at the limit, and with no records.
     let mut reach = [0; 4];
+    // Absent keys, and those a key filter ruled out.
+    let mut absent = [0; 2];
     for case in 0..cases {
         let count = 1 + rng.below(300);
         let mut keys = case_keys(&mut rng, count);
@@ -118,7 +109,7 @@ fn runs(seed: u64, cases: usize) {
             keys.dedup();
         }
         let share = 1 + rng.below(4);
-        let mut records = edge_records(&mut rng, &keys, u64::MAX, |rng| rng.below(share) == 0);
+        let mut records = edge_records(&mut rng, &keys, |rng| rng.below(share) == 0);
         if case % 16 == 15 {
             records.clear();
         }
@@ -133,9 +124,9 @@ fn runs(seed: u64, cases: usize) {
         builder.prefix_filter(rule, bottom);
         let rebuilt = build_with(builder, &records);
         assert_eq!(rebuilt.as_bytes(), run.as_bytes(), "{context}");
-        let newest = newest(&records);
+        let by_key: BTreeMap<_, _> = records.iter().map(|(k, v)| (k.as_slice(), v)).collect();
         reach[0] += usize::from(run.prefix_filter().is_some());
-        reach[1] += usize::from(run.block_count() > newest.len());
+        reach[1] += usize::from(run.block_count() > 1);
         reach[2] += usize::from(
             keys.iter()
                 .any(|key| key.len() == crate::block::MAX_KEY_LEN),
@@ -148,10 +139,8 @@ fn runs(seed: u64, cases: usize) {
         let dict = (run.view().dictionary_id != 0).then(|| Arc::clone(&dictionary));
         let reload = |keys: &[u8], prefix: &[u8], tag| {
             let filters = PersistedFilters { keys, prefix, tag };
-            let bytes = run.as_bytes().into_owned();
-            Run::recover_persisted(bytes, filters, &ChunkPool::new(0), dict.clone())
-                .unwrap()
-                .0
+            let bytes = run.as_bytes();
+            Run::recover_persisted(bytes, filters, &ChunkPool::new(0), dict.clone()).unwrap()
         };
         let other = RULES[(RULES.iter().position(|r| *r == rule).unwrap() + 1) % RULES.len()];
         let reloaded = [reload(&key_words, &prefix_words, tag), reload(&[], &[], 0)];
@@ -173,7 +162,7 @@ fn runs(seed: u64, cases: usize) {
             let context = format!("{context} read {index}");
             assert_eq!(read.len(), records.len(), "{context}");
             if index > 0 {
-                assert_eq!(versions(read, &mut ws), records, "{context}");
+                assert_eq!(scan(read, &mut ws), records, "{context}");
             }
             let range = read.key_range().map(|r| (r.min.to_vec(), r.max.to_vec()));
             let expected = records
@@ -192,16 +181,18 @@ fn runs(seed: u64, cases: usize) {
                 );
             }
             for probe in &probes {
-                let want = newest.get(probe.as_slice()).map(|r| (r.1, r.2.clone()));
-                let found = read
-                    .get(probe, &mut ws)
-                    .unwrap()
-                    .map(|v| (v.seq, value_of(v.value)));
+                let want = by_key.get(probe.as_slice()).copied().cloned();
+                let found = read.get(probe, &mut lookups).unwrap().map(value_of);
                 assert_eq!(found, want, "{context} {probe:02x?}");
-                let viewed = read.view().get(probe, &mut ws).unwrap().map(|v| v.seq);
-                assert_eq!(viewed, want.as_ref().map(|w| w.0), "{context}");
+                let viewed = read.view().get(probe, &mut lookups).unwrap().map(value_of);
+                assert_eq!(viewed, want, "{context}");
+                let excluded = read.excludes(probe, &mut None);
+                if want.is_none() && read.filter_bytes() > 0 {
+                    absent[0] += 1;
+                    absent[1] += usize::from(excluded);
+                }
                 if want.is_some() {
-                    assert!(!read.excludes(probe, &mut None), "{context} {probe:02x?}");
+                    assert!(!excluded, "{context} {probe:02x?}");
                     if let Some(p) = rule.probe(probe) {
                         assert!(!read.excludes_prefix(&p), "{context} {probe:02x?}");
                     }
@@ -241,16 +232,16 @@ fn runs(seed: u64, cases: usize) {
             let mut batch = vec![None; probes.len()];
             read.view()
                 .get_many(&probes, &order, &mut ws, |at, version| {
-                    batch[at] = version.map(|v| v.seq);
+                    batch[at] = version.map(value_of);
                 })
                 .unwrap();
             for (probe, found) in probes.iter().zip(batch) {
-                let want = newest.get(probe.as_slice()).map(|r| r.1);
+                let want = by_key.get(probe.as_slice()).copied().cloned();
                 assert_eq!(found, want, "{context} batch {probe:02x?}");
             }
         }
 
-        assert_eq!(versions(&run, &mut ws), records, "{context}");
+        assert_eq!(scan(&run, &mut ws), records, "{context}");
         let mut cursor = run.cursor(&mut ws);
         // A seek to every key, peeked twice and read or left peeked, so
         // the next seek discards a peeked record.
@@ -299,6 +290,7 @@ fn runs(seed: u64, cases: usize) {
         }
     }
     assert!(reach.iter().all(|&n| n > 0), "{reach:?}");
+    assert!(absent[1] * 100 > absent[0] * 97, "{absent:?}");
 }
 
 #[test]
@@ -310,194 +302,4 @@ fn runs_read_like_their_records_in_every_encoding() {
 #[ignore = "long run model campaign"]
 fn long_runs_read_like_their_records_in_every_encoding() {
     runs(crate::test_support::campaign_seed(0x7275_6e73), 400);
-}
-
-/// The merged stream of `inputs`: internal order, then input order for
-/// copies of one version.
-fn merged(inputs: &[Vec<Owned>]) -> Vec<Owned> {
-    let mut all: Vec<(usize, &Owned)> = inputs
-        .iter()
-        .enumerate()
-        .flat_map(|(input, records)| records.iter().map(move |record| (input, record)))
-        .collect();
-    all.sort_by(|(a_input, a), (b_input, b)| {
-        a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a_input.cmp(b_input))
-    });
-    all.into_iter().map(|(_, record)| record.clone()).collect()
-}
-
-/// The latest state of `inputs`: each key's newest version, tombstones
-/// included.
-fn latest(inputs: &[Vec<Owned>]) -> Vec<Owned> {
-    newest(&merged(inputs)).into_values().cloned().collect()
-}
-
-fn live(latest: &[Owned]) -> Vec<(Vec<u8>, u64, Vec<u8>)> {
-    latest
-        .iter()
-        .filter_map(|(key, seq, value)| Some((key.clone(), *seq, value.clone()?)))
-        .collect()
-}
-
-/// Builds up to eight runs of every encoding over one pool of edge keys,
-/// some confined to a slice of it so that ranges are often disjoint, with
-/// sequence numbers shared across runs so that copies of a version occur.
-/// The set:
-/// - merges into every version in internal order, copies in input order;
-/// - reads its latest state by scan and lookup, a lookup decoding no run
-///   whose range excludes the key, and by a lookup that visits the runs in
-///   order and stops once no later run can hold a newer version;
-/// - seeks and prefix scans, merged and latest, through long-lived cursors
-///   repositioned in any direction and read partway;
-fn run_sets(seed: u64, cases: usize) {
-    let dictionary = dictionary();
-    let mut rng = Rng(seed);
-    let mut logical = LogicalWorkspace::new();
-    let mut merge = MergeWorkspace::new();
-    for case in 0..cases {
-        let count = 2 + rng.below(200);
-        let keys = case_keys(&mut rng, count);
-        let mut inputs = Vec::new();
-        for _ in 0..rng.below(9) {
-            let records = if rng.below(3) == 0 {
-                let start = rng.below(keys.len());
-                let end = (start + 1 + rng.below(keys.len() / 4 + 1)).min(keys.len());
-                edge_records(&mut rng, &keys[start..end], 64, |rng| rng.below(2) == 0)
-            } else {
-                let share = 1 + rng.below(6);
-                edge_records(&mut rng, &keys, 64, |rng| rng.below(share) == 0)
-            };
-            inputs.push(records);
-        }
-        let mut encodings = Vec::new();
-        let runs: Vec<Run<Vec<u8>>> = inputs
-            .iter()
-            .map(|records| {
-                let (builder, encoding) = edge_builder(&mut rng, &dictionary);
-                encodings.push(encoding);
-                build_with(builder, records)
-            })
-            .collect();
-        let context = format!("case {case} {encodings:?}");
-        let views: Vec<RunView<'_>> = runs.iter().map(Run::view).collect();
-        let all = merged(&inputs);
-        let latest = latest(&inputs);
-        let live = live(&latest);
-
-        let mut cursor = MergeCursor::new(views.clone(), &mut merge);
-        for _ in 0..40 {
-            let probe = near(&mut rng, &keys);
-            let prefix = rng.below(2) == 0;
-            let wanted: Vec<&Owned> = if prefix {
-                cursor.seek_prefix(&probe, None).unwrap();
-                all.iter().filter(|r| r.0.starts_with(&probe)).collect()
-            } else {
-                cursor.seek(&probe).unwrap();
-                all.iter().filter(|r| r.0 >= probe).collect()
-            };
-            let limit = match rng.below(2) {
-                0 => wanted.len(),
-                _ => wanted.len().min(rng.below(12)),
-            };
-            for want in &wanted[..limit] {
-                let found = cursor.next_record().unwrap().map(owned_record);
-                assert_eq!(found.as_ref(), Some(*want), "{context} merge {probe:02x?}");
-            }
-            if limit == wanted.len() {
-                for _ in 0..2 {
-                    assert!(cursor.next_record().unwrap().is_none(), "{context}");
-                }
-            }
-        }
-        // A new cursor on the workspace forgets the last one's prefix.
-        let mut cursor = MergeCursor::new(views.clone(), &mut merge);
-        let mut found = Vec::new();
-        while let Some(record) = cursor.next_record().unwrap() {
-            found.push(owned_record(record));
-            assert!(found.len() <= RECORD_BOUND, "merge did not terminate");
-        }
-        assert_eq!(found, all, "{context}");
-        drop(cursor);
-
-        let set = RunSet::new(&views);
-        let mut probes = keys.clone();
-        probes.extend((0..64).map(|_| near(&mut rng, &keys)));
-        for probe in &probes {
-            let holding = inputs
-                .iter()
-                .filter(|records| {
-                    records.first().is_some_and(|first| first.0 <= *probe)
-                        && records.last().is_some_and(|last| last.0 >= *probe)
-                })
-                .count() as u64;
-            let before = logical.blocks_loaded();
-            let found = set
-                .get(probe, &mut logical)
-                .unwrap()
-                .map(|v| (v.seq, v.value.to_vec()));
-            assert!(
-                logical.blocks_loaded() - before <= holding,
-                "{context} {probe:02x?}"
-            );
-            let want = live
-                .iter()
-                .find(|r| r.0 == *probe)
-                .map(|r| (r.1, r.2.clone()));
-            assert_eq!(found, want, "{context} {probe:02x?}");
-            let bounded = latest_in(&runs, probe, &mut logical)
-                .unwrap()
-                .map(|v| (v.seq, v.value.to_vec()));
-            assert_eq!(bounded, want, "{context} newest first {probe:02x?}");
-        }
-        let mut cursor = set.cursor(&mut logical);
-        let mut scanned = Vec::new();
-        while let Some(record) = cursor.next_record().unwrap() {
-            scanned.push((record.key.to_vec(), record.seq, record.value.to_vec()));
-            assert!(scanned.len() <= RECORD_BOUND, "scan did not terminate");
-        }
-        assert_eq!(scanned, live, "{context}");
-        let mut probe = Vec::new();
-        for _ in 0..40 {
-            // Sometimes the same key again: a key decided before a seek
-            // must not hide it after.
-            if rng.below(4) != 0 {
-                probe = near(&mut rng, &keys);
-            }
-            let prefix = rng.below(2) == 0;
-            let wanted: Vec<_> = if prefix {
-                cursor.seek_prefix(&probe, None).unwrap();
-                live.iter().filter(|r| r.0.starts_with(&probe)).collect()
-            } else {
-                cursor.seek(&probe).unwrap();
-                live.iter().filter(|r| r.0 >= probe).collect()
-            };
-            let limit = match rng.below(2) {
-                0 => wanted.len(),
-                _ => wanted.len().min(rng.below(8)),
-            };
-            for want in &wanted[..limit] {
-                let found = cursor
-                    .next_record()
-                    .unwrap()
-                    .map(|r| (r.key.to_vec(), r.seq, r.value.to_vec()));
-                assert_eq!(found.as_ref(), Some(*want), "{context} {probe:02x?}");
-            }
-            if limit == wanted.len() {
-                for _ in 0..2 {
-                    assert!(cursor.next_record().unwrap().is_none(), "{context}");
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn run_sets_merge_read_latest_like_their_records() {
-    run_sets(0x7365_7473, 32);
-}
-
-#[test]
-#[ignore = "long run set model campaign"]
-fn long_run_sets_merge_read_latest_like_their_records() {
-    run_sets(crate::test_support::campaign_seed(0x7365_7473), 800);
 }

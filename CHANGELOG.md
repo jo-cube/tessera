@@ -2,6 +2,89 @@
 
 ## Unreleased
 
+## 0.8.0 - 2026-12-23
+
+**Rebuild existing stores in a fresh directory before switching to 0.8.0.**
+Keep the old executable, a backup and the input needed for replay. Follow
+the [migration steps](docs/releases.md#moving-to-a-new-format) to carry
+over the data, keyspace settings and resume position.
+
+### Compatibility
+
+- Opening a 0.7.0 checkpoint returns `ErrorKind::Corruption` with the
+  reason `unsupported manifest version 6`. The checkpoint files stay in
+  place. The new format uses manifest 7, packed runs 8 and table files 2.
+  Copy the whole store when backing up, including the shared `data/` folder.
+- `Error::unapplied_indices()` now returns a borrowed slice (`&[usize]`).
+  Replace iterator calls with `error.unapplied_indices().iter().copied()`.
+  Use `.to_vec()` to keep the positions after dropping the error.
+  Exports and option defaults are unchanged. Rust 1.89 remains the minimum.
+- A panic while changing the schedule can permanently stop background
+  work. Reads can continue. Writes and checkpoints refused for this reason
+  return `ErrorKind::Background`. Recover from the last checkpoint and
+  replay later input. Retrying a filesystem operation cannot restart the pool.
+
+### Highlights
+
+- Settled stores can take less space than with 0.7.0. Of 15 test data
+  sets, four shrank by about 10–30%: two of large JSON documents, one of
+  company facts and one of synthetic 1 KB records. The others ended
+  between about 5% smaller and 0.3% larger. We loaded each set once with
+  one writer and no memory limit, when this change was made.
+  Dictionaries can now reach 512 KiB. Training samples both packed and
+  waiting data and can run again after a pause in writes. Block sizes
+  follow the compression ratio of several recent blocks. Reopening with
+  `Compression::Uncompressed` skips training.
+- Fixed: loads with pauses could rewrite more than needed, because the
+  next records were packed too early. A writer on a very large store
+  could wait for a whole rewrite that had started too late. We saw these
+  two costs only in simulated loads. A quiet keyspace could stay untidied
+  until another keyspace's long job ended.
+- Fixed: after a panic in a background worker, waiting writers could wait
+  for ever and `close` could panic. In these cases writers now carry on
+  or get an error, and `close` reports the panic. A snapshot taken during
+  a keyspace drop could keep files in memory that it cannot read.
+- Recovery handles checkpoints taken partway through a merge of a few
+  frequently replaced keys. Creating a nested store directory now syncs
+  each new directory's parent. An error opening damaged data can name an
+  earlier manifest for investigation. Recovery still follows `CURRENT` only.
+- A reader racing a split in a deep memtable could panic. Child slots
+  now lead to the correct tree level throughout a split. Short scans
+  can skip the next packed block when the current block's upper
+  separator rules it out.
+- Small writes can share a queue turn under a memory limit. An oversized
+  request that cannot fit even in an empty store can be refused without
+  flushing unrelated data. The table threshold for gathering waiting
+  values now counts contributions per keyspace.
+- Packed files have a shorter footer and trailer. The manifest lists
+  each file once even when several ranges remain visible.
+
+### Known costs
+
+These measurements compare individual changes during development.
+The effect on a full upgrade depends on the workload.
+
+- Dictionary training can extend background work after writes stop.
+  Letting a gather proceed without waiting for training roughly doubled
+  rewriting in two of three runs with randomly ordered records.
+  In paired loads with one writer, the packing change used about 9% more
+  CPU per write for synthetic 1 KB records and wiki page records, and
+  5–6% more for page views. It used about half as much for company facts
+  and for one set of large JSON documents.
+- A writer leading a group can serve up to 64 requests before returning.
+  In a four-writer test with room under the limit, the 99th percentile
+  put took about 40% longer. In a separate small load the longest batch
+  call also took longer despite unchanged total write time. Its cause
+  remains unclear.
+- A single-thread test scanning entire packed prefixes showed a roughly
+  4% lower median rate. The ranges overlapped. Regular prefix and item
+  scans showed little change.
+- Queued input copies have a separate allowance of `memory_limit / 64`
+  outside `memory_used`. Allow headroom for them. The conservative
+  new-key charge can trigger early rotation for small records.
+- Manifests with many dictionaries, waiting files or unflushed tables
+  can grow even as individual packed files shrink.
+
 ## 0.7.0 - 2026-12-22
 
 Tessera 0.7.0 replaces leveled compaction with an engine that merges keys

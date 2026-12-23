@@ -464,10 +464,14 @@ fn run_reads(db: &Db, num_spaces: usize) {
     }
 }
 
-/// `replay RAW THREADS LIMIT SCALE ORACLE RULE NAMES...`: THREADS must be 1
+/// `replay BYTES THREADS LIMIT SCALE ORACLE RULE NAMES...`: THREADS must be 1
 /// and LIMIT 0; ORACLE and RULE are accepted for the shared command line.
 pub fn run(args: &[String]) {
-    let data = std::fs::read(&args[0]).unwrap();
+    let mut data = vec![0; args[0].parse().unwrap()];
+    let mut input = std::io::stdin().lock();
+    input.read_exact(&mut data).expect("truncated oplog");
+    assert_eq!(input.read(&mut [0]).unwrap(), 0, "oplog grew");
+    drop(input);
     assert_eq!(args[1], "1", "the RocksDB replay has one writer");
     assert_eq!(args[2], "0", "the RocksDB replay has no memory limit");
     let scale: u64 = args[3].parse().unwrap();

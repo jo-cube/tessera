@@ -167,12 +167,16 @@ pub(super) struct Plan {
     spaces: BTreeMap<u32, Target>,
 }
 
+enum Destination {
+    Waiting { drop_tombstones: bool },
+    // Extensions always clear the high key. The position affects filters only.
+    Packed { bottom: bool },
+}
+
 struct Target {
     raised: Option<Vec<u8>>,
-    above: bool,
-    drop_tombstones: bool,
-    bottom: bool,
-    dictionary: CapturedDictionary,
+    destination: Destination,
+    dictionary: Option<Arc<SharedDictionary>>,
     prefix: crate::PrefixFilter,
 }
 
@@ -245,8 +249,18 @@ impl Bounds {
             let Some(space) = state.spaces.get_mut(&id) else {
                 continue;
             };
-            let empty = space.high.is_none();
-            let above = space.high.as_ref().map_or(ascending, |high| first > *high);
+            let drop_tombstones = catalog::Coverage::Flush {
+                first: &first,
+                high: space.high.as_deref(),
+            }
+            .may_forget();
+            let destination = if drop_tombstones && (space.high.is_some() || ascending) {
+                Destination::Packed {
+                    bottom: state.planner.is_bottom_extension(id),
+                }
+            } else {
+                Destination::Waiting { drop_tombstones }
+            };
             let raised = space
                 .high
                 .as_ref()
@@ -255,16 +269,13 @@ impl Bounds {
                     space.high = Some(last.clone());
                     last
                 });
-            let dictionary = space.context.capture();
-            let bottom = above && state.planner.is_bottom_extension(id);
+            let dictionary = space.context.active();
             spaces.insert(
                 id,
                 Target {
                     raised,
-                    above,
-                    drop_tombstones: empty || above,
+                    destination,
                     prefix: space.prefix_rule(),
-                    bottom,
                     dictionary,
                 },
             );
@@ -276,7 +287,11 @@ impl Bounds {
     }
 }
 
-pub(super) type Slice = Vec<(u32, catalog::Data)>;
+type Files = Vec<(u32, catalog::Data)>;
+
+/// The files of one key interval, by keyspace. Shared, as they stay with
+/// their table until it is published.
+pub(super) type Slice = Arc<Files>;
 
 struct SpaceRows<'a, 'm> {
     merge: &'m mut PartitionMerge<'a>,
@@ -325,9 +340,9 @@ impl Plan {
         cohort: &Cohort,
         index: usize,
     ) -> Result<Slice, waiting::Error> {
-        let mut slice = Slice::new();
+        let mut slice = Files::new();
         if index > self.cuts.len() {
-            return Ok(slice);
+            return Ok(slice.into());
         }
         let lo = index.checked_sub(1).map_or(&[][..], |i| &self.cuts[i]);
         let end = self.cuts.get(index).map(Vec::as_slice);
@@ -354,7 +369,7 @@ impl Plan {
             for _ in rows {}
         }
         std::hint::black_box(merge.touch);
-        Ok(slice)
+        Ok(slice.into())
     }
 
     fn encode_stream<'a>(
@@ -362,34 +377,36 @@ impl Plan {
         core: &Core,
         id: u32,
         rows: impl Iterator<Item = Record<'a>>,
-        slice: &mut Slice,
+        slice: &mut Files,
     ) -> Result<(), waiting::Error> {
         let Some(target) = self.spaces.get(&id) else {
             return Ok(());
         };
-        let dictionary = &target.dictionary;
-        if target.above {
-            let mut builder = packed(core, dictionary, target.bottom, target.prefix);
+        let dictionary = target.dictionary.as_ref();
+        let keep = matches!(
+            target.destination,
+            Destination::Waiting {
+                drop_tombstones: false
+            }
+        );
+        let rows = rows.filter(|r| keep || !matches!(r.value, Value::Tombstone));
+        if let Destination::Packed { bottom } = target.destination {
+            let mut builder = packed(core, dictionary, bottom, target.prefix);
             let mut bytes = 0;
             for r in rows {
-                // There cannot be an older value for a key above the
-                // high watermark, including in unpublished cohorts.
-                if matches!(r.value, Value::Tombstone) {
-                    continue;
-                }
                 let n = crate::run::input_len(r.key, r.value);
                 if bytes != 0 && bytes + n > core.target_run_len {
                     slice.push((id, catalog::Data::Packed(builder.finish())));
-                    builder = packed(core, dictionary, target.bottom, target.prefix);
+                    builder = packed(core, dictionary, bottom, target.prefix);
                     bytes = 0;
                 }
-                match builder.add_catalog(r.key, r.seq, r.value) {
+                match builder.add(r.key, r.value) {
                     Ok(()) => {}
                     Err(crate::block::BuildError::RunFull) if bytes != 0 => {
                         slice.push((id, catalog::Data::Packed(builder.finish())));
-                        builder = packed(core, dictionary, target.bottom, target.prefix);
+                        builder = packed(core, dictionary, bottom, target.prefix);
                         bytes = 0;
-                        builder.add_catalog(r.key, r.seq, r.value)?;
+                        builder.add(r.key, r.value)?;
                     }
                     Err(err) => return Err(err.into()),
                 }
@@ -399,29 +416,25 @@ impl Plan {
                 slice.push((id, catalog::Data::Packed(builder.finish())));
             }
         } else {
-            let mut encoder =
-                waiting::values::Flush::new(core.encoding, dictionary.active.as_ref());
+            let mut encoder = waiting::values::Flush::new(core.encoding, dictionary);
             let mut streams = Vec::new();
-            let drop_tombstones = target.drop_tombstones;
-            encoder.flush_streams(
-                &core.chunks,
-                target.prefix,
-                rows.filter(|r| !drop_tombstones || !matches!(r.value, Value::Tombstone)),
-                &mut streams,
-            )?;
+            encoder.flush_streams(&core.chunks, target.prefix, rows, &mut streams)?;
             slice.extend(streams.into_iter().map(|s| (id, catalog::Data::Waiting(s))));
         }
         Ok(())
     }
 }
 
-pub(super) type Batches = Vec<(u32, FlushReport, catalog::Batch)>;
+pub(super) type Batches = Vec<(u32, u64, FlushReport, catalog::Batch)>;
 
 /// Account from the sealed files, once per table and outside the pool lock.
-pub(super) fn assemble(pool: &ChunkPool, slices: BTreeMap<u32, Slice>) -> (Vec<Flushed>, Batches) {
+pub(super) fn assemble(pool: &ChunkPool, slices: &[Slice]) -> (Vec<Flushed>, Batches) {
     let mut spaces = BTreeMap::new();
-    for (id, file) in slices.into_values().flatten() {
-        spaces.entry(id).or_insert_with(Vec::new).push(file);
+    for (id, file) in slices.iter().flat_map(|slice| slice.iter()) {
+        spaces
+            .entry(*id)
+            .or_insert_with(Vec::new)
+            .push(file.clone());
     }
     spaces
         .into_iter()
@@ -438,7 +451,7 @@ pub(super) fn assemble(pool: &ChunkPool, slices: BTreeMap<u32, Slice>) -> (Vec<F
             let (held, report) = batch.report(id);
             #[cfg(feature = "diagnostics")]
             pool.work(0, 0, raw, report.run_bytes);
-            (held, (id, report, batch))
+            (held, (id, held.size, report, batch))
         })
         .unzip()
 }

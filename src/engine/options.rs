@@ -15,49 +15,43 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Options {
-    /// Writer admission budget in bytes, at least 2 MiB. `None`
+    /// Writer admission and recovery budget in bytes, at least 2 MiB. `None`
     /// (the default) is unlimited. Less room can cause earlier rotations and
     /// longer writer waits. See [Memory](crate#memory).
     pub memory_limit: Option<usize>,
-    /// Combined charge across partitions that triggers memtable rotation
-    /// (default 64 MiB). A record is charged its key, its value, a 1–5 byte
-    /// keyspace prefix and 80 bytes, so this also bounds the largest record.
-    /// Larger tables combine more writes before flushing. With a memory
-    /// limit the rotation target is at most one twenty-fourth of it.
+    /// Target charge across partitions for memtable rotation
+    /// (default 64 MiB, range `85..=usize::MAX / 2`). Each record must
+    /// fit with its key, value, 1–5 byte keyspace prefix and 80 bytes of
+    /// overhead, even on replacement. A [`MAX_VALUE_LEN`] value therefore
+    /// needs a larger setting. A memory limit lowers the rotation target
+    /// to at most one twenty-fourth of that limit.
     pub memtable_size: usize,
     /// Workers shared by flushes, key merges, gathers, folds and dictionary
     /// training. At least one, defaulting to half the CPUs rounded down
-    /// with a minimum of one. More workers can drain writes faster when
-    /// CPU and workspace permit.
-    /// Checkpoint recovery uses the greater of this value and the CPU count
-    /// capped at 4, or one thread when [`Self::memory_limit`] is set.
+    /// with a minimum of one.
+    /// Recovery uses one thread with [`Self::memory_limit`]. Otherwise its
+    /// thread budget is `max(background_threads, min(available_cpus, 4))`.
     pub background_threads: usize,
     /// How new packed blocks and waiting value pages are stored (default [`Compression::Zstd`]).
     pub compression: Compression,
     /// The target **stored** bytes of a block, after compression, from 1
-    /// byte to 4 KiB (default 1 KiB). Smaller blocks decode less per point
-    /// read and compress worse. The raw cap is 64 times the target.
-    /// A record exceeding the cap occupies a block of its own.
-    /// [`Compression::Uncompressed`] ignores the target and uses
-    /// 16 KiB raw blocks.
+    /// byte to 4 KiB (default 1 KiB). Compressed blocks normally hold at
+    /// most 64 times the target in raw bytes. An oversized record can
+    /// occupy its own block. [`Compression::Uncompressed`] targets 16 KiB
+    /// of raw data per block. The option also affects workspace estimates.
     pub block_size: usize,
-    /// Bytes of latest values and misses kept for gets and multi-gets that miss the
-    /// memtables (default 0, no cache). Publishing new data in a keyspace
-    /// invalidates its older entries.
-    /// Each entry charges allocator-rounded key and value buffers plus 128
-    /// bytes toward [`Self::memory_limit`], which caps the cache at a
-    /// sixteenth of the limit; writers waiting for memory evict
-    /// entries first. Worth it when readers' hot keys are not the ones being
-    /// written; see the [guide](crate#caches).
+    /// Budget for latest values and misses from gets and multi-gets
+    /// that miss the memtables. Publishing new data in a keyspace
+    /// invalidates its older entries. Snapshot reads bypass this cache.
+    ///
+    /// The default is zero (off). The maximum setting is `usize::MAX / 2`.
+    /// Each cache's effective capacity is separately limited to one
+    /// sixteenth of [`Self::memory_limit`] when set. See [Caches](crate#caches).
     pub record_cache_size: usize,
-    /// Bytes of decoded packed blocks shared by point readers (default 0).
-    /// Waiting pages, multi-gets and scans bypass this cache. A point read that misses its thread's last decoded blocks
-    /// looks here before decompressing; a block enters on its second request.
-    /// Entries hold raw blocks (see [`Self::block_size`]) and are
-    /// charged toward [`Self::memory_limit`], which caps this cache at a
-    /// sixteenth of the limit, separately from the record cache; writers
-    /// waiting for memory evict entries first. Worth it when threads read
-    /// keys stored near each other; see the [guide](crate#caches).
+    /// Budget for sharing decoded packed blocks between single-key
+    /// lookups. Waiting pages, multi-gets and scans bypass this cache.
+    /// A repeated request can admit a block if there is room.
+    /// The default and limits match [`Self::record_cache_size`].
     pub block_cache_size: usize,
     /// Which bytes of a key pick its memtable partition, in every keyspace
     /// (default [`PartitionKey::WholeKey`]). See [`PartitionKey`] for
@@ -157,133 +151,78 @@ impl Options {
     }
 
     /// The one check of these options, made before an engine starts a
-    /// worker, allocates or touches a file. See [`ConfigError`].
-    pub(super) fn validate(&self) -> Result<(), ConfigError> {
+    /// worker or touches a file.
+    pub(super) fn validate(&self) -> Result<()> {
         if let Some(limit) = self.memory_limit {
-            ConfigError::check(
+            check(
                 "Options::memory_limit",
-                limit as u64,
-                MIN_MEMORY_LIMIT as u64,
-                usize::MAX as u64,
-                "the active memtable takes memory in 1 MiB chunks, so the limit must leave room to fill one",
+                limit,
+                MIN_MEMORY_LIMIT,
+                usize::MAX,
+                "the active memtable needs room to fill a 1 MiB chunk",
             )?;
         }
-        ConfigError::check(
+        check(
             "Options::memtable_size",
-            self.memtable_size as u64,
-            (ENTRY_OVERHEAD + MAX_PREFIX_LEN) as u64,
-            (usize::MAX / 2) as u64,
-            "it must admit the smallest record in any keyspace, and twice it must not overflow",
+            self.memtable_size,
+            ENTRY_OVERHEAD + MAX_PREFIX_LEN,
+            usize::MAX / 2,
+            "it must fit an empty record in any keyspace and be safe to double",
         )?;
-        ConfigError::check(
+        check(
             "Options::background_threads",
-            self.background_threads as u64,
+            self.background_threads,
             1,
-            usize::MAX as u64,
+            usize::MAX,
             "at least one background worker is required",
         )?;
-        ConfigError::check(
+        check(
             "Options::block_size",
-            self.block_size as u64,
+            self.block_size,
             1,
-            MAX_BLOCK_SIZE as u64,
-            "stored targets are from 1 byte to 4 KiB, bounding the raw cap at 256 KiB",
+            MAX_BLOCK_SIZE,
+            "the raw block cap is 64 times the target and cannot exceed 256 KiB",
         )?;
-        ConfigError::check(
-            "Options::record_cache_size",
-            self.record_cache_size as u64,
-            0,
-            (usize::MAX / 2) as u64,
-            "the cache's charges must not overflow the memory usage",
-        )?;
-        ConfigError::check(
-            "Options::block_cache_size",
-            self.block_cache_size as u64,
-            0,
-            (usize::MAX / 2) as u64,
-            "the cache's charges must not overflow the memory usage",
-        )?;
+        for (setting, bytes) in [
+            ("Options::record_cache_size", self.record_cache_size),
+            ("Options::block_cache_size", self.block_cache_size),
+        ] {
+            check(
+                setting,
+                bytes,
+                0,
+                usize::MAX / 2,
+                "the cache's charges must not overflow the memory usage",
+            )?;
+        }
         if let PartitionKey::Segments { count, .. } = self.partition_key {
-            ConfigError::check(
-                "Options::partition_key",
-                count as u64,
+            check(
+                "Options::partition_key segment count",
+                count,
                 1,
-                usize::MAX as u64,
-                "segment count must be at least one",
+                usize::MAX,
+                "a routing prefix needs at least one segment",
             )?;
         }
         Ok(())
     }
 }
 
-/// An option lies outside its supported range. Nothing was started or written.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ConfigError {
-    /// The setting, as `Type::field`.
-    pub setting: &'static str,
-    /// Its value.
-    pub value: u64,
-    /// The least value accepted, given the other settings.
-    pub min: u64,
-    /// The greatest value accepted.
-    pub max: u64,
-    /// Why the range is what it is.
-    pub reason: &'static str,
-}
-
-impl ConfigError {
-    /// Refuses `value` outside `min..=max`. Callers widen `usize` settings,
-    /// which fit in `u64` on every target.
-    fn check(
-        setting: &'static str,
-        value: u64,
-        min: u64,
-        max: u64,
-        reason: &'static str,
-    ) -> Result<(), Self> {
-        if (min..=max).contains(&value) {
-            return Ok(());
-        }
-        Err(Self {
-            setting,
-            value,
-            min,
-            max,
-            reason,
-        })
+fn check(setting: &str, value: usize, min: usize, max: usize, reason: &str) -> Result<()> {
+    if (min..=max).contains(&value) {
+        return Ok(());
     }
+    let message = if max == usize::MAX {
+        format!("{setting} is {value} but must be at least {min} because {reason}")
+    } else {
+        format!("{setting} is {value} but must be from {min} to {max} because {reason}")
+    };
+    Err(Error::new(ErrorKind::Config, message))
 }
 
-impl fmt::Display for ConfigError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            setting,
-            value,
-            min,
-            max,
-            reason,
-        } = self;
-        if *max == u64::MAX {
-            write!(
-                f,
-                "{setting} is {value} but must be at least {min}: {reason}"
-            )
-        } else {
-            write!(
-                f,
-                "{setting} is {value} but must be from {min} to {max}: {reason}"
-            )
-        }
-    }
-}
-
-impl std::error::Error for ConfigError {}
-
-/// How new packed blocks and waiting value pages are stored. Zstandard trains a shared dictionary per
-/// keyspace (16–256 KiB, kept within one sixteenth of stored bytes) once
-/// enough data accumulates, with independently decoded blocks sized to
-/// [`Options::block_size`]. Every decode borrows the run's shared prepared
-/// decompression tables without copying them into the reader's context.
+/// How new packed blocks and waiting value pages are stored. Zstandard
+/// can use a trained dictionary shared by runs in one keyspace. Blocks
+/// decode independently with the run's prepared dictionary tables.
 ///
 /// Every block records how it is stored, so an engine reads runs built with
 /// any setting. A change applies to newly encoded blocks: blocks that
@@ -291,15 +230,12 @@ impl std::error::Error for ConfigError {}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Compression {
-    /// Zstandard level 3, with per-keyspace trained dictionaries and adaptive
-    /// blocks.
+    /// Zstandard with adaptive packed blocks and optional dictionaries.
     #[default]
     Zstd,
-    /// Raw 16 KiB blocks, read in place.
+    /// Raw packed blocks targeting 16 KiB and uncompressed waiting pages.
     Uncompressed,
-    /// Zstandard level 3 with literals stored uncompressed: faster gets,
-    /// larger runs. Weakly compressible data comes out larger than with
-    /// [`Uncompressed`](Self::Uncompressed), the better choice there.
+    /// Zstandard with literal compression disabled.
     ZstdFastDecode,
 }
 impl Compression {
@@ -320,6 +256,27 @@ mod tests {
     use super::*;
 
     const MIB: usize = 1 << 20;
+
+    #[test]
+    fn a_small_limit_caps_both_caches_but_a_record_can_still_exceed_it() {
+        let options = Options {
+            memory_limit: Some(MIN_MEMORY_LIMIT),
+            memtable_size: 64 * MIB,
+            record_cache_size: usize::MAX / 2,
+            block_cache_size: usize::MAX / 2,
+            ..Options::default()
+        };
+        let cap = Some(MIN_MEMORY_LIMIT / 16);
+        assert_eq!(options.record_cache_bytes(), cap);
+        assert_eq!(options.block_cache_bytes(), cap);
+        let engine = Engine::in_memory(options).unwrap();
+        assert_eq!(engine.core.rotation_budget(), MIN_MEMORY_LIMIT / 24);
+        let space = engine.ks();
+        space.put(b"k", b"small").unwrap();
+        let error = space.put(b"k", &vec![0; MIN_MEMORY_LIMIT]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MemoryLimit);
+        assert_eq!(space.get(b"k").unwrap().as_deref(), Some(&b"small"[..]));
+    }
 
     #[test]
     fn partitions_follow_cpus_memtable_and_limit() {

@@ -1,6 +1,5 @@
-//! Owned, reusable atomic write batches. Operations retain insertion order
-//! and share a byte arena; complete preflight precedes any publication so
-//! rejected batches consume no sequences and expose no partial writes.
+//! A batch owns its bytes and remembers insertion order. `write` commits
+//! the whole list. `write_each` may commit independent partitions separately.
 
 use super::*;
 use std::ops::Range;
@@ -46,10 +45,6 @@ pub struct WriteBatch {
     foreign: Option<Arc<str>>,
     /// Distinct keyspaces referenced by this batch and their live flags.
     live: Vec<(u32, Arc<std::sync::atomic::AtomicBool>)>,
-    /// Whether operations name more than one keyspace.
-    mixed: bool,
-    /// Partition of the first operation, if any.
-    first_partition: Option<u16>,
     /// Whether operations target more than one partition.
     pub(super) multi_partition: bool,
     /// Whether any operation in this batch is a put.
@@ -124,8 +119,6 @@ impl WriteBatch {
             dst.live.clear();
             dst.live.extend(self.live.iter().cloned());
         }
-        dst.mixed = self.mixed;
-        dst.first_partition = self.first_partition;
         dst.multi_partition = self.multi_partition;
         dst.has_put = self.has_put;
     }
@@ -143,8 +136,6 @@ impl WriteBatch {
         self.engine = None;
         self.foreign = None;
         self.live.clear();
-        self.mixed = false;
-        self.first_partition = None;
         self.multi_partition = false;
         self.has_put = false;
     }
@@ -157,29 +148,24 @@ impl WriteBatch {
             self.foreign = Some(keyspace.shared_name());
         }
         let id = keyspace.id();
-        self.mixed |= self
-            .operations
-            .first()
-            .is_some_and(|first| first.keyspace != id);
         if !self.live.iter().any(|(seen, _)| *seen == id) {
             self.live.push((id, keyspace.shared_live()));
         }
         let partition = keyspace.partition_of(key) as u16;
-        match self.first_partition {
-            None => self.first_partition = Some(partition),
-            Some(first) if first != partition => self.multi_partition = true,
-            Some(_) => {}
-        }
+        self.multi_partition |= self
+            .operations
+            .first()
+            .is_some_and(|op| op.partition != partition);
         partition
     }
 
     /// Distinct partitions touched by this batch, in ascending order.
     pub(super) fn partitions(&self) -> Vec<usize> {
-        let Some(first) = self.first_partition else {
+        let Some(first) = self.operations.first() else {
             return Vec::new();
         };
         if !self.multi_partition {
-            return vec![usize::from(first)];
+            return vec![usize::from(first.partition)];
         }
         let mut parts = Vec::new();
         for op in &self.operations {
@@ -337,9 +323,9 @@ impl Core {
             }
         }
         if batch.multi_partition {
-            return self.write_batch_multi(batch);
+            return self.write_batch_multi(batch, charge);
         }
-        let p = usize::from(batch.first_partition.unwrap());
+        let p = usize::from(batch.operations[0].partition);
         if batch.len() == 1 {
             let (keyspace, key, value) = batch.records().next().unwrap();
             return self.write_single(p, keyspace, &batch.live[0].1, key, value);
@@ -377,16 +363,9 @@ impl Core {
         payload: usize,
         start: u64,
     ) -> u64 {
-        let single_prefix = (!batch.mixed)
-            .then(|| {
-                batch
-                    .operations
-                    .first()
-                    .map(|op| KeyPrefix::new(op.keyspace))
-            })
-            .flatten();
-        let mut seq = start;
-        for op in ops {
+        let single_prefix = (batch.live.len() == 1).then(|| KeyPrefix::new(batch.live[0].0));
+        for (offset, op) in ops.enumerate() {
+            let seq = start + offset as u64;
             let (keyspace, key, value) = batch.operation_record(op);
             let prefix = single_prefix.unwrap_or_else(|| KeyPrefix::new(keyspace));
             part.active
@@ -394,17 +373,37 @@ impl Core {
                 .expect("preflight admitted every batch operation");
             part.accept(keyspace, key, value);
             part.last_seq = seq;
-            seq += 1;
         }
         self.chunks.ingested_in(p, payload);
         shared_writes::note(Scope::Partition, 1);
-        seq - 1
+        part.last_seq
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_memtable_batch_can_use_the_last_sequence() {
+        for partitions in [1, 4] {
+            let engine = Engine::in_memory(Options {
+                partitions: Some(partitions),
+                last_seq: u64::MAX - 8,
+                ..Options::default()
+            })
+            .unwrap();
+            let ks = engine.ks();
+            let mut batch = WriteBatch::new();
+            for i in 0..8 {
+                batch.put(&ks, &[i], &[i]);
+            }
+            assert_eq!(engine.write_seq(&batch), Ok(u64::MAX));
+            for i in 0..8 {
+                assert_eq!(ks.get(&[i]).unwrap(), Some(vec![i]));
+            }
+        }
+    }
 
     #[test]
     fn mixed_engine_batch_names_the_foreign_keyspace() {

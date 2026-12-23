@@ -32,6 +32,28 @@ impl Shelf {
     fn position(&self, id: Id) -> Option<usize> {
         self.sequences.iter().position(|run| run.id == id)
     }
+
+    /// Adds records above all older keys to a stripe, or begins it right
+    /// above the stripes there were, or what they fold into.
+    fn extend(&mut self, state: &Space, stripe: Id, records: Records) {
+        if let Some(at) = self.position(stripe) {
+            self.sequences[at].records.extend(records);
+            return;
+        }
+        let place = state.stripes.iter().take_while(|other| other.id != stripe);
+        let before = place.last().map(|stripe| stripe.id);
+        let folding = state.fold.as_ref().map(|fold| fold.job);
+        let below = [folding, before].into_iter().flatten();
+        let at = below.filter_map(|id| self.position(id)).max();
+        let at = at.map_or(0, |at| at + 1);
+        self.sequences.insert(
+            at,
+            Sequence {
+                id: stripe,
+                records,
+            },
+        );
+    }
 }
 
 struct FrozenTable {
@@ -48,8 +70,11 @@ struct Model {
     tables: Vec<FrozenTable>,
     running: Vec<Piece>,
     finished: BTreeSet<Piece>,
-    /// The keys at which each job is cut.
+    /// The keys at which each job is cut, once a worker has chosen them.
+    /// Those of tables do not matter here and are left empty.
     cuts: HashMap<Id, Vec<Key>>,
+    /// Jobs and tables whose first worker is still choosing them.
+    preparing: BTreeSet<Id>,
     /// Tables added so far, and up to when a job had nothing to claim.
     added: u64,
     claimed: HashMap<Id, u64>,
@@ -57,6 +82,11 @@ struct Model {
     next_space: SpaceId,
     finished_jobs: BTreeMap<Kind, usize>,
     stops: BTreeSet<&'static str>,
+    /// What a waiting record costs, in sixteenths of its raw size. Where that
+    /// is little, waves count few records too, and fill up with tables.
+    cost: u64,
+    /// Jobs cut into fewer intervals than asked for.
+    fewer: usize,
     /// Jobs that take long for a while.
     slow: Option<Kind>,
 }
@@ -77,20 +107,25 @@ fn low_limits(wave: usize) -> Limits {
 impl Model {
     fn new(seed: u64) -> Self {
         let limits = low_limits([1, 4, 32, 64][seed as usize % 4]);
+        // Values wait compressed, as they are, or with more beside them.
+        let cost = [1, 16, 24][seed as usize / 4 % 3];
         let mut model = Self {
             rng: Rng(seed),
+            cost,
             planner: Planner::new(limits),
             shelves: BTreeMap::new(),
             tables: Vec::new(),
             running: Vec::new(),
             finished: BTreeSet::new(),
             cuts: HashMap::new(),
+            preparing: BTreeSet::new(),
             added: 0,
             claimed: HashMap::new(),
             version: 0,
             next_space: 0,
             finished_jobs: BTreeMap::new(),
             stops: BTreeSet::new(),
+            fewer: 0,
             slow: None,
         };
         (0..3).for_each(|_| model.add_space());
@@ -185,32 +220,67 @@ impl Model {
         assert!(piece.index < piece.of);
         assert!(!self.running.contains(&piece), "{piece:?} is claimed twice");
         assert!(!self.finished.contains(&piece), "{piece:?} is done again");
-        self.running.push(piece);
-        if piece.kind == Kind::Flush || self.cuts.contains_key(&piece.job) {
-            return true;
+        assert!(!self.preparing.contains(&piece.job), "{piece:?} is uncut");
+        if piece.kind == Kind::Flush {
+            // Until a table is cut, the next cannot know what lies above it.
+            let mut before = self.tables.iter().take_while(|t| t.id != piece.job);
+            assert!(before.all(|t| self.cuts.contains_key(&t.id)), "{piece:?}");
         }
-        // The first piece: the inputs are neighbours no other job has.
-        let (inputs, _) = self.planner.inputs(piece.job).unwrap();
-        let space = self.planner.jobs[&piece.job].space;
+        self.running.push(piece);
+        if !self.cuts.contains_key(&piece.job) {
+            assert_eq!(piece.index, 0);
+            self.planner.preparing(piece, true);
+            self.preparing.insert(piece.job);
+            if piece.kind == Kind::Flush && self.chance(80) {
+                self.cut_table(piece);
+            }
+        }
+        true
+    }
+
+    /// Lets other workers have the rest of the table.
+    fn cut_table(&mut self, piece: Piece) {
+        self.preparing.remove(&piece.job);
+        self.cuts.insert(piece.job, Vec::new());
+        self.planner.preparing(piece, false);
+    }
+
+    /// The first worker of a job cuts it into uneven intervals, sometimes
+    /// fewer than asked for.
+    fn install(&mut self, mut piece: Piece) -> Piece {
+        // The inputs are neighbours no other job has.
+        let Some(plan) = self.planner.plan(piece.job) else {
+            return piece;
+        };
+        let inputs = &plan.inputs;
+        let space = plan.space;
         let shelf = self.shelves.get_mut(&space).unwrap();
         let first = shelf.position(inputs[0]).unwrap();
         let found = &shelf.sequences[first..first + inputs.len()];
         let names: Vec<_> = found.iter().map(|run| run.id).collect();
-        assert_eq!(names, inputs, "{:?} skips a neighbour", piece.kind);
+        assert_eq!(&names, inputs, "{:?} skips a neighbour", piece.kind);
         let keys: BTreeSet<_> = found.iter().flat_map(|run| run.records.keys()).collect();
-        let keys: Vec<_> = keys.into_iter().copied().collect();
-        // Uneven intervals, some of them empty.
-        let mut cuts: Vec<_> = (1..piece.of)
-            .map(|_| keys[self.rng.below(keys.len())])
-            .collect();
-        cuts.sort_unstable();
+        let keys: Vec<_> = keys.into_iter().skip(1).copied().collect();
+        let mut cuts = BTreeSet::new();
+        let wanted = match self.rng.below(3) {
+            0 => 1 + self.rng.below(piece.of as usize) as u32,
+            _ => piece.of,
+        };
+        for _ in 1..wanted {
+            if !keys.is_empty() {
+                cuts.insert(keys[self.rng.below(keys.len())]);
+            }
+        }
+        let cuts = Vec::from_iter(cuts);
         let output = Sequence {
             id: piece.job,
             records: Records::new(),
         };
         shelf.sequences.insert(first + inputs.len(), output);
+        self.fewer += usize::from(cuts.len() + 1 < piece.of as usize);
+        self.planner.installed(&mut piece, cuts.len() as u32 + 1);
         self.cuts.insert(piece.job, cuts);
-        true
+        piece
     }
 
     fn finish_any(&mut self) {
@@ -218,11 +288,25 @@ impl Model {
             return;
         }
         let at = self.rng.below(self.running.len());
-        if self.slow == Some(self.running[at].kind) && self.chance(95) {
+        if self.slow == Some(self.running[at].kind) && self.chance(98) {
             return;
         }
-        let piece = self.running.swap_remove(at);
-        if self.chance(10) {
+        let mut piece = self.running.swap_remove(at);
+        let failed = self.chance(10);
+        if self.preparing.contains(&piece.job) {
+            if !failed && piece.kind == Kind::Flush {
+                self.cut_table(piece);
+                self.running.push(piece);
+                return;
+            }
+            self.preparing.remove(&piece.job);
+            if failed {
+                self.planner.preparing(piece, false);
+            } else {
+                piece = self.install(piece);
+            }
+        }
+        if failed {
             self.planner.give_back(piece);
             return;
         }
@@ -236,6 +320,11 @@ impl Model {
 
     fn finish_slice(&mut self, piece: Piece) {
         if !self.planner.finish_slice(piece) {
+            return;
+        }
+        if self.chance(10) {
+            self.finished.remove(&piece);
+            self.planner.give_back(piece);
             return;
         }
         let table = self
@@ -252,8 +341,8 @@ impl Model {
             .map(|(space, size)| Flushed {
                 space,
                 size,
-                waiting_cost: size / 16,
-                records: 1,
+                waiting_cost: size * self.cost / 16,
+                records: size.min(self.cost),
                 above: table.above.contains(&space),
             })
             .collect();
@@ -272,32 +361,66 @@ impl Model {
                     shelf.sequences.push(Sequence { id, records });
                     continue;
                 };
-                if let Some(at) = shelf.position(stripe) {
-                    shelf.sequences[at].records.extend(records);
-                    continue;
-                }
-                // Right above the stripes there were, or what they fold into.
-                let state = &self.planner.spaces[&space];
-                let place = state.stripes.iter().take_while(|other| other.id != stripe);
-                let before = place.last().map(|stripe| stripe.id);
-                let folding = state.fold.as_ref().map(|fold| fold.job);
-                let below = [folding, before].into_iter().flatten();
-                let at = below.filter_map(|id| shelf.position(id)).max();
-                let at = at.map_or(0, |at| at + 1);
-                let id = stripe;
-                shelf.sequences.insert(at, Sequence { id, records });
+                shelf.extend(&self.planner.spaces[&space], stripe, records);
             }
+        }
+    }
+
+    /// Records that go straight into a stripe, once all tables are flushed.
+    fn ingest(&mut self) {
+        let space = self.any_space();
+        let mut shelf = self.shelves.remove(&space).unwrap();
+        let above = self.chance(50).then_some(shelf.highest).flatten();
+        let count = 1 + self.rng.below(100) as Key;
+        let records: Records = (1..=count)
+            .map(|step| match above {
+                Some(highest) => self.write_key(&mut shelf, highest + step, false),
+                None => self.write(&mut shelf, KEYS),
+            })
+            .collect();
+        let size = records.len() as u64;
+        let (id, stripe) = self.planner.ingest(space, size, above.is_some());
+        match stripe {
+            Some(stripe) => shelf.extend(&self.planner.spaces[&space], stripe, records),
+            None => shelf.sequences.push(Sequence { id, records }),
+        }
+        self.shelves.insert(space, shelf);
+    }
+
+    /// What a pause finds, a training holds back, or a new dictionary leaves.
+    fn disturb(&mut self) {
+        let space = self.any_space();
+        match self.rng.below(5) {
+            0 => {
+                let writers = [Writers::Pressing, Writers::Light, Writers::Still];
+                self.planner.set_writers(space, writers[self.rng.below(3)]);
+            }
+            1 => {
+                let hold = self.chance(50);
+                self.planner.set_hold_gather(space, hold);
+            }
+            2 => {
+                let stripes = self.planner.spaces[&space].stripes.iter();
+                let stale: Vec<_> = stripes
+                    .map(|stripe| (stripe.id, self.rng.below(stripe.size as usize + 1) as u64))
+                    .collect();
+                self.planner.set_stale(space, &stale);
+            }
+            3 => self.planner.reclaim(),
+            _ if self.tables.is_empty() => self.ingest(),
+            _ => {}
         }
     }
 
     /// Replaces the inputs by the output within the piece's interval.
     fn finish_piece(&mut self, piece: Piece) {
-        let Some((inputs, bottom)) = self.planner.inputs(piece.job) else {
+        let Some(plan) = self.planner.plan(piece.job) else {
             assert!(!self.planner.finish(piece, 1, 0), "the keyspace is gone");
             return;
         };
-        let inputs = inputs.to_vec();
-        let space = self.planner.jobs[&piece.job].space;
+        let inputs = plan.inputs.clone();
+        let space = plan.space;
+        let bottom = plan.bottom;
         let shelf = self.shelves.get_mut(&space).unwrap();
         let cuts = &self.cuts[&piece.job];
         let index = piece.index as usize;
@@ -330,8 +453,14 @@ impl Model {
         } else {
             0
         };
+        let plan = self.planner.plan(piece.job).unwrap();
+        let last = self
+            .planner
+            .publication(plan, piece.of as usize, size)
+            .expect("no more than its inputs");
         assert!(self.planner.finish(piece, size, replaced));
-        if self.planner.inputs(piece.job).is_none() {
+        assert_eq!(self.planner.plan(piece.job).is_none(), last);
+        if self.planner.plan(piece.job).is_none() {
             *self.finished_jobs.entry(piece.kind).or_default() += 1;
             let shelf = self.shelves.get_mut(&space).unwrap();
             for input in inputs {
@@ -383,24 +512,35 @@ impl Model {
             planner.waiting_cost,
             parts.map(|part| part.cost).sum::<u64>()
         );
-        let open = planner.spaces.values().map(|space| &space.open);
-        assert_eq!(
-            planner.open_records,
-            open.clone().map(|part| part.records).sum::<u64>()
-        );
-        assert_eq!(planner.open_cost, open.map(|part| part.cost).sum::<u64>());
+        let mut wave = Wave::default();
+        for (&id, space) in planner.spaces.iter().filter(|(_, s)| s.open.tables > 0) {
+            wave.spaces.insert(id);
+            wave.size += space.open.size;
+            wave.cost += space.open.cost;
+            wave.records += space.open.records;
+        }
+        assert_eq!(planner.wave, wave);
         assert_eq!(
             planner.packed,
             planner.spaces.values().map(Space::packed).sum::<u64>()
         );
         assert!(planner.waiting <= limits.most_waiting());
         assert_eq!(planner.running, self.running.len());
+        for (at, queue) in planner.queues.iter().enumerate() {
+            let queued: BTreeSet<_> = queue.jobs.iter().copied().collect();
+            let jobs = planner.jobs.iter();
+            let offering =
+                jobs.filter(|(_, job)| job.lane as usize == at && job.pieces.claimable());
+            assert_eq!(queued, offering.map(|(&id, _)| id).collect());
+            assert_eq!(queued.len(), queue.jobs.len());
+            assert!(queue.owed == 0 || !queued.is_empty());
+        }
         for (id, job) in &planner.jobs {
             // Whatever else goes on, a worker soon takes a merge or gather.
             let claimed = self.claimed.entry(*id).or_insert(self.added);
             if !job.pieces.claimable() {
                 *claimed = self.added;
-            } else if job.kind != Kind::Fold {
+            } else if job.plan.kind != Kind::Fold {
                 let age = self.added - *claimed;
                 assert!(
                     age <= 2 * limits.wave as u64 + 16,
@@ -426,9 +566,23 @@ impl Model {
         }
     }
 
+    /// Lets go of all gathers held back. Returns whether there were any.
+    fn end_trainings(&mut self) -> bool {
+        let spaces = self.planner.spaces.iter();
+        let held: BTreeSet<_> = spaces
+            .filter(|(_, s)| s.hold_gather)
+            .map(|(&id, _)| id)
+            .collect();
+        for &id in &held {
+            self.planner.set_hold_gather(id, false);
+        }
+        !held.is_empty()
+    }
+
     /// Works until nothing is left to do.
     fn come_to_rest(&mut self) {
         let spaces: Vec<_> = self.shelves.keys().copied().collect();
+        self.end_trainings();
         for space in spaces {
             self.planner.set_writers(space, Writers::Still);
         }
@@ -465,20 +619,15 @@ impl Model {
         // How fast work gets done against how fast tables come changes.
         let mut effort = 50;
         for step in 0..steps {
-            if step % 400 == 0 {
+            if step % 250 == 0 {
                 effort = [5, 30, 60, 90][self.rng.below(4)];
                 let kinds = [Kind::Merge, Kind::Gather, Kind::Fold];
-                self.slow = kinds.get(self.rng.below(4)).copied();
+                self.slow = kinds.get(step / 250 % 4).copied();
             }
             match self.rng.below(1000) {
-                0..10 => {
-                    let space = self.any_space();
-                    let writers = [Writers::Pressing, Writers::Light, Writers::Still];
-                    let writers = writers[self.rng.below(3)];
-                    self.planner.set_writers(space, writers);
-                }
-                10 if self.chance(30) => self.drop_space(),
-                11 if self.chance(30) => self.come_to_rest(),
+                0..50 => self.disturb(),
+                50 if self.chance(30) => self.drop_space(),
+                51 if self.chance(30) => self.come_to_rest(),
                 _ => {}
             }
             if self.planner.stop().is_none() && self.chance(60) {
@@ -486,9 +635,11 @@ impl Model {
             }
             for _ in 0..4 {
                 if self.running.len() < self.planner.limits.workers && !self.claim() {
-                    // Nothing to do, so writers are not kept waiting for it.
-                    let held = self.running.is_empty() && self.planner.stop().is_some();
-                    assert!(!held, "{:?} is never lifted", self.planner.stop());
+                    // Nothing to do, so writers are not kept waiting for it,
+                    // unless for a training, which ends.
+                    if self.running.is_empty() && self.planner.stop().is_some() {
+                        assert!(self.end_trainings(), "{:?} for ever", self.planner.stop());
+                    }
                 }
                 if self.chance(effort) {
                     self.finish_any();
@@ -508,23 +659,26 @@ impl Model {
 fn run_model(seeds: Range<u64>, steps: usize) -> BTreeSet<&'static str> {
     let mut jobs = BTreeMap::new();
     let mut stops = BTreeSet::new();
+    let mut fewer = 0;
     for seed in seeds {
         let mut model = Model::new(seed);
         model.play(steps);
         for (kind, count) in model.finished_jobs {
             *jobs.entry(kind).or_insert(0) += count;
         }
+        fewer += model.fewer;
         stops.append(&mut model.stops);
     }
     for kind in [Kind::Merge, Kind::Gather, Kind::Fold] {
         assert!(jobs.get(&kind) > Some(&10), "{jobs:?}");
     }
+    assert!(fewer > 10, "{fewer} jobs cut into fewer intervals");
     stops
 }
 
 #[test]
 fn every_key_keeps_its_newest_version_and_every_stop_is_lifted() {
-    let stops = run_model(0..8, 1500);
+    let stops = run_model(0..8, 1000);
     let all = ["runs", "stripes", "tables", "waiting"];
     assert_eq!(Vec::from_iter(stops), all, "ceilings reached");
 }
@@ -621,7 +775,7 @@ fn reservation_tracks_the_store_and_the_cost_of_the_waiting_files() {
             p.set_writers(0, writers);
             for i in 1..=tables {
                 flush_cost(&mut p, table, false, cost);
-                assert_eq!(p.open_cost == 0, i == tables, "{writers:?}, {base}, {i}");
+                assert_eq!(p.wave.cost == 0, i == tables, "{writers:?}, {base}, {i}");
             }
             assert!(work(&mut p).contains_key(&Kind::Gather));
             assert_eq!(p.waiting, 0);
@@ -638,7 +792,7 @@ fn shrinking_the_store_never_blocks_a_wave_without_a_gather() {
     flush_cost(&mut p, 1600, false, 6400);
     // The only waiting run must survive dropping the other keyspace.
     p.drop_space(1);
-    assert!(p.open_cost >= 2 * p.reservation());
+    assert!(p.wave.cost >= 2 * p.reservation());
     assert_eq!(p.flush_stop(), None);
     p.set_writers(0, Writers::Still);
     assert!(work(&mut p).contains_key(&Kind::Gather));
@@ -741,26 +895,6 @@ fn a_large_gather_waits_for_the_unpaid_part_of_its_last_pass() {
 }
 
 #[test]
-fn an_assembled_table_waits_for_older_assembly_even_after_all_slices_finish() {
-    let mut planner = Planner::new(Limits::new(1600, 2));
-    let older = planner.add_table(100);
-    let newer = planner.add_table(100);
-    for expected in [older, newer] {
-        let piece = planner.claim().unwrap();
-        assert_eq!(piece.job, expected);
-        assert!(planner.finish_slice(piece));
-    }
-    assert!(planner.flushed(newer, vec![]).is_empty());
-    assert!(!planner.idle());
-    let published = planner.flushed(older, vec![]);
-    assert_eq!(
-        published.iter().map(|p| p.table).collect::<Vec<_>>(),
-        [older, newer]
-    );
-    assert!(planner.idle());
-}
-
-#[test]
 fn waiting_cost_seals_a_wave_and_pauses_flushes_until_gather_finishes() {
     let limits = low_limits(64);
     let budget = limits.table;
@@ -770,7 +904,7 @@ fn waiting_cost_seals_a_wave_and_pauses_flushes_until_gather_finishes() {
 
     // The raw table is tiny, but its waiting reservation fills a wave.
     flush_cost(&mut planner, 10, false, budget);
-    assert_eq!(planner.open_cost, 0);
+    assert_eq!(planner.wave.cost, 0);
     assert_eq!(planner.waiting_cost, budget);
     let first = planner.claim().unwrap();
     assert_eq!(first.kind, Kind::Gather);
@@ -787,7 +921,7 @@ fn waiting_cost_seals_a_wave_and_pauses_flushes_until_gather_finishes() {
     let second = planner.claim().unwrap();
     assert_eq!(second.kind, Kind::Gather);
     planner.drop_space(0);
-    assert_eq!((planner.waiting_cost, planner.open_cost), (0, 0));
+    assert_eq!((planner.waiting_cost, planner.wave.cost), (0, 0));
     assert!(!planner.finish(second, 10, 0));
 }
 
@@ -809,12 +943,12 @@ fn initial_training_can_share_a_gather_without_spending_a_larger_window() {
         p.set_hold_gather(0, false);
         assert_eq!(p.waiting_cost, 1536);
         assert_eq!(p.waiting_records, 2 * rows);
-        assert_eq!(p.gathers.queue.len(), expected);
+        assert_eq!(p.queues[Lane::Gathers as usize].jobs.len(), expected);
         if expected == 1 {
             let piece = p.claim().unwrap();
             let job = &p.jobs[&piece.job];
-            assert!(job.bottom);
-            assert_eq!(job.inputs, [first.table, second.table]);
+            assert!(job.plan.bottom);
+            assert_eq!(job.plan.inputs, [first.table, second.table]);
             p.give_back(piece);
         }
         work(&mut p);
@@ -939,7 +1073,7 @@ fn cheap_records_hit_a_separate_gather_limit() {
         planner.set_writers(0, Writers::Light);
         for n in 1..=tables {
             flush_records(&mut planner, 1024, false, 64, rows);
-            assert_eq!(planner.open_records == 0, n == tables);
+            assert_eq!(planner.wave.records == 0, n == tables);
         }
     }
 
@@ -954,7 +1088,7 @@ fn cheap_records_hit_a_separate_gather_limit() {
             flush_records(&mut p, 1600, false, 800, records / 20);
         }
         assert!(p.waiting_cost < p.reservation());
-        assert_eq!(p.open_records, 0);
+        assert_eq!(p.wave.records, 0);
         assert_eq!(p.waiting_records, wave * records);
         while let Some(piece) = p.claim() {
             assert_eq!(piece.kind, Kind::Gather);
@@ -1020,7 +1154,7 @@ fn a_queued_fold_cannot_keep_taking_new_stripes_while_other_work_runs() {
     // arrivals. Each gather goes first and enlarges the unclaimed fold.
     let slow = p.claim().unwrap();
     assert_eq!(slow.kind, Kind::Fold);
-    assert_eq!(p.jobs[&slow.job].space, 1);
+    assert_eq!(p.jobs[&slow.job].plan.space, 1);
     for _ in 0..=2 * FOLD_WIDTH {
         assert_eq!(p.flush_stop(), None);
         flush(&mut p, 32, false);

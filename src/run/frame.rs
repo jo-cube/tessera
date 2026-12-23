@@ -126,18 +126,17 @@ impl<'a> Frame<'a> {
         Ok(*self.header)
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn checksummed_len(&self) -> usize {
+        CHECKSUMMED_LEN + self.stored.len()
+    }
+
     pub(super) fn verify_checksum(&self) -> Result<(), CorruptRun> {
         if checksum(&self.header[..CHECKSUMMED_LEN], self.stored) == read_u32(self.header, 4) {
             Ok(())
         } else {
             Err(self.error(RunCorruption::ChecksumMismatch))
         }
-    }
-
-    /// The header's first word.
-    #[cfg(test)]
-    pub(super) fn flags(&self) -> u32 {
-        read_u32(self.header, 0)
     }
 
     pub(super) fn error(&self, kind: RunCorruption) -> CorruptRun {
@@ -165,6 +164,13 @@ impl<'a> Frame<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl<'a> Frame<'a> {
+        /// The header's first word.
+        pub(crate) fn flags(&self) -> u32 {
+            read_u32(self.header, 0)
+        }
+    }
 
     #[test]
     fn copied_headers_keep_their_checksum_and_reject_damage() {

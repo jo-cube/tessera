@@ -1,18 +1,22 @@
-//! What a read of the latest state reads from, while readers take no
-//! partition lock: the tables of every partition, active and frozen, and the
-//! pictures of the keyspaces it asked for.
+//! Pinning the latest state without locking a partition.
 //!
-//! These change only when the directory version does, so a reader keeps them
-//! between calls, and a read mostly looks three things up: that the version
-//! is the same, how much of each table is committed, and its keys.
-//!
-//! Soundness of a cut rests on the order of steps. A reader takes the
-//! sources, then the cut, then looks at the version again. A freeze shows the
-//! new tables and moves the version before anything is written to them, so a
-//! cut that contains such a write comes with a newer version, and the reader
-//! starts again. A publication moves the version between installing the runs
-//! and removing the tables they came from, so that a reader that finds
-//! neither starts again too.
+//! 1. Load the directory version, then compare published and allocated
+//!    sequences. Equality lets us omit all tables as of the second load.
+//! 2. A snapshot takes live IDs under the shared lock before the pictures.
+//!    A drop changes the version before removing its picture, but holds
+//!    that lock until both are done. Latest reads check liveness after 5.
+//! 3. Take pictures, then active tables, then frozen tables. Reuse pins
+//!    only at the same version. A freeze makes the old tables visible as
+//!    frozen before replacing the actives, and bumps the version before
+//!    writes can reach their replacements.
+//! 4. Unless covered, take the partition commit bounds for one cut. A
+//!    single partition needs only its latest entry. Several use one commit
+//!    number and retry if any log has already forgotten it.
+//! 5. Check the version again and retry on change. A flush installs files,
+//!    bumps the version, then removes tables. Missing both copies in 3
+//!    therefore forces a retry. Bulk publication holds the picture lock
+//!    across the commit and version bump so a new picture cannot pass
+//!    this check with old coverage. Neither retry has a finite bound.
 use std::ops::Range;
 
 use super::read::View;
@@ -23,12 +27,7 @@ use catalog::Picture;
 #[inline]
 fn pause(_core: &Core) {
     #[cfg(test)]
-    {
-        let hook = _core.during_pin.lock().unwrap().clone();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
+    _core.hooks.during_pin.run(());
 }
 
 #[derive(Default)]
@@ -46,53 +45,48 @@ pub(super) struct Pins {
 }
 
 impl Pins {
-    /// Pins the latest state of keyspace `id` in the partitions `slots`, all
-    /// as of one moment after the call began.
+    /// Resume a scan's pins directly, or take the idle set. Only the
+    /// reader's own gate stays locked while collecting sources.
+    #[inline]
     pub(super) fn take(
         core: &Core,
-        pool: &waves::Pool,
         cache: &ReaderCache,
+        previous: Option<Self>,
         id: u32,
         slots: Range<usize>,
     ) -> Self {
-        let pins = cache
-            .pins
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        pins.unwrap_or_default().renew(core, pool, id, slots)
-    }
-
-    /// [`take`](Self::take), from these pins instead of a cache.
-    pub(super) fn renew(
-        mut self,
-        core: &Core,
-        pool: &waves::Pool,
-        id: u32,
-        slots: Range<usize>,
-    ) -> Self {
+        let mut pins = previous
+            .or_else(|| {
+                cache
+                    .pins
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+            })
+            .unwrap_or_default();
+        let pool = &core.waves;
         loop {
             // Bracket both the coverage check and the picture with the version.
             // A disjoint bulk write can publish while an earlier put is active.
             let version = core.dir_version();
-            self.covered = pool.covered_through(core).is_some();
-            if self.version != version {
-                self = Self {
+            pins.covered = pool.covered_through(core).is_some();
+            if pins.version != version {
+                pins = Self {
                     version,
-                    covered: self.covered,
+                    covered: pins.covered,
                     ..Self::default()
                 };
             }
             pause(core);
-            self.spaces.entry(id).or_insert_with(|| pool.picture(id));
-            if !self.covered {
-                self.load_tables(core);
+            pins.spaces.entry(id).or_insert_with(|| pool.picture(id));
+            if !pins.covered {
+                pins.load_tables(core);
                 pause(core);
-                self.cut(core, slots.clone());
+                pins.cut(core, slots.clone());
                 pause(core);
             }
             if core.dir_version() == version {
-                return self;
+                return pins;
             }
         }
     }
@@ -168,6 +162,11 @@ impl Pins {
                 covered,
                 ..Self::default()
             };
+            let shared = core.read_shared();
+            let live_ids = Arc::clone(&shared.live_ids);
+            let next_keyspace = shared.next_keyspace;
+            drop(shared);
+            pause(core);
             let pictures = pool.pictures();
             pause(core);
             if covered {
@@ -175,10 +174,6 @@ impl Pins {
             } else {
                 pins.load_tables(core);
             }
-            let shared = core.read_shared();
-            let live_ids = Arc::clone(&shared.live_ids);
-            let next_keyspace = shared.next_keyspace;
-            drop(shared);
             if !covered {
                 pins.cut(core, 0..core.partitions.len());
                 pause(core);

@@ -1,32 +1,67 @@
-//! The run format and its readers: physical, merged, logical, seeking and
-//! ranged reads.
+//! The run format and its readers.
 
 pub(super) mod dictionary;
 mod format;
-mod logical;
 mod merge;
 mod model;
-mod ranges;
 mod seek;
-mod sequences;
 
-use std::collections::BTreeSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::block::{MAX_KEY_LEN, Record, Value};
-use crate::run::{Codec, Encoding, Run, RunBuilder, SharedDictionary};
+use crate::run::{
+    Codec, Encoding, MergeCursor, MergeWorkspace, Run, RunBuilder, RunList, SharedDictionary,
+};
 use crate::test_support::{Rng, edge_keys};
 
-/// A record as the models hold it: key, sequence and value, or `None` for a
+/// A record as the models hold it: key and value, or `None` for a
 /// tombstone.
-type Owned = (Vec<u8>, u64, Option<Vec<u8>>);
+type Owned = (Vec<u8>, Option<Vec<u8>>);
 
 fn owned_record(record: Record<'_>) -> Owned {
     let value = match record.value {
         Value::Bytes(bytes) => Some(bytes.to_vec()),
         Value::Tombstone => None,
     };
-    (record.key.to_vec(), record.seq, value)
+    (record.key.to_vec(), value)
+}
+
+/// Records with the keys `key:00000` upward and one short value.
+fn numbered(range: Range<usize>) -> Vec<Owned> {
+    let record = |i| (format!("key:{i:05}").into_bytes(), Some(b"value".to_vec()));
+    range.map(record).collect()
+}
+
+/// Builds `records`, which must be in key order, in blocks of about
+/// `target` raw bytes.
+fn build(codec: Codec, records: &[Owned], target: usize) -> Run {
+    build_with(RunBuilder::with_raw_block_target(codec, target), records)
+}
+
+/// Runs a merge can address by position.
+#[derive(Debug)]
+pub(super) struct Runs(pub(super) Vec<Run>);
+
+impl RunList for Runs {
+    fn run(&self, position: usize) -> &Run {
+        &self.0[position]
+    }
+}
+
+impl Runs {
+    /// A merge of `groups` of runs with disjoint keys.
+    pub(super) fn merge<'a, I>(
+        &'a self,
+        groups: I,
+        workspace: &'a mut MergeWorkspace,
+    ) -> MergeCursor<'a>
+    where
+        I: IntoIterator<Item = Range<usize>>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        MergeCursor::grouped(self, groups, workspace)
+    }
 }
 
 /// Keys for one model case, from [`edge_keys`]: usually short, sometimes
@@ -44,11 +79,9 @@ fn case_keys(rng: &mut Rng, count: usize) -> Vec<Vec<u8>> {
     keys
 }
 
-/// The value of version `seq` of `key`, decided by both alone so that copies
-/// of a version in different runs are identical: a tombstone, an empty
-/// value, a short value, or one longer than most blocks.
-fn edge_value(key: &[u8], seq: u64) -> Option<Vec<u8>> {
-    let hash = key.iter().fold(seq ^ 0xcbf2_9ce4_8422_2325, |h, &b| {
+/// A tombstone, an empty value, a short value or one longer than most blocks.
+fn edge_value(key: &[u8], seed: u64) -> Option<Vec<u8>> {
+    let hash = key.iter().fold(seed ^ 0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     });
     let len = (hash >> 16) as usize;
@@ -60,15 +93,10 @@ fn edge_value(key: &[u8], seq: u64) -> Option<Vec<u8>> {
     }
 }
 
-/// Records of one run in internal order, over the keys `pick` admits: most
-/// keys hold one version, some a short chain and a few a chain long enough
-/// to span several blocks. Sequence numbers are drawn below `seqs`, so runs
-/// share versions, or with `seqs` at `u64::MAX` from the whole range and its
-/// ends.
+/// One record per selected key.
 fn edge_records(
     rng: &mut Rng,
     keys: &[Vec<u8>],
-    seqs: u64,
     mut pick: impl FnMut(&mut Rng) -> bool,
 ) -> Vec<Owned> {
     let mut records = Vec::new();
@@ -76,27 +104,7 @@ fn edge_records(
         if !pick(rng) {
             continue;
         }
-        let versions = match rng.below(24) {
-            0 => 40 + rng.below(90),
-            1..6 => 2 + rng.below(4),
-            _ => 1,
-        };
-        let mut chain = BTreeSet::new();
-        for _ in 0..versions {
-            chain.insert(match seqs {
-                u64::MAX => match rng.below(8) {
-                    0 => [0, 1, 1 << 63, u64::MAX][rng.below(4)],
-                    _ => rng.next() >> rng.below(64),
-                },
-                _ => rng.next() % seqs,
-            });
-        }
-        records.extend(
-            chain
-                .into_iter()
-                .rev()
-                .map(|seq| (key.clone(), seq, edge_value(key, seq))),
-        );
+        records.push((key.clone(), edge_value(key, rng.next())));
     }
     records
 }
@@ -144,11 +152,11 @@ fn edge_builder<'d>(
     (builder, format!("{name} {target}"))
 }
 
-/// Builds `records`, which must be in internal order.
-fn build_with(mut builder: RunBuilder<'_>, records: &[Owned]) -> Run<Vec<u8>> {
-    for (key, seq, value) in records {
+/// Builds `records`, which must be in key order.
+fn build_with(mut builder: RunBuilder<'_>, records: &[Owned]) -> Run {
+    for (key, value) in records {
         let value = value.as_deref().map_or(Value::Tombstone, Value::Bytes);
-        builder.add(key, *seq, value).unwrap();
+        builder.add(key, value).unwrap();
     }
     assert_eq!(builder.len(), records.len());
     builder.finish()
@@ -199,7 +207,7 @@ fn literal_types(stored: &[u8]) -> Vec<u8> {
         }
     }
 }
-fn literal_counts(run: &Run<Vec<u8>>) -> [usize; 4] {
+fn literal_counts(run: &Run) -> [usize; 4] {
     let view = run.view();
     let mut counts = [0; 4];
     for block in 0..view.block_count() {

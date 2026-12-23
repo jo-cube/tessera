@@ -16,10 +16,11 @@ pub(crate) mod persist;
 mod tests;
 pub(crate) mod values;
 
-use super::{Codec, CorruptRun, ReadError, RunCorruption, dictionary::SharedDictionary};
-use crate::block::{BuildError, Record, Value, cmp_internal};
+use super::{Codec, CorruptRun, RunCorruption, dictionary::SharedDictionary};
+use crate::block::{BuildError, Value};
 use crate::chunk::ChunkPool;
 use crate::ledger::{Account, Charge};
+use crate::memtable::Record;
 use keys::{Cursor, Encoder, InlineKey, key_head};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
@@ -32,21 +33,16 @@ pub(crate) type Stream = Arc<Keys>;
 #[derive(Debug)]
 pub(crate) enum Error {
     Build(BuildError),
-    Read(ReadError),
+    Read(CorruptRun),
 }
 impl From<BuildError> for Error {
     fn from(e: BuildError) -> Self {
         Self::Build(e)
     }
 }
-impl From<ReadError> for Error {
-    fn from(e: ReadError) -> Self {
-        Self::Read(e)
-    }
-}
 impl From<CorruptRun> for Error {
     fn from(e: CorruptRun) -> Self {
-        Self::Read(e.into())
+        Self::Read(e)
     }
 }
 fn damaged(offset: usize) -> CorruptRun {
@@ -89,23 +85,10 @@ const LOW: u32 = DELETE - 2;
 const HIGH: u32 = DELETE - 3;
 #[derive(Default, Clone, Copy)]
 struct Meta {
-    #[cfg(test)]
-    seq: u64,
     addr: u32,
     len: u32,
 }
 impl Meta {
-    fn sequence(self) -> u64 {
-        #[cfg(test)]
-        {
-            self.seq
-        }
-        #[cfg(not(test))]
-        {
-            0
-        }
-    }
-
     fn source(self) -> usize {
         (self.addr >> 16) as usize
     }
@@ -146,12 +129,6 @@ pub(crate) struct Keys {
     pub(crate) n: usize,
     /// Raw bytes of all records.
     pub(crate) weight: u64,
-    /// Outside the encoded file. Catalogs check the selected update
-    /// against a model. Only standalone history fixtures order by it.
-    #[cfg(test)]
-    history: bool,
-    #[cfg(test)]
-    sequences: Vec<u64>,
     data: Box<[u8]>,
     index: Box<[keys::Restart]>,
     heads: Box<[u8]>,
@@ -246,8 +223,6 @@ pub(crate) struct Span<'a> {
 /// even if two inputs share one, and `used` holds the pages it refers to in
 /// each.
 struct Output {
-    #[cfg(test)]
-    history: bool,
     keys: Encoder,
     mapping: Vec<Vec<Option<u16>>>,
     shared: HashMap<(usize, usize), u16>,
@@ -257,8 +232,6 @@ struct Output {
 impl Output {
     fn new(inputs: &[Stream], rows: usize, prefix: crate::PrefixFilter) -> Self {
         Self {
-            #[cfg(test)]
-            history: inputs.first().is_some_and(|s| s.history),
             keys: Encoder::new(rows, prefix),
             mapping: inputs.iter().map(|r| vec![None; r.sources.len()]).collect(),
             shared: HashMap::new(),
@@ -300,25 +273,20 @@ impl Output {
     }
     fn finish(mut self, pool: &ChunkPool) -> Stream {
         values::pool_pages(pool, &mut self.sources, &self.used);
-        let keys = self.keys.finish(pool, self.sources);
-        #[cfg(test)]
-        let keys = tests::with_history(keys, self.history);
-        keys
+        self.keys.finish(pool, self.sources)
     }
 }
 
 /// A key-only merge of one span, in sorted files of about `target` raw
 /// bytes. A file is the unit in which keys and values are freed, so narrow
-/// files let a later job give memory back as it goes. The caller knows
-/// which unselected inputs
-/// may still contain a deleted key.
+/// files let a later job give memory back as it goes. Deletions stay, because
+/// an older file may still hold the key.
 pub(crate) fn merge(
     pool: &ChunkPool,
     inputs: &[Stream],
     span: Span<'_>,
     target: u64,
     prefix: crate::PrefixFilter,
-    mut keep_delete: impl FnMut(&[u8]) -> bool,
 ) -> Result<Vec<Stream>, Error> {
     let mut weight = 0;
     let mut rows = 0.0;
@@ -335,9 +303,6 @@ pub(crate) fn merge(
     let mut done = Vec::with_capacity(files as usize);
     let mut out = Output::new(inputs, rows, prefix);
     while let Some((key, input, m)) = heads.next()? {
-        if m.len == DELETE && !keep_delete(key) {
-            continue;
-        }
         if out.keys.weight >= limit && out.keys.weight > 0 && done.len() + 1 < files as usize {
             done.push(std::mem::replace(&mut out, Output::new(inputs, rows, prefix)).finish(pool));
         }
@@ -356,8 +321,7 @@ fn split_middle(winners: usize) -> Result<usize, BuildError> {
     Ok(winners / 2)
 }
 
-/// Split only on overflow. Counting distinct winners keeps a version chain
-/// together and guarantees both children are strictly smaller.
+/// Split only on overflow. Counting distinct winners guarantees both children are strictly smaller.
 pub(crate) fn split_full<T>(
     inputs: &[Stream],
     span: Span<'_>,
@@ -372,12 +336,14 @@ pub(crate) fn split_full<T>(
     while heads.next()?.is_some() {
         count += 1;
     }
+    drop(heads);
     let middle = split_middle(count)?;
     let mut heads = Heads::new(inputs, span)?;
     for _ in 0..middle {
         heads.next()?;
     }
     let mid = heads.next()?.unwrap().0.to_vec();
+    drop(heads);
     let mut left = split_full(
         inputs,
         Span {
@@ -432,42 +398,35 @@ struct Heads<'a> {
     prefixes: Vec<u64>,
     /// `tree[0]` is the winning slot; `tree[1..k]` holds each internal node's loser.
     tree: Vec<u32>,
-    k: usize,
     runs: &'a [Stream],
     end: Option<&'a [u8]>,
     end_head: u64,
     key: InlineKey,
-    #[cfg(test)]
-    history: tests::History,
 }
 impl<'a> Heads<'a> {
     fn new(runs: &'a [Stream], span: Span<'a>) -> Result<Self, Error> {
-        let mut live = Vec::with_capacity(runs.len());
+        let mut active = Vec::with_capacity(runs.len().clamp(1, 4));
         for input in 0..runs.len() {
-            if input == 0 || !continued(runs, input - 1) {
-                live.extend(Head::open(runs, input, span.lo)?);
+            if (input == 0 || !continued(runs, input - 1))
+                && let Some(head) = Head::open(runs, input, span.lo)?
+            {
+                active.push(Some(head));
             }
         }
-        let k = live.len().max(1).next_power_of_two();
-        let mut active: Vec<Option<Head<'a>>> = Vec::with_capacity(k);
-        let mut prefixes = Vec::with_capacity(k);
-        for head in live {
-            prefixes.push(head.cursor.key.head());
-            active.push(Some(head));
-        }
+        let k = active.len().next_power_of_two();
         active.resize_with(k, || None);
-        prefixes.resize(k, u64::MAX);
+        let prefixes = active
+            .iter()
+            .map(|head| head.as_ref().map_or(u64::MAX, |h| h.cursor.key.head()))
+            .collect();
         let mut heads = Self {
             active,
             prefixes,
             tree: vec![0; k],
-            k,
             runs,
             end: span.hi,
             end_head: span.hi.map_or(u64::MAX, key_head),
             key: InlineKey::default(),
-            #[cfg(test)]
-            history: tests::History::default(),
         };
         if k > 1 {
             let mut winners = vec![0u32; 2 * k];
@@ -507,12 +466,6 @@ impl<'a> Heads<'a> {
             (Some(_), None) => true,
             (Some(a), Some(b)) => {
                 let order = a.cursor.key.as_slice().cmp(b.cursor.key.as_slice());
-                #[cfg(test)]
-                let order = if self.runs[a.input].history {
-                    order.then_with(|| b.cursor.meta.seq.cmp(&a.cursor.meta.seq))
-                } else {
-                    order
-                };
                 order.then(b.input.cmp(&a.input)).is_lt()
             }
         }
@@ -539,10 +492,10 @@ impl<'a> Heads<'a> {
                 self.active[w] = None;
             }
         }
-        if self.k > 1 {
+        if self.tree.len() > 1 {
             let mut winner = w as u32;
             let mut wp = self.prefixes[w];
-            let mut node = (w + self.k) >> 1;
+            let mut node = (w + self.tree.len()) >> 1;
             while node > 0 {
                 let challenger = self.tree[node];
                 let cp = self.prefixes[challenger as usize];
@@ -565,47 +518,29 @@ impl<'a> Heads<'a> {
 
     #[inline]
     fn next(&mut self) -> Result<Option<Entry<'_>>, Error> {
+        let w = self.tree[0] as usize;
+        let Some(first) = self.active[w].as_ref() else {
+            return Ok(None);
+        };
+        let key_head = self.prefixes[w];
+        if key_head >= self.end_head
+            && self
+                .end
+                .is_some_and(|end| first.cursor.key.as_slice() >= end)
+        {
+            return Ok(None);
+        }
+        let (input, m) = (first.input, first.cursor.meta);
+        self.key.set_from(&first.cursor.key);
+        // Pass over the older updates of this key.
         loop {
-            let w = self.tree[0] as usize;
-            let Some(first) = self.active[w].as_ref() else {
-                return Ok(None);
-            };
-            let first_head = self.prefixes[w];
-            if first_head >= self.end_head
-                && self
-                    .end
-                    .is_some_and(|end| first.cursor.key.as_slice() >= end)
+            self.advance_winner()?;
+            let next = self.tree[0] as usize;
+            if self.prefixes[next] != key_head
+                || self.active[next]
+                    .as_ref()
+                    .is_none_or(|h| h.cursor.key.as_slice() != self.key.as_slice())
             {
-                return Ok(None);
-            }
-            self.key.set_from(&first.cursor.key);
-            let key_head = first_head;
-            let mut winner = None;
-            #[cfg(test)]
-            self.history.begin();
-            loop {
-                let cur = self.tree[0] as usize;
-                let head = self.active[cur].as_ref().unwrap();
-                let m = head.cursor.meta;
-                #[cfg(test)]
-                let visible = !self.runs[head.input].history
-                    || self.history.check(self.runs, head, &self.key)?;
-                #[cfg(not(test))]
-                let visible = true;
-                if visible && winner.is_none() {
-                    winner = Some((head.input, m));
-                }
-                self.advance_winner()?;
-                let nxt = self.tree[0] as usize;
-                if self.prefixes[nxt] != key_head
-                    || self.active[nxt]
-                        .as_ref()
-                        .is_none_or(|h| h.cursor.key.as_slice() != self.key.as_slice())
-                {
-                    break;
-                }
-            }
-            if let Some((input, m)) = winner {
                 return Ok(Some((self.key.as_slice(), input, m)));
             }
         }
@@ -646,27 +581,12 @@ impl<'a> Position<'a> {
     pub(crate) fn take_key(&mut self) -> Vec<u8> {
         self.1.key.take_vec()
     }
-    pub(crate) fn head(&self) -> (&[u8], u64, bool) {
-        (
-            &self.1.key,
-            self.1.meta.sequence(),
-            self.1.meta.len == DELETE,
-        )
+    /// The key, and whether this update deletes it.
+    pub(crate) fn head(&self) -> (&[u8], bool) {
+        (&self.1.key, self.1.meta.len == DELETE)
     }
     pub(crate) fn weight(&self) -> u64 {
         (self.1.key.len() + self.1.meta.bytes() + crate::run::RECORD_INPUT_OVERHEAD) as u64
-    }
-    #[cfg(test)]
-    pub(crate) fn allocation(&self) -> (std::sync::Weak<dyn Send + Sync>, usize, usize) {
-        let m = self.1.meta;
-        self.0.sources[m.source()].allocation(m.page())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn page(&self) -> Option<(usize, usize)> {
-        let m = self.1.meta;
-        m.has_page()
-            .then(|| (self.0.sources[m.source()].id(), m.page()))
     }
 
     pub(crate) fn advance(&mut self) -> Result<bool, CorruptRun> {
@@ -718,10 +638,6 @@ impl Values {
     pub(crate) fn reset(&mut self) {
         self.0.reset();
     }
-    #[cfg(test)]
-    pub(crate) fn loads(&self) -> usize {
-        self.0.loads
-    }
     pub(crate) fn release_cache(&mut self, charge: &mut Option<Charge>) {
         self.0.release_cache(charge);
     }
@@ -746,7 +662,11 @@ impl Keys {
     pub(crate) fn held(&self) -> usize {
         self.charge.bytes()
     }
-    pub(crate) fn damage_value(&mut self) {
-        self.sources[0].damage();
+    /// Damages the first page of values and returns whether there is one.
+    pub(crate) fn damage_value(&mut self) -> bool {
+        self.sources
+            .first_mut()
+            .map(values::Source::damage)
+            .is_some()
     }
 }

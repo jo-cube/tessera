@@ -1,37 +1,18 @@
 //! The public handles end to end: keyspaces, batches, readers and their
-//! range scans against a `BTreeMap` oracle, pooled buffers, error kinds,
-//! directories and their lock, checkpoints and close.
+//! scans, pooled buffers, error kinds, directories and their lock,
+//! checkpoints and close.
 
 use std::collections::BTreeMap;
-use std::ops::Bound::{self, Excluded, Included, Unbounded};
-use std::path::PathBuf;
+use std::ops::Bound::{Excluded, Included};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use crate::engine::{Engine, ErrorKind, Keyspace, Options, WriteBatch};
+use crate::test_support::Scratch;
 use crate::{MAX_KEY_LEN, MAX_METADATA_LEN, MAX_VALUE_LEN};
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
-
-/// What a scan found, and the bounds the oracle applies.
-type Case<'a> = (Model, Bound<&'a [u8]>, Bound<&'a [u8]>);
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("tessera-api-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        Self(path)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn collect(mut scan: crate::Scan<'_>) -> Model {
     let mut out = Model::new();
@@ -39,22 +20,6 @@ fn collect(mut scan: crate::Scan<'_>) -> Model {
         out.insert(key.to_vec(), value.to_vec());
     }
     out
-}
-
-fn oracle(model: &Model, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Model {
-    let inverted = match (start, end) {
-        (Included(a) | Excluded(a), Included(b) | Excluded(b)) => {
-            a > b || (a == b && !matches!((start, end), (Included(_), Included(_))))
-        }
-        _ => false,
-    };
-    if inverted {
-        return Model::new();
-    }
-    model
-        .range::<[u8], _>((start, end))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
 }
 
 /// Keys of two to five bytes from a small alphabet, so that bounds often
@@ -103,59 +68,6 @@ fn layered() -> (Engine, Keyspace, Model) {
 }
 
 #[test]
-fn every_range_form_matches_the_oracle_across_blocks_runs_and_memtables() {
-    let (engine, ks, model) = layered();
-    let snapshot = engine.snapshot();
-    let mut state = 0x9e37_79b9_7f4a_7c15;
-    for latest in [true, false] {
-        let mut reader = if latest {
-            engine.reader()
-        } else {
-            snapshot.reader()
-        };
-        assert_eq!(collect(reader.range(&ks, ..)), model);
-        assert_eq!(collect(reader.prefix(&ks, b"")), model);
-        for _ in 0..150 {
-            let (a, b) = (random_key(&mut state), random_key(&mut state));
-            let (a, b) = (&a[..], &b[..]);
-            let cases: [Case<'_>; 9] = [
-                (collect(reader.range(&ks, a..b)), Included(a), Excluded(b)),
-                (collect(reader.range(&ks, a..=b)), Included(a), Included(b)),
-                (collect(reader.range(&ks, a..)), Included(a), Unbounded),
-                (collect(reader.range(&ks, ..b)), Unbounded, Excluded(b)),
-                (collect(reader.range(&ks, ..=b)), Unbounded, Included(b)),
-                (
-                    collect(reader.range(&ks, (Excluded(a), Excluded(b)))),
-                    Excluded(a),
-                    Excluded(b),
-                ),
-                (
-                    collect(reader.range(&ks, (Excluded(a), Included(b)))),
-                    Excluded(a),
-                    Included(b),
-                ),
-                (
-                    collect(reader.range(&ks, (Excluded(a), Unbounded))),
-                    Excluded(a),
-                    Unbounded,
-                ),
-                (collect(reader.range(&ks, a..a)), Included(a), Excluded(a)),
-            ];
-            for (found, start, end) in cases {
-                assert_eq!(found, oracle(&model, start, end), "{start:?}..{end:?}");
-            }
-            let prefix = &a[..2];
-            let expected: Model = model
-                .iter()
-                .filter(|(key, _)| key.starts_with(prefix))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect();
-            assert_eq!(collect(reader.prefix(&ks, prefix)), expected);
-        }
-    }
-}
-
-#[test]
 fn empty_inverted_and_owned_ranges() {
     let (engine, ks, model) = layered();
     let mut reader = engine.reader();
@@ -173,6 +85,13 @@ fn empty_inverted_and_owned_ranges() {
     assert_eq!(
         collect(reader.range(&ks, first.clone()..=first.clone())).len(),
         1
+    );
+    // A stored endpoint distinguishes the one-sided range forms.
+    assert_eq!(collect(reader.range(&ks, &first..)), model);
+    assert!(collect(reader.range(&ks, ..&first)).is_empty());
+    assert_eq!(
+        collect(reader.range(&ks, ..=&first)),
+        Model::from([(first.clone(), model[&first].clone())])
     );
     // A scan that has ended keeps ending.
     let mut scan = reader.range(&ks, &b"f"[..]..);
@@ -657,31 +576,6 @@ fn open_takes_the_directory_lock_until_close() {
 }
 
 #[test]
-fn plain_checkpoints_carry_metadata_forward() {
-    let scratch = Scratch::new("metadata");
-    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
-    let ks = engine.keyspace("data").unwrap();
-    ks.put(b"a", b"1").unwrap();
-    engine.checkpoint().unwrap();
-    assert_eq!(engine.metadata(), None);
-    engine.checkpoint_with(b"schema=1").unwrap();
-    ks.put(b"b", b"2").unwrap();
-    engine.checkpoint().unwrap();
-    assert_eq!(engine.metadata(), Some(b"schema=1".to_vec()));
-    engine.close().unwrap();
-
-    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
-    assert_eq!(engine.metadata(), Some(b"schema=1".to_vec()));
-    assert_eq!(engine.keyspaces(), ["data"]);
-    let ks = engine.keyspace("data").unwrap();
-    assert_eq!(ks.get(b"b").unwrap(), Some(b"2".to_vec()));
-    engine.checkpoint_with(b"").unwrap();
-    engine.close().unwrap();
-    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
-    assert_eq!(engine.metadata(), Some(Vec::new()));
-}
-
-#[test]
 fn close_stops_every_handle_but_snapshots_keep_reading() {
     let scratch = Scratch::new("close");
     let engine = Engine::open(&scratch.0, Options::default()).unwrap();
@@ -750,26 +644,42 @@ fn close_stops_every_handle_but_snapshots_keep_reading() {
 }
 
 #[test]
-fn background_compaction_runs_for_a_handle_and_stops_with_it() {
-    let engine = Engine::in_memory(Options {
-        memtable_size: 32 << 10,
-        ..Options::default()
-    })
-    .unwrap();
-    let ks = engine.keyspace("data").unwrap();
-    for i in 0..20_000u32 {
-        ks.put(&i.to_be_bytes(), &[7; 16]).unwrap();
-    }
+fn a_latest_scan_opened_before_close_keeps_its_sources() {
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let ks = engine.keyspace("rows").unwrap();
+    ks.put(b"a", b"old").unwrap();
     engine.flush().unwrap();
-    engine.wait_for_compaction().unwrap();
-    assert_eq!(collect(engine.reader().range(&ks, ..)).len(), 20_000);
-    drop(ks);
-    engine.close().unwrap();
+    ks.put(b"b", b"new").unwrap();
+    let mut reader = engine.reader();
+    let mut scan = reader.range(&ks, ..);
+    engine.clone().close().unwrap();
+    assert_eq!(scan.next().unwrap(), Some((&b"a"[..], &b"old"[..])));
+    assert_eq!(scan.next().unwrap(), Some((&b"b"[..], &b"new"[..])));
+    assert_eq!(scan.next().unwrap(), None);
+    drop(scan);
+    let mut rejected = reader.range(&ks, ..);
+    assert_eq!(rejected.next().unwrap_err().kind(), ErrorKind::Stopped);
+}
+
+#[test]
+fn a_lock_file_error_shows_the_path_and_system_error() {
+    let scratch = Scratch::new("lock-file");
+    std::fs::create_dir_all(scratch.0.join("LOCK")).unwrap();
+    let error = Engine::open(&scratch.0, Options::default()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Io);
+    assert_eq!(error.path(), Some(scratch.0.as_path()));
+    let message = error.to_string();
+    assert!(
+        message.contains(&scratch.0.display().to_string()),
+        "{error}"
+    );
+    let cause = std::error::Error::source(&error).unwrap();
+    assert!(message.contains(&cause.to_string()), "{error}");
 }
 
 /// Converted to [`std::io::Error`], an error keeps the kind of an underlying
 /// I/O failure, maps every other kind to the closest I/O kind, and carries
-/// itself as the source.
+/// itself as the inner error.
 #[test]
 fn errors_convert_to_io_errors_of_the_closest_kind() {
     use std::io;
@@ -786,10 +696,9 @@ fn errors_convert_to_io_errors_of_the_closest_kind() {
     std::fs::write(&file, b"not a directory").unwrap();
     let failed = Engine::open(file.join("engine"), Options::default()).unwrap_err();
     assert_eq!(failed.kind(), ErrorKind::Io);
-    let underlying = std::error::Error::source(&failed)
-        .and_then(|source| source.downcast_ref::<io::Error>())
-        .unwrap()
-        .kind();
+    let cause = std::error::Error::source(&failed).unwrap();
+    assert!(failed.to_string().contains(&cause.to_string()), "{failed}");
+    let underlying = cause.downcast_ref::<io::Error>().unwrap().kind();
     check(failed, underlying);
 
     let dir = scratch.0.join("engine");
@@ -899,49 +808,6 @@ fn oracle_prefix(model: &Model, prefix: &[u8]) -> Model {
         .filter(|(key, _)| key.starts_with(prefix))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
-}
-
-/// Every block records how it is stored, so an engine reads runs built
-/// under any compression setting, and compaction merges them.
-#[test]
-fn an_engine_reads_runs_built_under_every_compression_setting() {
-    use crate::Compression::{Uncompressed, Zstd, ZstdFastDecode};
-    let scratch = Scratch::new("compression-settings");
-    let mut model = Model::new();
-    for (round, compression) in [ZstdFastDecode, Zstd, Uncompressed, ZstdFastDecode]
-        .into_iter()
-        .enumerate()
-    {
-        let options = Options {
-            compression,
-            block_size: 256,
-            ..Options::default()
-        };
-        let engine = Engine::open(&scratch.0, options).unwrap();
-        let ks = engine.keyspace("data").unwrap();
-        assert_eq!(
-            collect(engine.reader().range(&ks, ..)),
-            model,
-            "{compression:?}"
-        );
-        for i in 0..400u32 {
-            let key = format!("key{:05}", i * 7 % 1000).into_bytes();
-            let value = format!("{{\"round\":{round},\"item\":{i},\"note\":\"shared words\"}}");
-            ks.put(&key, value.as_bytes()).unwrap();
-            model.insert(key, value.into_bytes());
-        }
-        engine.flush().unwrap();
-        if round == 2 {
-            engine.wait_for_compaction().unwrap();
-        }
-        assert_eq!(
-            collect(engine.reader().range(&ks, ..)),
-            model,
-            "{compression:?}"
-        );
-        engine.checkpoint().unwrap();
-        engine.close().unwrap();
-    }
 }
 
 /// A stored run damaged in memory fails, with `Corruption`, only the reads

@@ -1,6 +1,6 @@
 //! Checkpoints of unflushed memtables through table files.
 
-use super::tests::{every_keyspace, manifest, scratch, state};
+use super::tests::{CRASHES, crash_at, every_keyspace, manifest, scratch, state};
 use super::*;
 use crate::engine::Engine;
 
@@ -29,9 +29,11 @@ fn live_shape(engine: &Engine) -> (Vec<(u32, Vec<u128>)>, usize, usize) {
 }
 
 fn table_files(dir: &Path) -> Vec<String> {
-    let mut names: Vec<_> = fs::read_dir(dir.join(TABLES))
+    let mut names: Vec<_> = fs::read_dir(dir.join(DATA))
         .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .map(|entry| entry.unwrap())
+        .filter(|entry| fs::read(entry.path()).unwrap().starts_with(b"TSRTBL"))
+        .map(|entry| entry.file_name().into_string().unwrap())
         .collect();
     names.sort();
     names
@@ -61,7 +63,7 @@ fn a_checkpoint_flushes_nothing_and_recovers_unflushed_records() {
         a.put(&i.to_be_bytes(), b"run").unwrap();
     }
     engine.flush().unwrap();
-    let pause = engine.core.cohorts.pause_worker();
+    let pause = engine.core.waves.hooks.pause_flushes();
     a.put(&1u32.to_be_bytes(), b"frozen").unwrap();
     a.delete(&2u32.to_be_bytes()).unwrap();
     b.put(b"x", b"frozen").unwrap();
@@ -89,7 +91,7 @@ fn a_checkpoint_flushes_nothing_and_recovers_unflushed_records() {
 
     let (core, _) = recover(&dir, &partitions(3)).unwrap().unwrap();
     // Held until resumed below, so the recovered cohorts stay unflushed.
-    std::mem::forget(core.cohorts.pause_worker());
+    std::mem::forget(core.waves.hooks.pause_flushes());
     let recovered = Engine::start(core, &partitions(3), None, None).unwrap();
     assert_eq!(recovered.keyspaces(), ["a", "b"]);
     assert_eq!(every_keyspace(&recovered), expected);
@@ -99,7 +101,7 @@ fn a_checkpoint_flushes_nothing_and_recovers_unflushed_records() {
     drop(cohorts);
     recovered.checkpoint_to(&dir).unwrap();
     assert_eq!(manifest(&dir).tables, tables);
-    drop(recovered.core.cohorts.pause_worker());
+    drop(recovered.core.waves.hooks.pause_flushes());
     recovered.flush().unwrap();
     assert_eq!(recovered.engine_stats().frozen_tables, 0);
     assert_eq!(every_keyspace(&recovered), expected);
@@ -136,6 +138,7 @@ fn checkpoints_write_only_the_records_changed_since_the_previous_one() {
     assert_eq!(two[0], one[0]);
     assert_eq!((two[1].cohort, two[1].from), (one[0].cohort, one[0].to));
     assert_eq!(two[1].records, 3);
+    assert_eq!(second.records, 203, "with those of the reused file");
     assert_eq!(second.bytes_reused, one[0].len);
     assert!(second.bytes_written < first.bytes_written / 10);
 
@@ -163,7 +166,7 @@ fn table_headers_preserve_the_full_sequence_and_length_ranges() {
         (1, 1, distance + 1, 16),
     ] {
         let mut bytes = vec![];
-        let record = crate::block::Record {
+        let record = crate::memtable::Record {
             key: &key[..k],
             seq: u64::MAX - back,
             value: crate::block::Value::Bytes(&value[..v]),
@@ -210,12 +213,7 @@ fn table_files_are_collected_once_their_cohort_is_flushed() {
 /// previous commit's files.
 #[test]
 fn a_crash_between_two_checkpoints_recovers_one_of_them() {
-    for (crash, committed) in [
-        (Crash::BeforeManifestSync, false),
-        (Crash::BeforeRename, false),
-        (Crash::AfterRename, true),
-        (Crash::BeforeReclaim, true),
-    ] {
+    for (crash, committed) in CRASHES {
         let dir = scratch(&format!("tables-{crash:?}"));
         let engine = Engine::in_memory(Options::default()).unwrap();
         for i in 0..100u32 {
@@ -228,9 +226,7 @@ fn a_crash_between_two_checkpoints_recovers_one_of_them() {
         }
         engine.ks().delete(&7u32.to_be_bytes()).unwrap();
         let new = state(&engine);
-        CRASH_AT.with(|at| at.set(Some(crash)));
-        let error = engine.checkpoint_to(&dir).unwrap_err();
-        CRASH_AT.with(|at| at.set(None));
+        let error = crash_at(&dir, crash, || engine.checkpoint_to(&dir)).unwrap_err();
         assert_eq!(error.checkpoint_committed(), committed, "{crash:?}");
 
         let recovered = Engine::open(&dir, Options::default()).unwrap();
@@ -244,7 +240,7 @@ fn a_crash_between_two_checkpoints_recovers_one_of_them() {
             .tables
             .iter()
             .chain(&previous.tables)
-            .map(|t| run_name(t.id))
+            .map(|t| format!("{:032x}", t.id))
             .collect();
         listed.sort();
         listed.dedup();
@@ -301,7 +297,7 @@ fn table_files_stay_below_the_next_id_after_the_counter_rolls_over() {
 fn the_table_count_must_fit_the_records_before_allocation() {
     let mut bytes = vec![];
     let mut entry = encode_table(&mut bytes, 1, 2, (0, u64::MAX), |write| {
-        write(crate::block::Record {
+        write(crate::memtable::Record {
             key: b"\0k",
             seq: 1,
             value: crate::block::Value::Tombstone,
@@ -313,7 +309,7 @@ fn the_table_count_must_fit_the_records_before_allocation() {
     bytes[trailer..trailer + 8].copy_from_slice(&entry.records.to_le_bytes());
     entry.sum = crc(&[&bytes[..trailer + 8]]);
     bytes[trailer + 8..].copy_from_slice(&entry.sum.to_le_bytes());
-    assert!(matches!(decode_table(&bytes, &entry), Err(Damage::Table)));
+    assert!(matches!(decode_table(&bytes, &entry), Err(Damage::TABLE)));
 }
 
 #[test]
@@ -326,7 +322,7 @@ fn a_table_cannot_have_more_records_than_sequence_numbers() {
     image.tables[0].records = 2;
     assert!(matches!(
         Manifest::decode(&image.encode().unwrap()),
-        Err(Damage::Order)
+        Err(Damage::ORDER)
     ));
     fs::remove_dir_all(dir).unwrap();
 }

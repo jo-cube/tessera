@@ -6,13 +6,13 @@ use crate::zipf::ScrambledZipfian;
 use crate::{MISS, Out, Span, expect, hist, rec};
 use hdrhistogram::Histogram;
 use std::{
-    fs,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{Barrier, OnceLock},
     thread,
     time::{Duration, Instant},
 };
 
-const SCALE_WINDOW: Duration = Duration::from_millis(1500);
+const SCALE_WINDOW: Duration = Duration::from_millis(600);
 const WARMUP: Duration = Duration::from_millis(150);
 const BG_WRITER_RATE: f64 = 20_000.0;
 /// Operations in each zipf read/update mix, per live key.
@@ -22,18 +22,6 @@ fn live_indices(data: &Data) -> Vec<u32> {
     (0..data.recs.len() as u32)
         .filter(|&i| data.state[i as usize] != DELETED)
         .collect()
-}
-
-fn thread_counts() -> Vec<(String, usize)> {
-    let avail = thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    let mut counts: Vec<(String, usize)> = [1, 2, 4, 8]
-        .into_iter()
-        .map(|t| (format!("{t}t"), t))
-        .collect();
-    if avail > 8 {
-        counts.push(("maxt".into(), avail));
-    }
-    counts
 }
 
 fn valid_value_len(data: &Data, idx: usize, got: Option<usize>) -> bool {
@@ -46,7 +34,7 @@ fn valid_value_bytes(data: &Data, idx: usize, got: Option<&[u8]>) -> bool {
     bytes == data.value(idx) || (data.recs[idx].has_update() && bytes == data.update(idx))
 }
 
-/// Reader scaling across 1, 2, 4, 8 and (if larger) host core count:
+/// Reader scaling across one and four threads:
 /// latest-state Reader and Snapshot reader, uniform and scrambled Zipfian
 /// (theta = 0.99), with and without one background writer at a fixed rate.
 pub fn reader_scale(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
@@ -67,7 +55,7 @@ pub fn reader_scale(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
         })
         .collect();
 
-    let counts = thread_counts();
+    let counts = [("1t", 1), ("4t", 4)];
     // (1) No background writer: latest x {uniform, zipf}, snapshot x {uniform, zipf}.
     for &(dist, queries) in &[("uniform", &uniform_q), ("zipf", &zipf_q)] {
         for (label, threads) in &counts {
@@ -255,6 +243,8 @@ fn run_reader_point(
         (span, results, written)
     });
     let total_ops: u64 = results.iter().map(|r| r.1).sum();
+    assert!(total_ops > 0, "no reads in {case}");
+    span.finish(out, case, total_ops as usize, 0);
     let total_bad: usize = results.iter().map(|r| r.2).sum();
     let total_dec: u64 = results.iter().map(|r| r.3).sum();
     let total_blk: u64 = results.iter().map(|r| r.4).sum();
@@ -262,7 +252,6 @@ fn run_reader_point(
     results.iter().for_each(|r| h.add(&r.0).unwrap());
 
     out.emit(case, "threads", threads);
-    span.finish(out, case, total_ops as usize, 0);
     out.lat(case, &h);
     out.emit(case, "errors", total_bad);
     if with_writer {
@@ -286,50 +275,6 @@ fn run_reader_point(
     assert_eq!(total_bad, 0, "reader_scale oracle mismatch in {case}");
 }
 
-/// Parses `TESSERA_BENCH_WRITER_RECORDS` into an optional per-case fixed record
-/// limit. Accepts either a single integer applied to every case or
-/// comma-separated `case=count` entries (with `*` as an optional fallback).
-fn fixed_writer_records(case: &str) -> Option<usize> {
-    let raw = std::env::var("TESSERA_BENCH_WRITER_RECORDS").ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(count) = trimmed.parse::<usize>() {
-        assert!(count > 0, "TESSERA_BENCH_WRITER_RECORDS must be positive");
-        return Some(count);
-    }
-    let mut fallback = None;
-    for entry in trimmed.split(',') {
-        let (k, v) = entry
-            .split_once('=')
-            .expect("expected case=count in TESSERA_BENCH_WRITER_RECORDS");
-        let count = v
-            .trim()
-            .parse::<usize>()
-            .expect("valid count in TESSERA_BENCH_WRITER_RECORDS");
-        assert!(count > 0, "TESSERA_BENCH_WRITER_RECORDS must be positive");
-        match k.trim() {
-            "*" => fallback = Some(count),
-            name if name == case => return Some(count),
-            _ => {}
-        }
-    }
-    fallback
-}
-
-/// Comma-separated values of `var`, or `None` when it is unset or empty.
-fn env_list(var: &str) -> Option<Vec<String>> {
-    let raw = std::env::var(var).ok()?;
-    let items: Vec<String> = raw
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    (!items.is_empty()).then_some(items)
-}
-
 fn emit_merge_work(out: &Out, case: &str, store: &Store) {
     let Some(engine) = store.engine() else {
         return;
@@ -343,348 +288,104 @@ fn emit_merge_work(out: &Out, case: &str, store: &Store) {
     }
 }
 
-/// Key assignment for `disjoint` writer scaling runs, keeping every writer's
-/// keys strictly distinct without wrapping past `n`.
-#[derive(Clone, Copy)]
-enum DisjointLayout {
-    /// Interleaved stride: writer `tid` writes `tid + step * threads`.
-    Stride,
-    /// Contiguous shard per writer: `[tid * chunk .. (tid + 1) * chunk)`.
-    Shards,
-    /// Interleaved strides starting out of phase across writers.
-    Stagger,
-    /// Hot forward append across writers with 1% early-range backfill on writer 0.
-    Backfill,
-}
-
-impl DisjointLayout {
-    fn from_env() -> Self {
-        match std::env::var("TESSERA_BENCH_DISJOINT_LAYOUT")
-            .unwrap_or_else(|_| "stride".to_string())
-            .trim()
-        {
-            "stride" | "" => Self::Stride,
-            "shards" => Self::Shards,
-            "stagger" => Self::Stagger,
-            "backfill" => Self::Backfill,
-            other => {
-                panic!("TESSERA_BENCH_DISJOINT_LAYOUT=stride|shards|stagger|backfill, not {other}")
-            }
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Stride => "stride",
-            Self::Shards => "shards",
-            Self::Stagger => "stagger",
-            Self::Backfill => "backfill",
-        }
-    }
-
-    fn own_cap(self, tid: usize, threads: usize, n: usize, batch_size: usize) -> usize {
-        match self {
-            Self::Stride | Self::Stagger => {
-                let slots = n.saturating_sub(tid).div_ceil(threads);
-                (slots / batch_size) * batch_size
-            }
-            Self::Shards => (n / threads / batch_size) * batch_size,
-            Self::Backfill => {
-                let early = n / 10;
-                let main_n = n - early;
-                if tid == 0 {
-                    let early_batches = early / batch_size;
-                    let main_batches = main_n.div_ceil(threads) / batch_size;
-                    let from_early = early_batches.saturating_mul(100).saturating_add(99);
-                    let from_main = main_batches.saturating_add(main_batches / 99);
-                    from_early.min(from_main) * batch_size
-                } else {
-                    let slots = main_n.saturating_sub(tid).div_ceil(threads);
-                    (slots / batch_size) * batch_size
-                }
-            }
-        }
-    }
-
-    fn index(self, tid: usize, threads: usize, n: usize, batch_size: usize, step: usize) -> usize {
-        match self {
-            Self::Stride => tid + step * threads,
-            Self::Shards => {
-                let chunk = (n / threads / batch_size) * batch_size;
-                tid * chunk + step
-            }
-            Self::Stagger => {
-                let slots = n.saturating_sub(tid).div_ceil(threads);
-                let shift = (tid * (slots / 4)) / threads.max(1);
-                let slot = (step + shift) % slots;
-                tid + slot * threads
-            }
-            Self::Backfill => {
-                let early = n / 10;
-                if tid == 0 {
-                    let b = step / batch_size;
-                    let off = step % batch_size;
-                    if b % 100 == 99 {
-                        (b / 100) * batch_size + off
-                    } else {
-                        let main_step = (b - b / 100) * batch_size + off;
-                        early + main_step * threads
-                    }
-                } else {
-                    early + tid + step * threads
-                }
-            }
-        }
-    }
-}
-
-/// Writer scaling across 1, 2, 4, 8 writer threads, batch sizes {1, 16, 256},
-/// and disjoint vs overlapping key sets, each on a fresh store with oracle gate.
-/// Batch 1 adds 32 writers to measure more writers than cores.
-/// Set `TESSERA_BENCH_WRITER_RECORDS` to stop at an exact record count instead
-/// of the fixed time window so drained rates compare equal volume, and
-/// `TESSERA_BENCH_DISJOINT_LAYOUT` (`stride`, `shards`, `stagger`, `backfill`)
-/// to select the disjoint key layout. `TESSERA_BENCH_WRITER_THREADS` replaces
-/// the writer counts and `TESSERA_BENCH_WRITER_CASES` keeps only the named
-/// cases, both comma-separated.
-pub fn writer_scale(engine: &str, data: &Data, dir: &str, out: &Out) {
+/// Every writer count visits exactly the same keys. The final batch on
+/// each thread includes the tail, even when the count is not a multiple.
+pub fn writer_scale(data: &Data, out: &Out) {
+    use tessera::diagnostics::EngineDiagnostics;
     let n = data.recs.len();
-    let pool = 4_096usize.min(n);
-    let each = std::env::var_os("TESSERA_BENCH_WRITE_EACH").is_some();
-    let disjoint_layout = DisjointLayout::from_env();
-    let only_cases = env_list("TESSERA_BENCH_WRITER_CASES");
-    let only_threads: Option<Vec<usize>> = env_list("TESSERA_BENCH_WRITER_THREADS").map(|v| {
-        v.iter()
-            .map(|t| t.parse().expect("integer writer count"))
-            .collect()
-    });
-    for key_mode in ["disjoint", "overlap"] {
-        for batch_size in [1usize, 16, 256] {
-            let thread_counts: &[usize] = match &only_threads {
-                Some(counts) => counts,
-                None if batch_size == 1 => &[1, 2, 4, 8, 32],
-                None => &[1, 2, 4, 8],
-            };
-            for &threads in thread_counts {
-                let case = format!("wscale_{key_mode}_b{batch_size}_{threads}t");
-                if only_cases
-                    .as_ref()
-                    .is_some_and(|cases| !cases.contains(&case))
-                {
-                    continue;
-                }
-                let sub = format!("{dir}/{case}");
-                fs::create_dir_all(&sub).unwrap();
-                let store = match engine {
-                    "tessera" => Store::tessera(),
-                    "r-small" => Store::rocks(&sub, 128 << 20),
-                    _ => Store::rocks(&sub, data.raw as u64 * 5 / 4),
-                };
-                let stop = AtomicBool::new(false);
-                let go = AtomicBool::new(false);
-                let fixed_records = fixed_writer_records(&case);
-                let own_cap = |tid: usize| disjoint_layout.own_cap(tid, threads, n, batch_size);
-                let max_cap = if key_mode == "disjoint" {
-                    (0..threads).map(own_cap).sum()
-                } else {
-                    n
-                };
-                let total_cap = match fixed_records {
-                    Some(target) => (target.min(max_cap) / batch_size).max(1) * batch_size,
-                    None => max_cap,
-                };
-                let global_written = AtomicUsize::new(0);
-                let span = Span::new();
-                let (write_wall, per_thread) = thread::scope(|s| {
-                    let mut handles = Vec::with_capacity(threads);
-                    for tid in 0..threads {
-                        let (stop, go, global_written, store) =
-                            (&stop, &go, &global_written, &store);
-                        let writer_cap = if key_mode == "disjoint" {
-                            own_cap(tid)
-                        } else {
-                            usize::MAX
-                        };
-                        handles.push(s.spawn(move || {
-                            let mut b = store.batch();
-                            let mut h = hist();
-                            let mut rng = Rng(0x7773_6361_6c65
-                                ^ ((tid as u64 + 1) << 32)
-                                ^ (batch_size as u64));
-                            let mut written = 0usize;
-                            let mut step = 0usize;
-                            while !go.load(Ordering::Acquire) {
-                                thread::yield_now();
-                            }
-                            while !stop.load(Ordering::Relaxed) {
-                                if step.saturating_add(batch_size) > writer_cap {
-                                    break;
-                                }
-                                let prev = global_written.fetch_add(batch_size, Ordering::Relaxed);
-                                if prev >= total_cap {
-                                    break;
-                                }
-                                for _ in 0..batch_size {
-                                    if key_mode == "disjoint" {
-                                        let idx = disjoint_layout
-                                            .index(tid, threads, n, batch_size, step);
-                                        debug_assert!(idx < n);
-                                        b.push(data.recs[idx].key(), Some(data.value(idx)));
-                                    } else {
-                                        let idx = rng.n(pool);
-                                        let val = if tid % 2 == 1 && data.recs[idx].has_update() {
-                                            data.update(idx)
-                                        } else {
-                                            data.value(idx)
-                                        };
-                                        b.push(data.recs[idx].key(), Some(val));
-                                    }
-                                    step += 1;
+    for (call, size) in [
+        ("put", 1),
+        ("write", 1),
+        ("write", 16),
+        ("each", 16),
+        ("write", 256),
+    ] {
+        for threads in [1, 2, 4] {
+            let case = &format!("wscale_{call}_b{size}_{threads}t");
+            let store = Store::tessera();
+            let (engine, ks) = store.pair().unwrap();
+            let ready = &Barrier::new(threads);
+            let start = &OnceLock::new();
+            let parts = thread::scope(|scope| {
+                let mut workers = Vec::new();
+                for tid in 0..threads {
+                    workers.push(scope.spawn(move || {
+                        let mut h = hist();
+                        let mut batch = tessera::WriteBatch::new();
+                        ready.wait();
+                        start.get_or_init(Span::new);
+                        for first in (tid..n).step_by(size * threads) {
+                            if call == "put" {
+                                let t = Instant::now();
+                                ks.put(data.recs[first].key(), data.value(first)).unwrap();
+                                rec(&mut h, t);
+                            } else {
+                                batch.clear();
+                                for i in (first..n).step_by(threads).take(size) {
+                                    batch.put(ks, data.recs[i].key(), data.value(i));
                                 }
                                 let t = Instant::now();
-                                if each {
-                                    store.write_each(&mut b);
+                                if call == "each" {
+                                    engine.write_each(&batch).unwrap();
                                 } else {
-                                    store.write(&mut b);
+                                    engine.write(&batch).unwrap();
                                 }
                                 rec(&mut h, t);
-                                written += batch_size;
                             }
-                            (h, written, step)
-                        }));
-                    }
-                    let t0 = Instant::now();
-                    crate::trace_phase(&case);
-                    go.store(true, Ordering::Release);
-                    if fixed_records.is_none() {
-                        let end = t0 + SCALE_WINDOW;
-                        while Instant::now() < end
-                            && global_written.load(Ordering::Relaxed) < total_cap
-                        {
-                            thread::sleep(Duration::from_millis(5));
                         }
-                        stop.store(true, Ordering::Relaxed);
-                    }
-                    let res: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-                    (t0.elapsed().as_secs_f64(), res)
-                });
-                let drain_start = Instant::now();
-                store.drain();
-                let drain_s = drain_start.elapsed().as_secs_f64();
-
-                let total_records: usize = per_thread.iter().map(|r| r.1).sum();
-                let steps_vec: Vec<usize> = per_thread.iter().map(|r| r.2).collect();
-                let step_spread = steps_vec.iter().max().copied().unwrap_or(0)
-                    - steps_vec.iter().min().copied().unwrap_or(0);
-                let mut h = hist();
-                per_thread.iter().for_each(|r| h.add(&r.0).unwrap());
-
-                out.emit(&case, "threads", threads);
-                out.emit(&case, "call", if each { "write_each" } else { "write" });
-                out.emit(&case, "batch", batch_size);
-                out.emit(&case, "written_records", total_records);
-                if key_mode == "disjoint" {
-                    out.emit(&case, "disjoint_layout", disjoint_layout.name());
-                    out.emit(&case, "distinct_keys", total_records);
+                        h
+                    }));
                 }
-                out.emit(
-                    &case,
-                    "writer_steps",
-                    steps_vec
-                        .iter()
-                        .map(usize::to_string)
-                        .collect::<Vec<_>>()
-                        .join(";"),
-                );
-                out.emit(&case, "writer_step_spread", step_spread);
-                out.emit(&case, "write_wall_s", format!("{write_wall:.3}"));
-                out.emit(
-                    &case,
-                    "write_ops_s",
-                    format!("{:.0}", total_records as f64 / write_wall),
-                );
-                out.emit(&case, "drain_s", format!("{drain_s:.3}"));
-                span.finish(out, &case, total_records, 0);
-                emit_merge_work(out, &case, &store);
-                out.lat(&case, &h);
-                if let Some(m) = store.maintenance() {
-                    out.emit(&case, "write_locks", m.write_locks);
-                    out.emit(&case, "write_groups", m.write_groups);
-                    out.emit(&case, "grouped_writes", m.grouped_writes);
-                    let dist = m
-                        .write_group_sizes
-                        .iter()
-                        .map(u64::to_string)
-                        .collect::<Vec<_>>()
-                        .join(";");
-                    out.emit(&case, "write_group_sizes", dist);
-                    out.emit(
-                        &case,
-                        "flush_wait_s",
-                        format!("{:.3}", m.flush_wait_ns as f64 / 1e9),
-                    );
-                    for (metric, ns) in [
-                        ("flush_busy_s", m.flush_busy_ns),
-                        ("merge_busy_s", m.merge_busy_ns),
-                        ("merge_thread_busy_s", m.merge_thread_busy_ns),
-                    ] {
-                        out.emit(&case, metric, format!("{:.4}", ns as f64 / 1e9));
-                    }
-                    out.emit(
-                        &case,
-                        "writer_wait_s",
-                        format!("{:.3}", m.writer_wait_ns as f64 / 1e9),
-                    );
-                }
-
-                // Oracle correctness gate.
-                let mut r = store.reader();
-                let mut bad = 0usize;
-                if key_mode == "disjoint" {
-                    for (tid, &(_, _, steps)) in per_thread.iter().enumerate() {
-                        assert!(
-                            steps <= own_cap(tid),
-                            "disjoint writer {tid} wrapped in {case}: {steps} > {}",
-                            own_cap(tid)
-                        );
-                        let checked = steps.min(500);
-                        let stride = (steps / checked.max(1)).max(1);
-                        for j in 0..checked {
-                            let idx =
-                                disjoint_layout.index(tid, threads, n, batch_size, j * stride);
-                            bad += store
-                                .get(data.recs[idx].key(), &mut r, |v| v != Some(data.value(idx)))
-                                as usize;
-                        }
-                    }
-                } else {
-                    let check_n = pool.min(2_000);
-                    for idx in 0..check_n {
-                        bad += store.get(data.recs[idx].key(), &mut r, |v| {
-                            v.is_some() && !valid_value_bytes(data, idx, v)
-                        }) as usize;
-                    }
-                }
-                out.emit(
-                    &case,
-                    "gate",
-                    if bad == 0 {
-                        "pass".to_string()
-                    } else {
-                        format!("FAIL({bad})")
-                    },
-                );
-                assert_eq!(bad, 0, "writer_scale gate failed in {case}");
-                drop(r);
-                drop(store);
-                let _ = fs::remove_dir_all(&sub);
+                workers
+                    .into_iter()
+                    .map(|w| w.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            let span = start.get().unwrap();
+            let write_wall = span.t.elapsed().as_secs_f64();
+            let (u, sys) = crate::cpu();
+            let drain = Instant::now();
+            store.drain();
+            let drain_s = drain.elapsed().as_secs_f64();
+            span.finish(out, case, n, 0);
+            out.emit(case, "written_records", n);
+            out.emit(case, "partitions", engine.engine_stats().partitions);
+            out.emit(case, "write_wall_s", format!("{write_wall:.6}"));
+            out.emit(case, "write_ops_s", format!("{:.0}", n as f64 / write_wall));
+            out.emit(
+                case,
+                "write_cpu_s",
+                format!("{:.6}", u + sys - span.cpu.0 - span.cpu.1),
+            );
+            out.emit(case, "drain_s", format!("{drain_s:.6}"));
+            let mut h = hist();
+            for part in parts {
+                h.add(part).unwrap();
             }
+            out.lat(case, &h);
+            emit_merge_work(out, case, &store);
+            let m = store.maintenance().unwrap();
+            out.emit(case, "write_locks", m.write_locks);
+            out.emit(case, "write_groups", m.write_groups);
+            out.emit(case, "grouped_writes", m.grouped_writes);
+            for (bucket, calls) in m.write_group_sizes.into_iter().enumerate() {
+                out.emit(case, &format!("write_group_bucket_{bucket}"), calls);
+            }
+            for (name, ns) in [
+                ("flush_busy_s", m.flush_busy_ns),
+                ("merge_busy_s", m.merge_busy_ns),
+                ("writer_wait_s", m.writer_wait_ns),
+                ("memory_wait_s", m.memory_wait_ns),
+            ] {
+                out.emit(case, name, format!("{:.6}", ns as f64 / 1e9));
+            }
+            crate::gate(&store, data, &mut Rng(0x0077_7269_7465), out, case);
         }
     }
 }
 
 /// Zipfian point reads (1t and 4t, theta = 0.99 scrambled) and Zipfian
-/// read+update mixes (95/5 and 50/50, 4 threads, 10s each).
+/// read+update mixes (95/5 and 50/50, 4 threads, fixed work).
 pub fn zipf_workloads(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
     let live = live_indices(data);
     let n_live = live.len();
@@ -895,144 +596,5 @@ pub fn zipf_workloads(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
             },
         );
         assert_eq!(total_bad + gate_bad, 0, "zipf mix gate failed in {case}");
-    }
-}
-
-/// Prefix scans concurrent with single-record writes on a keyspace hashed by
-/// whole key, so every scan covers every partition: `threads` writers and
-/// `threads` scanners for 1 and 4 threads over the scan groups, preloaded.
-/// Writes only overwrite, so every scan must return its whole group.
-/// `TESSERA_BENCH_SCAN_RATE` paces each scanner to that many scans per
-/// second instead of scanning back to back.
-pub fn scan_write(data: &Data, out: &Out) {
-    let pace = std::env::var("TESSERA_BENCH_SCAN_RATE").ok().map(|rate| {
-        let rate = rate.parse::<f64>().expect("scans per second");
-        assert!(rate.is_finite() && rate > 0.0);
-        Duration::from_secs_f64(1.0 / rate)
-    });
-    let groups = &data.scan_groups;
-    let records: Vec<usize> = groups
-        .iter()
-        .flat_map(|&g| data.groups[g].0..data.groups[g].1)
-        .collect();
-    for threads in [1usize, 4] {
-        let case = format!("scan_write_{threads}t");
-        let engine = tessera::Engine::in_memory(Store::tessera_options()).unwrap();
-        let ks = engine.keyspace("bench").unwrap();
-        let store = Store::T(engine, ks);
-        let mut b = store.batch();
-        for chunk in records.chunks(256) {
-            for &i in chunk {
-                b.push(data.recs[i].key(), Some(data.value(i)));
-            }
-            store.write(&mut b);
-        }
-        let (stop, go) = (AtomicBool::new(false), AtomicBool::new(false));
-        let (write_wall, writers, scanners) = thread::scope(|s| {
-            let writers: Vec<_> = (0..threads)
-                .map(|tid| {
-                    let (stop, go, store, records) = (&stop, &go, &store, &records);
-                    s.spawn(move || {
-                        let mut b = store.batch();
-                        let mut rng = Rng(0x7363_616e_7772 ^ ((tid as u64 + 1) << 32));
-                        let (mut h, mut n) = (hist(), 0usize);
-                        while !go.load(Ordering::Acquire) {
-                            thread::yield_now();
-                        }
-                        while !stop.load(Ordering::Relaxed) {
-                            let i = records[rng.n(records.len())];
-                            let value = if n % 2 == 1 && data.recs[i].has_update() {
-                                data.update(i)
-                            } else {
-                                data.value(i)
-                            };
-                            b.push(data.recs[i].key(), Some(value));
-                            let t = Instant::now();
-                            store.write(&mut b);
-                            rec(&mut h, t);
-                            n += 1;
-                        }
-                        (h, n)
-                    })
-                })
-                .collect();
-            let scanners: Vec<_> = (0..threads)
-                .map(|tid| {
-                    let (stop, go, store) = (&stop, &go, &store);
-                    s.spawn(move || {
-                        let mut r = store.reader();
-                        let mut rng = Rng(0x7363_616e_7363 ^ ((tid as u64 + 1) << 32));
-                        let (mut h, mut n, mut bad) = (hist(), 0usize, 0usize);
-                        while !go.load(Ordering::Acquire) {
-                            thread::yield_now();
-                        }
-                        let mut due = Instant::now();
-                        while !stop.load(Ordering::Relaxed) {
-                            if let Some(pace) = pace {
-                                due += pace;
-                                if let Some(wait) = due.checked_duration_since(Instant::now()) {
-                                    thread::sleep(wait);
-                                }
-                            }
-                            let (start, end) = data.groups[groups[rng.n(groups.len())]];
-                            let mut count = 0;
-                            let t = Instant::now();
-                            store.scan(&data.recs[start].key()[..8], &mut r, |_, v| {
-                                std::hint::black_box(v);
-                                count += 1;
-                            });
-                            rec(&mut h, t);
-                            bad += usize::from(count != end - start);
-                            n += 1;
-                        }
-                        (h, n, bad)
-                    })
-                })
-                .collect();
-            let t0 = Instant::now();
-            crate::trace_phase(&case);
-            go.store(true, Ordering::Release);
-            thread::sleep(SCALE_WINDOW);
-            stop.store(true, Ordering::Relaxed);
-            let writers: Vec<_> = writers.into_iter().map(|h| h.join().unwrap()).collect();
-            let scanners: Vec<_> = scanners.into_iter().map(|h| h.join().unwrap()).collect();
-            (t0.elapsed().as_secs_f64(), writers, scanners)
-        });
-        let (mut wh, mut sh) = (hist(), hist());
-        writers.iter().for_each(|w| wh.add(&w.0).unwrap());
-        scanners.iter().for_each(|r| sh.add(&r.0).unwrap());
-        let written: usize = writers.iter().map(|w| w.1).sum();
-        let scanned: usize = scanners.iter().map(|r| r.1).sum();
-        let bad: usize = scanners.iter().map(|r| r.2).sum();
-        out.emit(&case, "threads", threads);
-        if let Some(pace) = pace {
-            let rate = 1.0 / pace.as_secs_f64();
-            out.emit(&case, "offered_scans_per_thread", format!("{rate:.0}"));
-        }
-        out.emit(
-            &case,
-            "write_ops_s",
-            format!("{:.0}", written as f64 / write_wall),
-        );
-        out.emit(
-            &case,
-            "scan_ops_s",
-            format!("{:.0}", scanned as f64 / write_wall),
-        );
-        out.lat(&format!("{case}_write"), &wh);
-        out.lat(&format!("{case}_scan"), &sh);
-        if let Some(m) = store.maintenance() {
-            out.emit(&case, "write_locks", m.write_locks);
-        }
-        out.emit(
-            &case,
-            "gate",
-            if bad == 0 {
-                "pass".to_string()
-            } else {
-                format!("FAIL({bad})")
-            },
-        );
-        assert_eq!(bad, 0, "scan_write gate failed in {case}");
     }
 }

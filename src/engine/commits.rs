@@ -15,6 +15,7 @@
 //! or a closed log, and waits for a few stores, never for the insertion.
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::{Core, PartWriteGuard, SEQUENCES, Scope, shared_writes};
 use crate::seqlock::SeqLock;
 
 /// Commits a log remembers. A reader starts again if it was held up between
@@ -117,6 +118,50 @@ impl Counter {
             }
             return;
         }
+    }
+}
+
+impl Core {
+    /// Reserve the whole range or leave the counter unchanged. Writers
+    /// holding disjoint partitions can race for the last numbers.
+    pub(super) fn try_alloc_seqs(&self, count: u64) -> Option<u64> {
+        debug_assert!(count > 0);
+        let previous = self
+            .writes
+            .last_seq
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                old.checked_add(count)
+            })
+            .ok()?;
+        shared_writes::note(Scope::Global, 1);
+        Some(previous + 1)
+    }
+
+    pub(super) fn alloc_seqs(&self, count: u64) -> u64 {
+        self.try_alloc_seqs(count).expect(SEQUENCES)
+    }
+
+    pub(super) fn current_seq(&self) -> u64 {
+        self.writes.last_seq.load(Ordering::Acquire)
+    }
+
+    /// Makes what was written to `parts`, up to the sequence number given for
+    /// each, visible at once. The caller holds their write locks and has not
+    /// yet answered for any of the writes.
+    pub(super) fn commit(&self, parts: impl Iterator<Item = (usize, u64)> + Clone) {
+        shared_writes::note(Scope::Global, 1);
+        self.commits
+            .commit(parts.map(|(p, seq)| (&self.partitions[p].commits, seq)));
+    }
+
+    /// [`commit`](Self::commit) for all that was written to `parts`.
+    pub(super) fn commit_parts(&self, parts: &[usize], guards: &[PartWriteGuard<'_>]) {
+        self.commit(
+            parts
+                .iter()
+                .zip(guards)
+                .map(|(&p, part)| (p, part.last_seq)),
+        );
     }
 }
 

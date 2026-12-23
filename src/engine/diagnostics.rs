@@ -35,17 +35,17 @@ pub trait EngineDiagnostics {
     /// reports what the flushes it waited for published.
     ///
     /// # Errors
-    /// [`ErrorKind::Stopped`](crate::ErrorKind::Stopped) after [`Engine::close`];
-    /// [`ErrorKind::Background`](crate::ErrorKind::Background) if the flush
-    /// worker panicked.
+    /// [`ErrorKind::Stopped`](crate::ErrorKind::Stopped) after [`Engine::close`],
+    /// [`ErrorKind::Background`](crate::ErrorKind::Background) for a worker
+    /// panic or [`ErrorKind::Corruption`](crate::ErrorKind::Corruption) for
+    /// a failed compaction.
     fn flush(&self) -> crate::Result<FlushReport>;
     /// Seals open waves and waits for runnable work, including training.
     /// Leaves future folds on their deadlines and can
     /// return with work parked for lack of memory.
     ///
     /// # Errors
-    /// [`ErrorKind::Stopped`](crate::ErrorKind::Stopped) after [`Engine::close`],
-    /// a worker panic or the failure that ended the pass.
+    /// As for [`Self::flush`].
     fn wait_for_compaction(&self) -> crate::Result<()>;
     /// What the worker pool has done.
     fn background_status(&self) -> BackgroundStatus;
@@ -140,8 +140,6 @@ pub struct StripeMemory {
     pub frames: usize,
     /// Shared dictionary bytes, counted once at their first referenced stripe.
     pub dictionaries: usize,
-    /// Reserved; zero for runs with shared dictionaries.
-    pub segment_table: usize,
     /// Block index entries, keys and rebuilt restart heads.
     pub index: usize,
     /// Whole-key Bloom filters.
@@ -158,7 +156,7 @@ pub struct StripeMemory {
 
 /// Pinned roots for all keyspaces.
 type Pictures = std::collections::BTreeMap<u32, std::sync::Arc<super::catalog::Picture>>;
-type Packed = crate::run::Run<Vec<u8>>;
+type Packed = crate::run::Run;
 
 /// Align packed stripes across keyspaces by the oldest stripe.
 fn aligned_stripes(pictures: &Pictures) -> Vec<Vec<&Packed>> {
@@ -239,14 +237,12 @@ pub fn stripes(engine: &Engine) -> Vec<StripeMemory> {
                 stripe.records += m.records;
                 stripe.raw += m.raw;
                 stripe.frames += m.frames;
-                stripe.dictionaries += m.dictionaries;
-                stripe.segment_table += m.segment_table;
                 stripe.index += m.index;
                 stripe.filters += m.filters;
                 stripe.prefix_filters += m.prefix_filters;
                 stripe.footer += m.footer;
                 stripe.physical += m.physical;
-                stripe.blocks += run.view().block_count();
+                stripe.blocks += run.block_count();
                 if let Some(dictionary) = run.dictionary()
                     && dictionaries.insert(dictionary.id)
                 {
@@ -297,8 +293,6 @@ pub struct StreamingShape {
     pub waiting_files: usize,
     /// Number of physical bottom runs.
     pub bottom_runs: usize,
-    /// Mean serialized bytes per physical bottom run.
-    pub bottom_mean_stored_bytes: usize,
     /// Published bounded views (aliases of a physical run).
     pub bounded_views: usize,
     /// Serialized bytes of all published physical runs.
@@ -322,12 +316,10 @@ pub fn streaming_shape(engine: &Engine) -> StreamingShape {
         .map(|run| run.stored_len())
         .sum();
     seen.clear();
-    let physical_bottom: Vec<_> = bottom
+    let bottom_runs = bottom
         .iter()
         .filter(|run| seen.insert(run.storage_id()))
-        .collect();
-    let bottom_runs = physical_bottom.len();
-    let bottom_bytes: usize = physical_bottom.iter().map(|run| run.stored_len()).sum();
+        .count();
     let mut counts: Vec<_> = stripes.iter().map(Vec::len).collect();
     let max_overlap = {
         counts[0] = pictures
@@ -355,7 +347,6 @@ pub fn streaming_shape(engine: &Engine) -> StreamingShape {
         waiting_files: counts[0],
         runs_per_stripe: counts,
         bottom_runs,
-        bottom_mean_stored_bytes: bottom_bytes.checked_div(bottom_runs).unwrap_or(0),
         bounded_views: stripes
             .iter()
             .flatten()
@@ -367,7 +358,7 @@ pub fn streaming_shape(engine: &Engine) -> StreamingShape {
 
 pub use crate::run::SegmentSample;
 /// Every `every`-th physical Zstandard run in the oldest packed stripes,
-/// decoded, with its dictionary and an estimated block-size hint.
+/// decoded, with its dictionary.
 pub fn bottom_segments(engine: &Engine, every: usize) -> Vec<SegmentSample> {
     let pictures = engine.core.waves.pictures();
     let stripes = aligned_stripes(&pictures);
@@ -420,17 +411,15 @@ pub struct Maintenance {
     pub memory_wait_ns: u64,
     /// Reader acquisitions that entered the writer-priority gate.
     pub gate_waits: u64,
-    /// Exclusive state-lock acquisitions.
+    /// Exclusive partition-lock acquisitions.
     pub write_locks: u64,
     /// Nanoseconds exclusive acquisitions spent from entry until they held
-    /// the state lock, the writer-priority gate included. Timing costs two
+    /// the partition lock, the writer-priority gate included. Timing costs two
     /// clock reads per acquisition in diagnostics builds.
     pub write_lock_wait_ns: u64,
-    /// Shared state-lock acquisitions.
+    /// Shared partition-lock acquisitions.
     pub read_locks: u64,
-    /// Catalog read-lock acquisitions, including writer admission and readers.
-    pub catalog_read_locks: u64,
-    /// Nanoseconds shared acquisitions spent waiting for the state lock, the
+    /// Nanoseconds shared acquisitions spent waiting for the partition lock, the
     /// writer-priority gate included. A lock that was free at once adds
     /// nothing and reads no clock.
     pub read_lock_wait_ns: u64,
@@ -448,8 +437,6 @@ pub struct Maintenance {
     pub record_cache_hits: u64,
     /// Record cache lookups that missed.
     pub record_cache_misses: u64,
-    /// Bytes charged to the record cache.
-    pub record_cache_bytes: usize,
 }
 /// Read counters without acquiring the engine state lock.
 pub fn maintenance(engine: &Engine) -> Maintenance {
@@ -468,7 +455,6 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
         write_locks: p.write_locks.load(Relaxed),
         write_lock_wait_ns: p.write_lock_wait_ns.load(Relaxed),
         read_locks: p.read_locks(),
-        catalog_read_locks: p.catalog_read_locks.load(Relaxed),
         read_lock_wait_ns: p.read_lock_wait_ns.load(Relaxed),
         write_groups: p.write_groups.load(Relaxed),
         grouped_writes: p.grouped_writes.load(Relaxed),
@@ -477,7 +463,6 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
         dictionary_adoptions: p.dictionary_adoptions.load(Relaxed),
         record_cache_hits: hits,
         record_cache_misses: misses,
-        record_cache_bytes: records.map_or(0, |records| records.charged()),
     }
 }
 
@@ -497,25 +482,12 @@ pub fn take_peak_build_workspace(engine: &Engine) -> usize {
     engine.core.chunks.ledger().take_workspace_peak()
 }
 
-/// Maximum number of waiting rows across keyspaces.
-pub fn max_waiting_rows(engine: &Engine) -> usize {
-    engine
-        .core
-        .waves
-        .pictures()
-        .values()
-        .map(|p| p.waiting_rows())
-        .max()
-        .unwrap_or(0)
-}
-
 /// Drains the pool and advances final fold deadlines once. Returns whether
 /// the advance published work. The pool uses its own workspaces and
 /// respects the memory limit.
 ///
 /// # Errors
-/// [`ErrorKind::Corruption`](crate::ErrorKind::Corruption) for a read
-/// failure.
+/// As for [`EngineDiagnostics::wait_for_compaction`].
 ///
 /// # Panics
 /// Panics if the state lock is poisoned or a synchronous builder panics.
@@ -537,7 +509,7 @@ mod streaming_tests {
     #[test]
     fn point_filter_probes_exclude_range_and_sequence_pruning() {
         let engine = Engine::in_memory(Options::default()).unwrap();
-        let ks = engine.test_keyspace();
+        let ks = engine.ks();
         for value in [b"old", b"new"] {
             ks.put(b"a", value).unwrap();
             ks.put(b"z", value).unwrap();
@@ -565,7 +537,7 @@ mod streaming_tests {
     #[test]
     fn streaming_shape_reports_key_overlap_not_flush_count() {
         let engine = Engine::in_memory(Options::default()).unwrap();
-        let ks = engine.test_keyspace();
+        let ks = engine.ks();
         for key in [b"a", b"m", b"z"] {
             ks.put(key, b"value").unwrap();
             engine.flush().unwrap();
@@ -579,7 +551,7 @@ mod streaming_tests {
     #[test]
     fn block_observer_tracks_a_packed_run_without_filter_probes() {
         let engine = Engine::in_memory(Options::default()).unwrap();
-        let ks = engine.test_keyspace();
+        let ks = engine.ks();
         for i in 0..2_000u32 {
             let k = (i * 2).to_be_bytes();
             ks.put(&k, b"value payload for compression test").unwrap();
@@ -684,27 +656,6 @@ pub fn directory_generations(engine: &Engine) -> Vec<(u32, u64)> {
             )
         })
         .collect()
-}
-
-/// The record cache's actual randomized hash of a stored key, for policy replay.
-/// Returns `None` when the record cache is disabled.
-pub fn record_hash(engine: &Engine, keyspace: u32, key: &[u8]) -> Option<u64> {
-    let mut stored = super::KeyPrefix::new(keyspace).as_bytes().to_vec();
-    stored.extend_from_slice(key);
-    engine.core.records.as_ref().map(|r| r.hash(&stored))
-}
-
-/// Empties the block cache, if enabled, so that a replay starts cold.
-pub fn clear_block_cache(engine: &Engine) {
-    if let Some(blocks) = &engine.core.blocks {
-        blocks.shed(usize::MAX);
-    }
-}
-
-/// Returns and resets `(prefix_hashes, records_visited)` computed while
-/// building runs (excluding checkpoint validation).
-pub fn take_prefix_hashes_built() -> (u64, u64) {
-    crate::run::take_prefix_hashes_built()
 }
 
 #[cfg(test)]

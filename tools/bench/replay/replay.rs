@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use super::frames;
 use hdrhistogram::Histogram;
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
@@ -7,12 +8,17 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Barrier, mpsc};
 use std::time::{Duration, Instant};
 use tessera::diagnostics::{self, EngineDiagnostics, ReaderDiagnostics};
-use tessera::{Compression, Engine, Options, PartitionKey};
+use tessera::{Engine, Options, PartitionKey};
 
 const GET_SAMPLE_CAP: usize = 100_000;
 const SCAN_SAMPLE_CAP: usize = 20_000;
 const GET_CHECK_CAP: usize = 10_000;
 const SCAN_CHECK_CAP: usize = 2_000;
+const COUNTED_READS: usize = 20_000;
+/// Raw bytes of whole runs to copy out for the frame split, and of the
+/// frames to split.
+const SEGMENT_BYTES: usize = 3 << 29;
+const SPLIT_BYTES: usize = 256 << 20;
 const READ_WINDOW: Duration = Duration::from_secs(2);
 const SAMPLE_SEED: u64 = 0x8267_6f6e_6f67_6f01;
 
@@ -190,8 +196,48 @@ fn rss() -> u64 {
         * 1024
 }
 
-/// Process CPU time (user + sys) in seconds from `ps -o time=`.
+// /proc/PID/stat fields 14 and 15 follow the state and ten more fields.
+// The parenthesized command can itself contain spaces and parentheses.
+#[cfg(target_os = "linux")]
+fn proc_seconds(stat: &str, hz: u64) -> Option<f64> {
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let user = fields.nth(11)?.parse::<u64>().ok()?;
+    let sys = fields.next()?.parse::<u64>().ok()?;
+    Some((user + sys) as f64 / hz as f64)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn both_cpu_times_keep_fractional_seconds() {
+    let stat = "123 (a ) b) R 1 2 3 4 5 6 7 8 9 10 22 3 100 98";
+    assert_eq!(proc_seconds(stat, 100), Some(0.25));
+    assert_eq!(proc_seconds(stat, 250), Some(0.1));
+}
+
+/// Process CPU time in seconds. Linux ps truncates to whole seconds.
 fn cpu_seconds() -> f64 {
+    #[cfg(target_os = "linux")]
+    {
+        static HZ: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let hz = HZ.get_or_init(|| {
+            let out = std::process::Command::new("getconf")
+                .arg("CLK_TCK")
+                .output()
+                .ok()?;
+            std::str::from_utf8(&out.stdout)
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+                .filter(|&n| n > 0)
+        });
+        if let Some(hz) = hz
+            && let Ok(stat) = std::fs::read_to_string("/proc/self/stat")
+            && let Some(seconds) = proc_seconds(&stat, *hz)
+        {
+            return seconds;
+        }
+    }
     let out = std::process::Command::new("ps")
         .args(["-o", "time=", "-p", &std::process::id().to_string()])
         .output()
@@ -236,31 +282,6 @@ fn phys_footprint_bytes() -> Option<u64> {
     None
 }
 
-/// With `TESSERA_BENCH_REPLAY_VMMAP` set on macOS, prints the process's
-/// `vmmap --summary` (malloc zones) and `footprint -f bytes` (physical
-/// footprint by category, exact), each line prefixed with `vmmap,<point>,`
-/// or `footprint,<point>,`.
-fn vmmap(point: &str) {
-    if std::env::var_os("TESSERA_BENCH_REPLAY_VMMAP").is_none() {
-        return;
-    }
-    let out = std::process::Command::new("vmmap")
-        .args(["--summary", &std::process::id().to_string()])
-        .output()
-        .expect("vmmap");
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        println!("vmmap,{point},{line}");
-    }
-    // The same footprint in exact bytes, per memory category.
-    let out = std::process::Command::new("footprint")
-        .args(["-f", "bytes", "-p", &std::process::id().to_string()])
-        .output()
-        .expect("footprint");
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        println!("footprint,{point},{line}");
-    }
-}
-
 #[repr(align(128))]
 struct Progress(AtomicU64);
 fn metric(name: &str, value: impl std::fmt::Display) {
@@ -269,7 +290,7 @@ fn metric(name: &str, value: impl std::fmt::Display) {
 
 // Take these samples with the replay writers stopped. The background worker
 // may still publish between samples at the end of the write window.
-fn cut(engine: &Engine, phase: &str) {
+fn cut(engine: &Engine, phase: &str) -> bool {
     let stats = engine.engine_stats();
     let status = engine.background_status();
     let build = stats.build;
@@ -287,25 +308,46 @@ fn cut(engine: &Engine, phase: &str) {
     report("encoded_raw_bytes", build.raw_bytes_compressed);
     report("encoded_frame_bytes", build.bytes_compressed);
     report("reused_frame_bytes", build.bytes_reused);
+    report("memtable", stats.memtable_bytes as u64);
+    report("charged", stats.used as u64);
+    for (i, l) in diagnostics::stripes(engine).iter().enumerate() {
+        println!("phase_stripe,{phase},{i},{}", stripe_row(l));
+    }
     let pending = diagnostics::pending_folds(engine);
     let drained =
         status.running && !status.busy && stats.frozen_tables == 0 && stats.waiting_files == 0;
     report("pending_folds", pending);
     report("drained", u64::from(drained));
-    report(
-        "tidy",
-        u64::from(drained && stats.max_stripes <= 1 && pending == 0),
-    );
+    let tidy = drained && stats.max_stripes <= 1 && pending == 0;
+    report("tidy", u64::from(tidy));
+    tidy
+}
+
+fn stripe_row(l: &diagnostics::StripeMemory) -> String {
+    let filters = l.filters + l.prefix_filters;
+    [
+        l.runs,
+        l.records,
+        l.raw,
+        l.frames,
+        l.dictionaries,
+        l.index,
+        filters,
+        l.footer,
+        l.physical,
+        l.blocks,
+    ]
+    .map(|n| n.to_string())
+    .join(",")
 }
 
 pub fn run() {
     let args: Vec<_> = std::env::args().collect();
-    if args.get(1).is_some_and(|a| a == "delete-probe") {
-        delete_probe();
-        return;
-    }
-    // Prepared raw path, writers, limit bytes (0=off), scale, oracle, rule, names...
-    let data = std::fs::read(&args[1]).unwrap();
+    let mut data = vec![0; args[1].parse().unwrap()];
+    let mut input = std::io::stdin().lock();
+    input.read_exact(&mut data).expect("truncated oplog");
+    assert_eq!(input.read(&mut [0]).unwrap(), 0, "oplog grew");
+    drop(input);
     let threads: usize = args[2].parse().unwrap();
     assert!(threads > 0);
     let limit: usize = args[3].parse().unwrap();
@@ -340,7 +382,6 @@ pub fn run() {
     let base_rss = rss();
     let base_footprint = phys_footprint_bytes();
     let base_cpu = cpu_seconds();
-    vmmap("base");
     let mut options = Options::default();
     options.memory_limit = (limit > 0).then_some(limit);
     options.partition_key = rule;
@@ -528,7 +569,12 @@ pub fn run() {
             }
             last = Some(signature);
         }
-        cut(&engine, "settled");
+        let tidy = cut(&engine, "settled");
+        if !tidy && std::env::var_os("TESSERA_BENCH_REPLAY_TIDY").is_some() {
+            while diagnostics::advance_folds(engine).unwrap() {}
+            engine.wait_for_compaction().unwrap();
+            cut(&engine, "tidied");
+        }
         metric("settle_stable", u8::from(stable));
         metric("settled_cpu_s", (cpu_seconds() - base_cpu).max(0.0));
         let compacted = engine.background_status().input_bytes;
@@ -586,6 +632,9 @@ pub fn run() {
     footprint(&engine, &spaces, base_rss, base_footprint);
     for error in &errors {
         println!("error,{error}");
+    }
+    if let Ok(folder) = std::env::var("TESSERA_BENCH_REPLAY_DUMP") {
+        dump(&engine, &spaces, &folder);
     }
     if check && errors.is_empty() {
         let mut reader = engine.reader();
@@ -809,7 +858,6 @@ fn footprint(
         metric("footprint", now_fp.saturating_sub(base_fp));
         metric("total_ram_bytes", now_fp.saturating_sub(base_fp));
     }
-    vmmap("settled");
     let s = engine.engine_stats();
     for (name, value) in [
         ("held", s.held_bytes),
@@ -837,21 +885,14 @@ fn footprint(
         "stripe,index,runs,records,raw,frames,dictionaries,index_bytes,filters,footer,physical,blocks"
     );
     for (i, l) in diagnostics::stripes(engine).iter().enumerate() {
-        println!(
-            "stripe,{i},{},{},{},{},{},{},{},{},{},{}",
-            l.runs,
-            l.records,
-            l.raw,
-            l.frames,
-            l.dictionaries,
-            l.index,
-            l.filters,
-            l.footer,
-            l.physical,
-            l.blocks
-        );
+        println!("stripe,{i},{}", stripe_row(l));
     }
-    let do_reads = std::env::var_os("TESSERA_BENCH_REPLAY_READS").is_some();
+    if std::env::var_os("TESSERA_BENCH_REPLAY_SPLIT").is_some() {
+        split_frames(engine, spaces);
+    }
+    let timed = std::env::var_os("TESSERA_BENCH_REPLAY_READS").is_some();
+    let counted = std::env::var_os("TESSERA_BENCH_REPLAY_COUNTS").is_some();
+    let do_reads = timed || counted;
     let scan_spec = if do_reads { ScanSpec::from_env() } else { None };
     let mut get_rng = SplitMix64(SAMPLE_SEED);
     let mut get_seen = 0u64;
@@ -869,6 +910,7 @@ fn footprint(
     {
         let mut reader = engine.reader();
         for (ks_idx, ks) in spaces.iter().enumerate() {
+            let before = (keys, key_bytes, value_bytes);
             last_prefix.clear();
             let mut scan = reader.prefix(ks, b"");
             while let Some((k, v)) = scan.next().unwrap() {
@@ -904,6 +946,12 @@ fn footprint(
                     }
                 }
             }
+            println!(
+                "space,{ks_idx},{},{},{}",
+                keys - before.0,
+                key_bytes - before.1,
+                value_bytes - before.2
+            );
         }
     }
     metric("live_keys", keys);
@@ -934,19 +982,27 @@ fn footprint(
             metric("get_check_value_bytes", vbytes_sum);
         }
 
-        if !get_sample.is_empty() {
+        if counted {
+            count_reads(engine, spaces, &get_sample);
+        }
+
+        if timed && !get_sample.is_empty() {
             run_get_phase(engine, spaces, &get_sample, 1, "get_1t");
             if std::env::var_os("TESSERA_BENCH_REPLAY_SHORT_SCANS").is_none() {
                 run_get_phase(engine, spaces, &get_sample, 4, "get_4t");
             }
         }
 
-        if std::env::var_os("TESSERA_BENCH_REPLAY_SHORT_SCANS").is_some() && !get_sample.is_empty()
+        if timed
+            && std::env::var_os("TESSERA_BENCH_REPLAY_SHORT_SCANS").is_some()
+            && !get_sample.is_empty()
         {
             run_scan_phase(engine, spaces, &get_sample, 1, "short_scan_1t", true);
         }
 
-        if !scan_sample.is_empty() && std::env::var_os("TESSERA_BENCH_REPLAY_SHORT_SCANS").is_none()
+        if timed
+            && !scan_sample.is_empty()
+            && std::env::var_os("TESSERA_BENCH_REPLAY_SHORT_SCANS").is_none()
         {
             {
                 let mut reader = engine.reader();
@@ -966,7 +1022,10 @@ fn footprint(
             run_scan_phase(engine, spaces, &scan_sample, 4, "scan_4t", false);
         }
 
-        if std::env::var_os("TESSERA_BENCH_REPLAY_STEADY").is_some() && !get_sample.is_empty() {
+        if timed
+            && std::env::var_os("TESSERA_BENCH_REPLAY_STEADY").is_some()
+            && !get_sample.is_empty()
+        {
             steady_reads(engine, spaces, &get_sample);
         }
 
@@ -984,33 +1043,200 @@ fn footprint(
     }
 }
 
-fn delete_probe() {
-    let mut options = Options::default();
-    options.memory_limit = Some(2 << 20);
-    options.compression = Compression::Uncompressed;
-    let engine = Engine::in_memory(options).unwrap();
-    let ks = engine.keyspace("probe").unwrap();
-    let value = vec![42; 64 << 10];
-    for key in 0..10000u64 {
-        if let Err(error) = ks.put(&key.to_be_bytes(), &value) {
-            println!("probe,put_error,{:?}", error.kind());
-            metric("probe_charged", engine.engine_stats().used);
-            println!(
-                "probe,delete,{:?}",
-                ks.delete(&0u64.to_be_bytes()).map_err(|e| e.kind())
-            );
-            metric(
-                "probe_key_present",
-                u8::from(
-                    engine
-                        .reader()
-                        .get(&ks, &0u64.to_be_bytes())
-                        .unwrap()
-                        .is_some(),
-                ),
-            );
-            return;
+/// One pass over the sample: blocks and decoded bytes per hit and per scan
+/// of ten records, without a clock.
+fn count_reads(engine: &Engine, spaces: &[tessera::Keyspace], sample: &[(u8, Vec<u8>)]) {
+    println!("counted,kind,space,ops,records,record_bytes,blocks,values_loaded,decoded");
+    for scan in [false, true] {
+        let mut totals = vec![[0u64; 6]; spaces.len()];
+        let mut reader = engine.reader();
+        for (id, key) in sample.iter().take(COUNTED_READS) {
+            let space = &spaces[usize::from(*id)];
+            let before = reader.counters();
+            let (mut records, mut bytes) = (0, 0);
+            if scan {
+                let mut range = reader.range(space, key.as_slice()..);
+                while records < 10
+                    && let Some((k, v)) = range.next().unwrap()
+                {
+                    records += 1;
+                    bytes += (k.len() + v.len()) as u64;
+                }
+            } else {
+                let value = reader.get(space, key).unwrap().expect("live key");
+                records = 1;
+                bytes = (key.len() + value.len()) as u64;
+            }
+            let after = reader.counters();
+            let work = [
+                1,
+                records,
+                bytes,
+                after.blocks_loaded - before.blocks_loaded,
+                after.values_loaded - before.values_loaded,
+                after.decoded_bytes - before.decoded_bytes,
+            ];
+            for (total, n) in totals[usize::from(*id)].iter_mut().zip(work) {
+                *total += n;
+            }
+        }
+        let kind = if scan { "scan10" } else { "get" };
+        for (id, t) in totals.iter().enumerate().filter(|(_, t)| t[0] > 0) {
+            println!("counted,{kind},{id},{}", t.map(|n| n.to_string()).join(","));
         }
     }
-    panic!("probe failed to reach limit");
+}
+
+/// The first key of a decoded run block.
+fn first_key(block: &[u8]) -> &[u8] {
+    let number = |at: usize| u32::from_le_bytes(block[at..at + 4].try_into().unwrap()) as usize;
+    let ends = frames::parts(block);
+    if block[0] & 16 != 0 {
+        return &block[16..16 + number(5)];
+    }
+    // The first record shares nothing, so its lengths start with a zero.
+    let lengths = &block[ends[0]..ends[1]];
+    let mut len = usize::from(lengths[1] & 127);
+    if block[0] & 4 != 0 {
+        len = usize::from(lengths[1]);
+    } else {
+        for (i, &byte) in lengths[1..].iter().enumerate() {
+            if i > 0 {
+                len |= usize::from(byte & 127) << (7 * i);
+            }
+            if byte < 128 {
+                break;
+            }
+        }
+    }
+    &block[ends[1]..ends[1] + len]
+}
+
+/// Splits sampled frames of the oldest stripe by keyspace and block part.
+fn split_frames(engine: &Engine, spaces: &[tessera::Keyspace]) {
+    let raw = diagnostics::bottom_raw(engine);
+    let every = raw.div_ceil(SEGMENT_BYTES).max(1);
+    let segments = diagnostics::bottom_segments(engine, every);
+    let sampled: usize = segments.iter().flat_map(|s| &s.blocks).map(Vec::len).sum();
+    let step = sampled.div_ceil(SPLIT_BYTES).max(1);
+    metric("split_every_run", every);
+    metric("split_every_frame", step);
+    let mut reader = engine.reader();
+    let owners: Vec<_> = segments
+        .iter()
+        .map(|segment| {
+            (0..spaces.len())
+                .find(|&id| {
+                    let mut blocks = segment.blocks.iter().take(8);
+                    blocks.all(|b| reader.get(&spaces[id], first_key(b)).unwrap().is_some())
+                })
+                .expect("a keyspace holding the run's keys")
+        })
+        .collect();
+    println!(
+        "frames,space,runs,dictionary,frames,split_frames,records,raw,stored,header_bytes,\
+         huffman_repeated,huffman_fresh,sequence_tables_repeated,sequence_tables_fresh"
+    );
+    println!(
+        "part,space,name,raw,literals,literal_bytes,near_copies,far_copies,near_copied,\
+         far_copied,near_copy_bytes,far_copy_bytes,huffman_bytes,fse_bytes"
+    );
+    for id in 0..spaces.len() {
+        let owned = || {
+            let pairs = segments.iter().zip(&owners);
+            pairs.filter(|&(_, &owner)| owner == id).map(|(s, _)| s)
+        };
+        let split = frames::split(owned(), step);
+        println!(
+            "frames,{id},{},{},{},{},{},{},{},{:.1},{},{},{},{}",
+            owned().count(),
+            owned().map(|s| s.dictionary.len()).max().unwrap_or(0),
+            split.frames,
+            split.split_frames,
+            split.records,
+            split.raw,
+            split.stored,
+            split.header_bits / 8.0,
+            split.literal_sections[0],
+            split.literal_sections[1],
+            split.sequence_tables[0],
+            split.sequence_tables[1],
+        );
+        for (name, [frames, records, raw, stored, after_4]) in
+            frames::CLASSES.iter().zip(split.classes)
+        {
+            println!("class,{id},{name},{frames},{records},{raw},{stored},{after_4}");
+        }
+        for (name, p) in frames::PARTS.iter().zip(&split.parts) {
+            println!(
+                "part,{id},{name},{},{},{:.1},{},{},{},{},{:.1},{:.1},{:.1},{:.1}",
+                p.raw,
+                p.literals,
+                p.literal_bits as f64 / 8.0,
+                p.copies[0],
+                p.copies[1],
+                p.copied[0],
+                p.copied[1],
+                p.copy_bits[0] as f64 / 8.0,
+                p.copy_bits[1] as f64 / 8.0,
+                p.huffman_bits / 8.0,
+                p.fse_bits / 8.0,
+            );
+        }
+    }
+}
+
+/// Writes each keyspace's live records in key order as separate streams:
+/// values, keys, front-coded keys, all lengths, and fixed-width values by
+/// byte position.
+fn dump(engine: &Engine, spaces: &[tessera::Keyspace], folder: &str) {
+    use std::io::Write;
+    fn length(out: &mut impl Write, mut n: usize) {
+        while n >= 128 {
+            out.write_all(&[n as u8 | 128]).unwrap();
+            n >>= 7;
+        }
+        out.write_all(&[n as u8]).unwrap();
+    }
+    let mut reader = engine.reader();
+    for (id, space) in spaces.iter().enumerate() {
+        let create = |name: &str| {
+            let path = std::path::Path::new(folder).join(format!("{id}.{name}"));
+            std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path).unwrap())
+        };
+        let mut keys = create("keys");
+        let mut values = create("values");
+        let mut key_lengths = create("key_lengths");
+        let mut value_lengths = create("value_lengths");
+        let mut shared = create("shared");
+        let mut suffixes = create("suffixes");
+        let mut fixed = Some(Vec::new());
+        let mut width = None;
+        let mut last = Vec::new();
+        let mut scan = reader.prefix(space, b"");
+        while let Some((k, v)) = scan.next().unwrap() {
+            let common = last.iter().zip(k).take_while(|(a, b)| a == b).count();
+            length(&mut shared, common);
+            suffixes.write_all(&k[common..]).unwrap();
+            length(&mut key_lengths, k.len());
+            length(&mut value_lengths, v.len());
+            keys.write_all(k).unwrap();
+            values.write_all(v).unwrap();
+            last.clear();
+            last.extend_from_slice(k);
+            if *width.get_or_insert(v.len()) != v.len() || !(2..=64).contains(&v.len()) {
+                fixed = None;
+            }
+            if let Some(fixed) = &mut fixed {
+                fixed.extend_from_slice(v);
+            }
+        }
+        if let (Some(fixed), Some(width)) = (fixed, width) {
+            let mut planes = create("planes");
+            for at in 0..width {
+                let plane: Vec<u8> = fixed.iter().skip(at).step_by(width).copied().collect();
+                planes.write_all(&plane).unwrap();
+            }
+        }
+    }
 }

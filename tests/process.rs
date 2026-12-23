@@ -9,12 +9,17 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
 
+#[allow(dead_code)]
+#[path = "../src/test_support.rs"]
+mod test_support;
+
 use tessera::{Engine, ErrorKind, Options};
+use test_support::Scratch;
 
 fn options() -> Options {
     Options::default()
@@ -31,23 +36,6 @@ fn one_at_a_time() -> MutexGuard<'static, ()> {
 }
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &str) -> Self {
-        let path =
-            std::env::temp_dir().join(format!("tessera-process-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        Self(path)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn contents(engine: &Engine) -> Model {
     let ks = engine.keyspace("test").unwrap();

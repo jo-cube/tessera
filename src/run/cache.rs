@@ -1,13 +1,8 @@
-//! The block cache: decoded blocks shared by every reader of an engine, so
-//! that a block one thread decompressed serves point lookups on the others.
-//! See `ARCHITECTURE.md`, "Block cache".
-//!
-//! An entry is keyed by its run backing's never-reused identity and block
-//! index, so it is a pure function of its key and never goes stale; entries
-//! leave after their backing is finally dropped. A block enters
-//! on its second request, and eviction is CLOCK: a hit marks an entry, and
-//! the hand evicts the first unmarked entry it meets, unmarking those it
-//! passes. Decompression and copying happen outside the shard locks.
+//! Shared decoded blocks for point lookups. The immutable backing identity
+//! and block index identify an entry. A remembered probe can admit a later
+//! request if the block fits and the ledger allows it. CLOCK eviction marks
+//! hits, clears marks on a sweep and chooses an unmarked entry.
+//! Decompression and copying happen outside the shard locks.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
@@ -321,20 +316,14 @@ impl BlockCache {
             shard.charged += bytes;
             shard.charge_in_ledger();
         }
-        let word = (hash as usize) & (shard.doorkeeper.len() - 1);
+        // Bit zero is always set to distinguish a hash from an empty word.
+        let word = ((hash >> 1) as usize) & (shard.doorkeeper.len() - 1);
         if std::mem::replace(&mut shard.doorkeeper[word], hash) == hash {
             shard.doorkeeper[word] = 0;
             Probe::Admit
         } else {
             Probe::Miss
         }
-    }
-
-    /// Admits `bytes`, the decoded block `block` of backing `cache_id`, after
-    /// a [`Probe::Admit`], evicting as needed.
-    #[cfg(test)]
-    pub(crate) fn admit(&self, cache_id: u64, block: usize, bytes: &[u8]) {
-        self.insert(cache_id, block, bytes, None);
     }
 
     pub(super) fn admit_run(
@@ -431,26 +420,6 @@ impl BlockCache {
                 .sum::<usize>()
     }
 
-    #[cfg(test)]
-    pub(crate) fn retirement_queue_available(&self) -> bool {
-        self.retired.0.try_lock().is_ok()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn retirement_queued(&self, cache_id: u64) -> bool {
-        self.retired
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(id, _)| *id == cache_id)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn on_drain(&self, hook: impl FnOnce() + Send + 'static) {
-        *self.drain_hook.lock().unwrap() = Some(Box::new(hook));
-    }
-
     /// Removal visits only the retired run's words and resident blocks.
     /// Return released ledger bytes and work units (words + set bits).
     pub(crate) fn drain_retired(&self) -> (usize, usize) {
@@ -507,33 +476,6 @@ impl BlockCache {
                     bytes: sum.bytes + shard.charge.bytes(),
                 }
             })
-    }
-
-    /// Decoded bytes held, without overheads.
-    #[cfg(test)]
-    pub(crate) fn held_blocks(&self) -> usize {
-        self.held_blocks_for(|_| true)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn held_blocks_for(&self, include: impl Fn(u64) -> bool) -> usize {
-        self.shards
-            .iter()
-            .map(|shard| {
-                let shard = lock(&shard.0);
-                shard
-                    .entries
-                    .iter()
-                    .filter(|e| include(e.key.0))
-                    .map(|e| e.block.len())
-                    .sum::<usize>()
-            })
-            .sum()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn shard_count(&self) -> usize {
-        self.shards.len()
     }
 }
 
@@ -600,10 +542,70 @@ impl Shard {
 mod tests {
     use super::*;
 
+    impl BlockCache {
+        /// Admits `bytes`, the decoded block `block` of backing `cache_id`, after
+        /// a [`Probe::Admit`], evicting as needed.
+        pub(crate) fn admit(&self, cache_id: u64, block: usize, bytes: &[u8]) {
+            self.insert(cache_id, block, bytes, None);
+        }
+
+        pub(crate) fn retirement_queue_available(&self) -> bool {
+            self.retired.0.try_lock().is_ok()
+        }
+
+        pub(crate) fn retirement_queued(&self, cache_id: u64) -> bool {
+            self.retired
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, _)| *id == cache_id)
+        }
+
+        pub(crate) fn on_drain(&self, hook: impl FnOnce() + Send + 'static) {
+            *self.drain_hook.lock().unwrap() = Some(Box::new(hook));
+        }
+
+        /// Decoded bytes held, without overheads.
+        pub(crate) fn held_blocks(&self) -> usize {
+            self.held_blocks_for(|_| true)
+        }
+
+        pub(crate) fn held_blocks_for(&self, include: impl Fn(u64) -> bool) -> usize {
+            self.shards
+                .iter()
+                .map(|shard| {
+                    let shard = lock(&shard.0);
+                    shard
+                        .entries
+                        .iter()
+                        .filter(|e| include(e.key.0))
+                        .map(|e| e.block.len())
+                        .sum::<usize>()
+                })
+                .sum()
+        }
+
+        pub(crate) fn shard_count(&self) -> usize {
+            self.shards.len()
+        }
+    }
+
     fn cache(bytes: usize, shards: usize) -> (Arc<Ledger>, BlockCache) {
         let ledger = Ledger::new();
         let cache = BlockCache::with_shards(bytes, shards, &ledger);
         (ledger, cache)
+    }
+
+    #[test]
+    fn first_misses_can_fill_every_doorkeeper_word() {
+        let (_, cache) = cache(64 << 10, 1);
+        for block in 0..4096 {
+            assert!(matches!(cache.get(1, block), Probe::Miss));
+        }
+        let shard = lock(&cache.shards[0].0);
+        assert_eq!(shard.doorkeeper.len(), MIN_DOORKEEPER_WORDS);
+        assert!(shard.doorkeeper.iter().all(|&hash| hash != 0));
     }
 
     #[test]

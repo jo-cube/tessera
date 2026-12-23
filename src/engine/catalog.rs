@@ -12,7 +12,7 @@
 //! lock. Release replaced pictures and finished jobs after unlocking.
 
 use super::pages::{Entry, Pages};
-use super::planner::{Id, Kind, Piece, SpaceId};
+use super::planner::{Id, Kind, Piece, Plan, Planner, SpaceId};
 use crate::chunk::ChunkPool;
 use crate::ledger::{Account, Charge, Ledger};
 use crate::run::{
@@ -28,10 +28,12 @@ mod cuts;
 mod persist;
 pub(super) use persist::Runs;
 pub(super) mod read;
+mod sampling;
+pub(super) use sampling::Holding;
 #[cfg(test)]
 mod tests;
 
-type Packed = Run<Vec<u8>>;
+type Packed = Run;
 
 #[derive(Clone)]
 pub(super) enum Data {
@@ -171,27 +173,33 @@ impl Batch {
         let mut records = 0;
         let above = matches!(self.0.first().unwrap().data, Data::Packed(_));
         let mut report = super::FlushReport::default();
-        let mut waiting = waiting::Memory::default();
+        let mut waiting = crate::COUNT_WORK.then(waiting::Memory::default);
         for file in self.0.iter() {
-            report.runs += 1;
             match &file.data {
                 Data::Waiting(keys) => {
                     size += keys.weight;
                     waiting_cost += keys.waiting_cost();
                     records += keys.n as u64;
-                    keys.measure(&mut waiting);
+                    if let Some(memory) = &mut waiting {
+                        keys.measure(memory);
+                    }
                 }
                 Data::Packed(run) => {
                     size += run.logical_len() as u64;
-                    report.run_bytes += run.stored_len();
-                    report.held_bytes += run.held_bytes();
-                    report.filter_build_bytes =
-                        report.filter_build_bytes.max(run.filter_build_bytes());
+                    if crate::COUNT_WORK {
+                        report.run_bytes += run.stored_len();
+                        report.held_bytes += run.held_bytes();
+                        report.filter_build_bytes =
+                            report.filter_build_bytes.max(run.filter_build_bytes());
+                    }
                 }
             }
         }
-        report.run_bytes += waiting.index + waiting.encoded + waiting.frames;
-        report.held_bytes += waiting.held;
+        if let Some(memory) = waiting {
+            report.runs = self.0.len();
+            report.run_bytes += memory.index + memory.encoded + memory.frames;
+            report.held_bytes += memory.held;
+        }
         (
             super::planner::Flushed {
                 space,
@@ -210,28 +218,29 @@ impl Batch {
         let ledger = files[0]._charge.ledger().clone();
         Self(Pages::from_iter_in(files, Some(&ledger)))
     }
-    #[cfg(test)]
-    pub(super) fn waiting(pool: &ChunkPool, files: Vec<Stream>) -> Self {
-        assert!(files.iter().all(|f| f.n > 0));
-        Self::from_data(pool, files.into_iter().map(Data::Waiting))
-    }
-    #[cfg(test)]
-    pub(super) fn packed(pool: &ChunkPool, files: Vec<Packed>) -> Self {
-        assert!(files.iter().all(|f| f.key_range().is_some()));
-        Self::from_data(pool, files.into_iter().map(Data::Packed))
-    }
     pub(super) fn from_data(pool: &ChunkPool, files: impl Iterator<Item = Data>) -> Self {
         Self::new(files.map(|data| File::new(pool.ledger(), data)).collect())
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Form {
+pub(super) enum Form {
     Waiting,
     // A gather may finish ahead of an older part. It becomes eligible
     // for extensions and folds only when the older part is packed too.
     Gathered,
     Stripe,
+}
+
+impl Form {
+    fn output(kind: Kind) -> Self {
+        match kind {
+            Kind::Merge => Self::Waiting,
+            Kind::Gather => Self::Gathered,
+            Kind::Fold => Self::Stripe,
+            Kind::Flush => unreachable!("flush has no job output"),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -244,7 +253,83 @@ pub(super) struct Row {
     start: usize,
 }
 
+/// A deletion can disappear only when no older value can resurface.
+/// Flushes must include earlier cohorts still waiting to publish.
+pub(super) enum Coverage<'a> {
+    Flush {
+        first: &'a [u8],
+        high: Option<&'a [u8]>,
+    },
+    Job {
+        kind: Kind,
+        older: &'a [Row],
+        owned: &'a [Row],
+    },
+}
+
+impl Coverage<'_> {
+    pub(super) fn may_forget(self) -> bool {
+        match self {
+            Self::Flush { first, high } => high.is_none_or(|h| first > h),
+            Self::Job {
+                kind: Kind::Fold,
+                older,
+                ..
+            } => older.is_empty(),
+            Self::Job {
+                kind: Kind::Gather,
+                older,
+                owned,
+            } => {
+                if older.is_empty() {
+                    return true;
+                }
+                // Only ordered extensions can arrive below a bottom gather.
+                // They must clear the inputs and any partial output.
+                let high = owned
+                    .iter()
+                    .filter_map(|r| r.files.last().map(File::max_key))
+                    .max();
+                older.iter().all(|r| {
+                    r.form == Form::Stripe
+                        && r.files
+                            .first()
+                            .is_none_or(|f| high.is_none_or(|h| f.bounds().0 > h))
+                })
+            }
+            // Key merges always carry the winning marker forward.
+            Self::Job { .. } => false,
+        }
+    }
+}
+
+impl Plan {
+    fn valid_bottom(&self, older: &[Row], owned: &[Row]) -> bool {
+        if !self.bottom {
+            // Only the final pass can fold a single stripe. It rewrites
+            // slices so they never count the whole file a second time.
+            return self.kind != Kind::Fold || self.inputs.len() > 1;
+        }
+        Coverage::Job {
+            kind: self.kind,
+            older,
+            owned,
+        }
+        .may_forget()
+    }
+}
+
 impl Row {
+    fn find(rows: &[Self], ids: &[Id]) -> Option<usize> {
+        let first = *ids.first()?;
+        let at = rows.iter().position(|r| r.id == first)?;
+        rows.get(at..at + ids.len())?
+            .iter()
+            .map(|r| r.id)
+            .eq(ids.iter().copied())
+            .then_some(at)
+    }
+
     /// The first file that can contain this or a later probe.
     pub(super) fn at_or_after(&self, key: &[u8]) -> Option<&Held> {
         self.files
@@ -254,9 +339,6 @@ impl Row {
 
     /// Positions of the files that reach into a span.
     fn touched(&self, span: Span<'_>) -> Range<usize> {
-        if span.hi.is_some_and(|hi| hi <= span.lo) {
-            return 0..0;
-        }
         let start = self.files.partition_point(|f| f.bounds().1 < span.lo);
         let end = span.hi.map_or(self.files.len(), |hi| {
             self.files.partition_point(|f| f.bounds().0 < hi)
@@ -267,23 +349,20 @@ impl Row {
     /// Takes a span out, given the keys next to it.
     fn clear(&mut self, span: Span<'_>, edges: &Edges) {
         let touched = self.touched(span);
-        let mut kept = Vec::with_capacity(2);
-        if let Some(file) = self
-            .files
-            .get(touched.start)
-            .filter(|_| !touched.is_empty())
-            && file.bounds().0 < span.lo
-        {
-            kept.push(file.below(edges.below.as_ref().expect(CROSSED)));
+        if touched.is_empty() {
+            return;
         }
-        if let Some(file) = touched.end.checked_sub(1).and_then(|i| self.files.get(i))
-            && span.hi.is_some_and(|hi| file.bounds().1 >= hi)
-        {
-            kept.push(file.above(edges.above.as_ref().expect(CROSSED)));
-        }
+        let first = &self.files[touched.start];
+        let last = &self.files[touched.end - 1];
+        let below =
+            (first.bounds().0 < span.lo).then(|| first.below(edges.below.as_ref().expect(CROSSED)));
+        let above = span
+            .hi
+            .is_some_and(|hi| last.bounds().1 >= hi)
+            .then(|| last.above(edges.above.as_ref().expect(CROSSED)));
         // Change entries in place first. Most intervals change one.
         let mut at = touched.start;
-        let mut kept = kept.into_iter();
+        let mut kept = below.into_iter().chain(above);
         for _ in touched {
             if let Some(file) = kept.next() {
                 self.files.set(at, file);
@@ -508,258 +587,18 @@ impl Picture {
         (files.len(), stored, logical)
     }
 
-    /// Deduplicated packed runs in age order (oldest first).
-    pub(super) fn packed_runs(&self) -> Vec<Packed> {
-        let mut seen = std::collections::HashSet::new();
-        let mut runs = Vec::new();
-        for row in &self.rows {
-            if row.form == Form::Waiting {
-                continue;
-            }
-            for file in row.files.iter() {
-                if let Data::Packed(run) = &file.data
-                    && seen.insert(run.storage_id())
-                {
-                    runs.push(run.clone());
-                }
-            }
-        }
-        runs
-    }
-
-    /// Stored and raw bytes held by waiting rows, deduplicated across shared
-    /// value sources.
-    pub(super) fn waiting_training_stats(&self) -> (usize, u64) {
-        let mut files = std::collections::HashSet::new();
-        let mut values = std::collections::HashSet::new();
-        let mut stored = 0usize;
-        let mut raw = 0u64;
-        for row in &self.rows {
-            if row.form != Form::Waiting {
-                continue;
-            }
-            for file in row.files.iter() {
-                if let Data::Waiting(keys) = &file.data
-                    && files.insert(Arc::as_ptr(keys) as usize)
-                {
-                    stored = stored.saturating_add(keys.stored(&mut values));
-                    raw = raw.saturating_add(keys.weight);
-                }
-            }
-        }
-        (stored, raw)
-    }
-
-    /// For each settled stripe, returns `(row_id, stale_stored_bytes)` for files
-    /// whose dictionary id differs from `active`.
-    pub(super) fn stale_dict_stripes(&self, active: Option<u64>) -> Vec<(Id, u64)> {
-        self.rows
-            .iter()
-            .filter(|row| row.form == Form::Stripe && row.owner.is_none())
-            .map(|row| {
-                let stale: u64 = row
-                    .files
-                    .iter()
-                    .filter_map(|file| match &file.data {
-                        Data::Packed(run) if run.dictionary().map(|d| d.id) != active => {
-                            Some(run.stored_len() as u64)
-                        }
-                        _ => None,
-                    })
-                    .sum();
-                (row.id, stale)
-            })
-            .collect()
-    }
-
-    /// Builds evenly spaced settled-layout blocks from waiting files for
-    /// dictionary training, calibrating block length to `target_compressed`.
-    pub(super) fn sample_waiting_blocks(
-        &self,
-        limit: usize,
-        target_compressed: usize,
-        encoding: crate::run::Encoding,
-        sample: &mut super::dictionaries::Sample,
-    ) -> Result<(), crate::run::CorruptRun> {
-        let mut files = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for row in &self.rows {
-            if row.form != Form::Waiting {
-                continue;
-            }
-            for file in row.files.iter() {
-                if let Data::Waiting(keys) = &file.data
-                    && file.end() > 0
-                    && seen.insert(Arc::as_ptr(keys) as usize)
-                {
-                    files.push((keys, file.bounds().0, file.end()));
-                }
-            }
-        }
-        if files.is_empty() || limit == 0 {
-            return Ok(());
-        }
-        let mut key_buf = Vec::new();
-        let mut values = waiting::Values::default();
-        values.begin_scan();
-        let mut block = crate::block::BlockBuilder::new();
-        // Calibrate target raw block size from the first file so held-out
-        // evaluation matches real settled block sizes.
-        let mut block_target = crate::run::SAMPLE_CHUNK;
-        let mut rec_per_block = 1usize;
-        if let Some((file, start, end)) = files.first()
-            && let Some(mut pos) = waiting::Position::seek_with(file, start, *end, &mut key_buf)?
-        {
-            loop {
-                let val = values.load(&pos)?;
-                let (key, _, _) = pos.head();
-                if !block.is_empty() && block.encoded_len() >= crate::run::SAMPLE_CHUNK {
-                    break;
-                }
-                let p = block.project(key, 0, val);
-                if block.append_projected(key, 0, val, p).is_err() {
-                    break;
-                }
-                if block.encoded_len() >= crate::run::SAMPLE_CHUNK || !pos.advance()? {
-                    break;
-                }
-            }
-            key_buf = pos.take_key();
-            if !block.is_empty() {
-                let count = block.len();
-                block.seal();
-                let raw_len = block.sealed().len();
-                let stored =
-                    crate::run::dictionary_size(&[block.sealed().to_vec()], None, encoding)
-                        .saturating_add(8);
-                block_target = (target_compressed.saturating_mul(raw_len) / stored.max(1)).clamp(
-                    target_compressed.min(crate::run::SAMPLE_CHUNK),
-                    crate::run::SAMPLE_CHUNK,
-                );
-                rec_per_block = ((count * block_target) / raw_len.max(1)).max(1);
-                block.clear_sealed();
-            }
-        }
-        let total_weight: u64 = files.iter().map(|(f, _, _)| f.weight).sum::<u64>().max(1);
-        let mut remaining_weight = total_weight;
-        let mut ordinal = 0usize;
-        for (file, start, end) in files {
-            if sample.bytes() >= limit {
-                break;
-            }
-            let remaining = limit - sample.bytes();
-            let file_budget = ((u128::from(remaining as u64) * u128::from(file.weight))
-                .div_ceil(u128::from(remaining_weight)) as usize)
-                .clamp(1, remaining);
-            remaining_weight = remaining_weight.saturating_sub(file.weight).max(1);
-            let want_blocks = file_budget.div_ceil(block_target.max(1)).max(1);
-            let stride = if want_blocks.saturating_mul(rec_per_block) >= end {
-                0
-            } else {
-                end.saturating_sub(rec_per_block) / want_blocks
-            };
-            let Some(mut pos) = waiting::Position::seek_with(file, start, end, &mut key_buf)?
-            else {
-                continue;
-            };
-            let mut file_bytes = 0usize;
-            let mut more = true;
-            while more && file_bytes < file_budget && sample.bytes() < limit {
-                let mut added = 0usize;
-                while more {
-                    let val = values.load(&pos)?;
-                    if matches!(val, crate::engine::Value::Tombstone) {
-                        added += 1;
-                        more = pos.advance()?;
-                        continue;
-                    }
-                    let (key, _, _) = pos.head();
-                    if !block.is_empty() && block.encoded_len() >= block_target {
-                        break;
-                    }
-                    let p = block.project(key, 0, val);
-                    if block.append_projected(key, 0, val, p).is_err() {
-                        if block.is_empty() {
-                            more = pos.advance()?;
-                        }
-                        break;
-                    }
-                    added += 1;
-                    more = pos.advance()?;
-                    if block.encoded_len() >= block_target {
-                        break;
-                    }
-                }
-                if !block.is_empty() {
-                    block.seal();
-                    let sealed = block.sealed();
-                    let take = sealed
-                        .len()
-                        .min(crate::run::SAMPLE_CHUNK)
-                        .min(limit - sample.bytes());
-                    let offset = if sealed.len() > take {
-                        ordinal.saturating_mul(crate::run::SAMPLE_CHUNK) % (sealed.len() - take + 1)
-                    } else {
-                        0
-                    };
-                    sample.push(&sealed[offset..offset + take]);
-                    file_bytes += take;
-                    ordinal += 1;
-                    block.clear_sealed();
-                }
-                if stride > added {
-                    let mut skip = stride - added;
-                    while skip > 0 && more {
-                        more = pos.advance()?;
-                        skip -= 1;
-                    }
-                }
-            }
-            key_buf = pos.take_key();
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(super) fn filtered_files(&self) -> Vec<(bool, usize)> {
-        self.rows
-            .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                let n = r
-                    .files
-                    .iter()
-                    .filter(|f| match &f.data {
-                        Data::Packed(run) => run.filter().is_some(),
-                        Data::Waiting(_) => false,
-                    })
-                    .count();
-                (i == 0, n)
-            })
-            .collect()
-    }
-
-    fn find(&self, ids: &[Id]) -> Option<usize> {
-        let at = self
-            .rows
-            .iter()
-            .position(|r| r.id == *ids.first().unwrap())?;
-        let rows = self.rows.get(at..at + ids.len())?;
-        rows.iter()
-            .map(|r| r.id)
-            .eq(ids.iter().copied())
-            .then_some(at)
-    }
-
     /// Uses the planner's oldest-first inputs after the first claim.
     pub(super) fn prepare(
         &self,
         pool: &ChunkPool,
         piece: Piece,
-        ids: &[Id],
-        bottom: bool,
+        plan: Arc<Plan>,
     ) -> Result<Prepared, Error> {
-        if piece.of == 0
+        let ids = &plan.inputs;
+        if plan.space != self.space
+            || piece.job != plan.id
+            || piece.kind != plan.kind
+            || piece.of == 0
             || piece.index >= piece.of
             || piece.kind == Kind::Flush
             || ids.is_empty()
@@ -767,49 +606,26 @@ impl Picture {
         {
             return Err(Error::Stale);
         }
-        let at = self.find(ids).ok_or(Error::Stale)?;
+        let at = Row::find(&self.rows, ids).ok_or(Error::Stale)?;
         let inputs = &self.rows[at..at + ids.len()];
         let expected = if piece.kind == Kind::Fold {
             Form::Stripe
         } else {
             Form::Waiting
         };
-        if inputs
-            .iter()
-            .any(|r| r.owner.is_some() || r.form != expected)
+        if !plan.valid_bottom(&self.rows[..at], inputs)
+            || inputs
+                .iter()
+                .any(|r| r.owner.is_some() || r.form != expected)
         {
             return Err(Error::Stale);
         }
-        let (cuts, size) = cuts::choose(pool, inputs, piece.of as usize)?;
-        let bytes = size_of::<Job>()
-            + size_of::<Active>()
-            + size_of_val(ids)
-            + piece.of as usize
-            + size_of_val(&*cuts)
-            + cuts.iter().map(Vec::len).sum::<usize>();
-        let job = Arc::new(Job {
-            space: self.space,
-            id: piece.job,
-            kind: piece.kind,
-            ids: ids.into(),
-            // A newly extended stripe below a sealed part is disjoint.
-            // Being conservative also protects against an incorrect hint.
-            bottom: bottom && at == 0 && piece.kind != Kind::Merge,
-            cuts,
-            #[cfg(feature = "diagnostics")]
-            started: std::time::Instant::now(),
-            #[cfg(any(test, feature = "diagnostics"))]
-            stored: Self::inventory(inputs.iter().flat_map(|row| row.files.iter())).1 as u64,
-            size,
-            _charge: pool.ledger().charge(Account::Directory, bytes),
-        });
+        let (cuts, raw) = cuts::choose(pool, inputs, piece.of as usize)?;
+        let done = vec![false; cuts.len() + 1];
+        let active = Active::new(pool.ledger(), plan, cuts, raw, done, inputs);
         Ok(Prepared {
             inputs: inputs.iter().map(|r| r.files.clone()).collect(),
-            active: Active {
-                job,
-                done: vec![false; piece.of as usize],
-                left: piece.of,
-            },
+            active,
         })
     }
 }
@@ -825,23 +641,19 @@ impl From<waiting::Error> for Error {
     }
 }
 
-struct Job {
-    space: SpaceId,
-    id: Id,
-    kind: Kind,
-    ids: Box<[Id]>,
-    bottom: bool,
-    cuts: Vec<Vec<u8>>,
+struct Intervals {
+    plan: Arc<Plan>,
+    cuts: Box<[Vec<u8>]>,
     #[cfg(any(test, feature = "diagnostics"))]
     stored: u64,
     #[cfg(feature = "diagnostics")]
     started: std::time::Instant,
-    /// Raw bytes of all inputs.
-    size: u64,
+    /// Cut weight. Packed blocks and logical records have different sizes.
+    raw: u64,
     _charge: Charge,
 }
 
-impl Job {
+impl Intervals {
     fn span(&self, index: usize) -> Span<'_> {
         Span {
             lo: index.checked_sub(1).map_or(&[], |i| &self.cuts[i]),
@@ -856,20 +668,52 @@ pub(super) struct Prepared {
 }
 
 pub(super) struct Active {
-    job: Arc<Job>,
-    done: Vec<bool>,
-    left: u32,
+    job: Arc<Intervals>,
+    done: Box<[bool]>,
 }
 
-#[cfg(feature = "diagnostics")]
 impl Active {
+    fn new(
+        ledger: &Arc<Ledger>,
+        plan: Arc<Plan>,
+        cuts: Vec<Vec<u8>>,
+        raw: u64,
+        done: Vec<bool>,
+        _inputs: &[Row],
+    ) -> Self {
+        let bytes = size_of::<Plan>()
+            + size_of::<Intervals>()
+            + size_of::<Self>()
+            // The shared plan and intervals each have an Arc header.
+            + 4 * size_of::<usize>()
+            + size_of_val(plan.inputs.as_slice())
+            + done.len()
+            + size_of_val(cuts.as_slice())
+            + cuts.iter().map(Vec::len).sum::<usize>();
+        let job = Arc::new(Intervals {
+            plan,
+            cuts: cuts.into_boxed_slice(),
+            raw,
+            #[cfg(any(test, feature = "diagnostics"))]
+            stored: Picture::inventory(_inputs.iter().flat_map(|row| row.files.iter())).1 as u64,
+            #[cfg(feature = "diagnostics")]
+            started: std::time::Instant::now(),
+            _charge: ledger.charge(Account::Directory, bytes),
+        });
+        Self {
+            job,
+            done: done.into_boxed_slice(),
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
     pub(super) fn elapsed_ns(&self) -> u64 {
         self.job.started.elapsed().as_nanos() as u64
     }
 }
 
 pub(super) struct Work {
-    job: Arc<Job>,
+    job: Arc<Intervals>,
     index: usize,
     /// Of each input row, the files that reach into the interval.
     inputs: Vec<Vec<File>>,
@@ -878,12 +722,12 @@ pub(super) struct Work {
 
 impl Work {
     pub(super) fn is_bottom(&self) -> bool {
-        self.job.bottom
+        self.job.plan.bottom
     }
 }
 
 pub(super) struct Output {
-    job: Arc<Job>,
+    job: Arc<Intervals>,
     index: usize,
     files: Vec<File>,
     edges: Vec<Edges>,
@@ -898,8 +742,8 @@ impl Output {
         let stored = Picture::inventory(self.files.iter()).1;
         #[cfg(feature = "diagnostics")]
         {
-            let slot = crate::chunk::work_slot(Some(1), self.job.bottom);
-            let raw_in = if self.index == 0 { self.job.size } else { 0 };
+            let slot = crate::chunk::work_slot(Some(1), self.job.plan.bottom);
+            let raw_in = if self.index == 0 { self.job.raw } else { 0 };
             let raw_out = self
                 .files
                 .iter()
@@ -919,7 +763,6 @@ impl Output {
 
 pub(super) struct Catalog {
     current: Arc<Picture>,
-    last_table: Id,
     jobs: Vec<Active>,
 }
 
@@ -927,7 +770,6 @@ impl Catalog {
     pub(super) fn new(pool: &ChunkPool, space: SpaceId) -> Self {
         Self {
             current: Picture::new(pool.ledger(), space, 0, vec![]),
-            last_table: 0,
             jobs: vec![],
         }
     }
@@ -936,37 +778,11 @@ impl Catalog {
         self.current.clone()
     }
 
-    #[cfg(test)]
-    pub(super) fn damage_largest_run(&mut self) {
-        let mut rows = self.current.rows.clone();
-        let (len, row, at) = rows
-            .iter()
-            .enumerate()
-            .flat_map(|(row, r)| {
-                r.files
-                    .iter()
-                    .enumerate()
-                    .filter_map(move |(at, file)| match &file.data {
-                        Data::Packed(run) => Some((run.stored_len(), row, at)),
-                        Data::Waiting(_) => None,
-                    })
-            })
-            .max()
-            .expect("a packed run");
-        let files = &mut rows[row].files;
-        let damaged = files[at].run().damaged_at(len / 2);
-        files.set(
-            at,
-            File::new(self.current._charge.ledger(), Data::Packed(damaged)),
-        );
-        self.publish(rows);
-    }
-
-    fn publish(&mut self, rows: Vec<Row>) -> Arc<Picture> {
+    fn publish(&mut self, generation: Id, rows: Vec<Row>) -> Arc<Picture> {
         let next = Picture::new(
             self.current._charge.ledger(),
             self.current.space,
-            self.last_table,
+            generation,
             rows,
         );
         std::mem::replace(&mut self.current, next)
@@ -982,7 +798,7 @@ impl Catalog {
         batch: Batch,
     ) -> Result<Arc<Picture>, Error> {
         if space != self.current.space
-            || table <= self.last_table
+            || table <= self.current.generation
             || self.current.rows.iter().any(|r| r.id == table)
         {
             return Err(Error::Stale);
@@ -1033,15 +849,29 @@ impl Catalog {
                 start: 0,
             });
         }
-        self.last_table = table;
-        Ok(self.publish(rows))
+        Ok(self.publish(table, rows))
     }
 
-    pub(super) fn begin(&mut self, prepared: Prepared) -> Result<Arc<Picture>, Error> {
+    /// Install the actual interval count before any sibling can be claimed.
+    pub(super) fn install(
+        &mut self,
+        planner: &mut Planner,
+        piece: &mut Piece,
+        prepared: Prepared,
+    ) -> Result<Arc<Picture>, Error> {
+        let of = prepared.active.done.len() as u32;
+        let old = self.begin(prepared)?;
+        planner.installed(piece, of);
+        Ok(old)
+    }
+
+    fn begin(&mut self, prepared: Prepared) -> Result<Arc<Picture>, Error> {
         let Prepared { inputs, active } = prepared;
         let job = &active.job;
-        let at = self.current.find(&job.ids).ok_or(Error::Stale)?;
-        if job.space != self.current.space || self.current.rows.iter().any(|r| r.id == job.id) {
+        let at = Row::find(&self.current.rows, &job.plan.inputs).ok_or(Error::Stale)?;
+        if job.plan.space != self.current.space
+            || self.current.rows.iter().any(|r| r.id == job.plan.id)
+        {
             return Err(Error::Stale);
         }
         let mut rows = self.current.rows.clone();
@@ -1050,30 +880,25 @@ impl Catalog {
             if r.owner.is_some() || !r.files.same_root(seen) {
                 return Err(Error::Stale);
             }
-            r.owner = Some(job.id);
+            r.owner = Some(job.plan.id);
         }
-        let form = match job.kind {
-            Kind::Merge => Form::Waiting,
-            Kind::Gather => Form::Gathered,
-            Kind::Fold => Form::Stripe,
-            Kind::Flush => unreachable!(),
-        };
+        let form = Form::output(job.plan.kind);
         rows.insert(
             end,
             Row {
-                id: job.id,
+                id: job.plan.id,
                 form,
-                owner: Some(job.id),
+                owner: Some(job.plan.id),
                 files: Pages::default(),
                 start: 0,
             },
         );
         self.jobs.push(active);
-        Ok(self.publish(rows))
+        Ok(self.publish(self.current.generation, rows))
     }
 
     pub(super) fn active(&self, id: Id) -> bool {
-        self.jobs.iter().any(|a| a.job.id == id)
+        self.jobs.iter().any(|a| a.job.plan.id == id)
     }
 
     pub(super) fn take(&self, piece: Piece) -> Result<Work, Error> {
@@ -1081,17 +906,17 @@ impl Catalog {
         let active = self
             .jobs
             .iter()
-            .find(|a| a.job.id == piece.job)
+            .find(|a| a.job.plan.id == piece.job)
             .ok_or(Error::Stale)?;
         let job = &active.job;
-        if job.kind != piece.kind
+        if job.plan.kind != piece.kind
             || active.done.len() != piece.of as usize
             || active.done.get(index) != Some(&false)
         {
             return Err(Error::Stale);
         }
-        let at = self.current.find(&job.ids).ok_or(Error::Stale)?;
-        let inputs = self.current.rows[at..at + job.ids.len()]
+        let at = Row::find(&self.current.rows, &job.plan.inputs).ok_or(Error::Stale)?;
+        let inputs = self.current.rows[at..at + job.plan.inputs.len()]
             .iter()
             .map(|r| r.files.range(r.touched(job.span(index))).cloned().collect())
             .collect();
@@ -1111,11 +936,35 @@ impl Catalog {
         })
     }
 
+    /// The planner owns the count, the catalog the identity of finished
+    /// intervals. Nothing changes on either side until both accept the piece.
+    pub(super) fn finish(
+        &mut self,
+        planner: &mut Planner,
+        piece: Piece,
+        output: Output,
+    ) -> Result<(Arc<Picture>, Option<Active>), Error> {
+        let plan = &output.job.plan;
+        if piece.job != plan.id || piece.index as usize != output.index {
+            return Err(Error::Stale);
+        }
+        let size = output.size;
+        let replaced = output.replaced;
+        let last = planner
+            .publication(plan, output.job.cuts.len() + 1, size)
+            .ok_or(Error::Stale)?;
+        let retired = self.exchange(output, last)?;
+        let finished = planner.finish(piece, size, replaced);
+        debug_assert!(finished);
+        Ok(retired)
+    }
+
     /// Completion is atomic with the last interval. A duplicate (even of
     /// an empty piece) or work from another incarnation cannot be applied.
-    pub(super) fn apply(
+    fn exchange(
         &mut self,
         output: Output,
+        last: bool,
     ) -> Result<(Arc<Picture>, Option<Active>), Error> {
         let Output {
             job,
@@ -1133,11 +982,11 @@ impl Catalog {
         if active.done.get(index) != Some(&false) {
             return Err(Error::Stale);
         }
-        let at = self.current.find(&job.ids).ok_or(Error::Stale)?;
-        let end = at + job.ids.len();
+        let at = Row::find(&self.current.rows, &job.plan.inputs).ok_or(Error::Stale)?;
+        let end = at + job.plan.inputs.len();
         let mut rows = self.current.rows.clone();
-        if rows.get(end).is_none_or(|r| r.id != job.id)
-            || rows[at..=end].iter().any(|r| r.owner != Some(job.id))
+        if rows.get(end).is_none_or(|r| r.id != job.plan.id)
+            || rows[at..=end].iter().any(|r| r.owner != Some(job.plan.id))
         {
             return Err(Error::Stale);
         }
@@ -1152,13 +1001,12 @@ impl Catalog {
             }
         }
         active.done[index] = true;
-        active.left -= 1;
-        let finished = (active.left == 0).then(|| {
+        let finished = last.then(|| {
             rows[end].owner = None;
-            let empty = rows[end].files.is_empty() && job.kind != Kind::Merge;
+            let empty = rows[end].files.is_empty() && job.plan.kind != Kind::Merge;
             rows.drain(at..end + usize::from(empty));
             self.jobs.swap_remove(slot)
         });
-        Ok((self.publish(rows), finished))
+        Ok((self.publish(self.current.generation, rows), finished))
     }
 }

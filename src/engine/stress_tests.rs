@@ -379,26 +379,27 @@ impl Hooks {
     fn install(self: &Arc<Self>) {
         let core = &self.engine.core;
         let hooks = Arc::clone(self);
-        *core.after_ingest_build.lock().unwrap() = Some(Arc::new(move || {
+        core.hooks.after_ingest_build.once(move |()| {
             hooks.builds.fetch_add(1, Ordering::SeqCst);
             hooks.run(Stage::Built);
-        }));
+        });
         let hooks = Arc::clone(self);
-        *core.after_ingest_drain.lock().unwrap() = Some(Arc::new(move || {
+        core.hooks.after_ingest_drain.set(move |()| {
             let drain = hooks.drains.fetch_add(1, Ordering::SeqCst);
             hooks.run(Stage::Drained(drain));
-        }));
+        });
         let hooks = Arc::clone(self);
-        *core.before_flush_build.lock().unwrap() =
-            Some(Arc::new(move || hooks.run(Stage::Flushing)));
+        core.hooks
+            .before_flush_build
+            .once(move |()| hooks.run(Stage::Flushing));
     }
 
     /// Clears the engine's hooks, which hold this.
     fn remove(&self) {
         let core = &self.engine.core;
-        drop(core.after_ingest_build.lock().unwrap().take());
-        drop(core.after_ingest_drain.lock().unwrap().take());
-        drop(core.before_flush_build.lock().unwrap().take());
+        core.hooks.after_ingest_build.clear();
+        core.hooks.after_ingest_drain.clear();
+        core.hooks.before_flush_build.clear();
     }
 
     fn gate_closed(&self) -> bool {
@@ -480,7 +481,7 @@ fn apply(engine: &Engine, operations: &[Operation]) -> Result<u64, UpdateError> 
 /// either completed or waited at an ingest's gate.
 fn probe(engine: &Engine, operations: Vec<Operation>) -> Outcome {
     let core = &engine.core;
-    let waits = core.ingest_gate_waits.load(Ordering::SeqCst);
+    let waits = core.hooks.ingest_gate_waits.load(Ordering::SeqCst);
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let writer = engine.clone();
     let handle = std::thread::spawn(move || {
@@ -491,7 +492,7 @@ fn probe(engine: &Engine, operations: Vec<Operation>) -> Outcome {
     let mut done = false;
     wait_until(|| {
         done = done_rx.try_recv().is_ok();
-        done || core.ingest_gate_waits.load(Ordering::SeqCst) > waits
+        done || core.hooks.ingest_gate_waits.load(Ordering::SeqCst) > waits
     });
     if done {
         Outcome::Done(handle.join().unwrap().unwrap())

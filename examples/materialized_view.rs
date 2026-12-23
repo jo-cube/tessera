@@ -1,7 +1,7 @@
-//! Materialized view rebuilt from a log: `rows`, secondary index `by_status`,
-//! and per-customer `agg` keyspaces kept in step by atomic
-//! batches, served by concurrent readers with a record cache, checkpointed and
-//! reopened.
+//! Maintain rows, an order status index and customer totals in atomic
+//! batches. Each customer has one writer, so a read-modify-write cannot
+//! race another writer for that customer. Readers share a view by taking
+//! a snapshot for each query. Save the log offset after the writers join.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -207,10 +207,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .collect();
 
-        for writer in writers {
-            writer.join().expect("writer panicked")?;
-        }
+        // Signal the readers before propagating any writer error or panic.
+        // Otherwise the scope would wait for readers that can never finish.
+        let results: Vec<_> = writers.into_iter().map(|writer| writer.join()).collect();
         done.store(true, Ordering::Relaxed);
+        for result in results {
+            result.expect("writer panicked")?;
+        }
         for reader in readers {
             let checks = reader.join().expect("reader panicked")?;
             assert!(checks >= 20);
@@ -237,7 +240,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .try_into()
             .expect("8-byte offset"),
     );
-    // Each log event adds one row; closing an older order keeps its row.
+    // Each event adds one row. Closing an older order keeps its row.
     let mut reader = snap.reader();
     let mut scan = reader.prefix(&rows, b"");
     let mut recovered_rows = 0u64;

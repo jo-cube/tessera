@@ -1,20 +1,14 @@
-//! Internal-key merging with one decoded block per disjoint run group.
+//! Key merging with one decoded block per disjoint run group.
 //! A heap orders active heads and range bounds delay unopened inputs; equal
-//! internal keys retain input order for the logical reader to reconcile.
+//! keys retain input order, for the reader to take the first.
 
 use std::ops::Range;
 
-use crate::block::{Record, cmp_internal};
+use crate::block::Record;
 
 use super::CorruptRun;
-#[cfg(test)]
-use super::ReadError;
 use super::filter::PrefixProbe;
 use super::group::{GroupCursor, RunList};
-#[cfg(test)]
-use super::logical::conflict;
-#[cfg(test)]
-use super::reader::RunView;
 use super::reader::{ReadWorkspace, RunCursor};
 
 /// Reusable storage for merging runs: a decoding buffer per input and the
@@ -111,26 +105,16 @@ impl Groups {
 /// An ordered stream over several runs, which may overlap and may use
 /// different codecs and block sizes.
 ///
-/// Records are yielded in internal order: user key ascending, then sequence
-/// number descending. Every physical record is yielded, including all versions
-/// and tombstones; a merge applies no visibility rule.
-///
-/// Identical internal keys in different inputs are all yielded, ordered by
-/// input position, earliest first. A run cannot hold duplicates, but nothing
-/// prevents two runs from holding the same key and sequence number, even with
-/// different values. A merge does not compare values or report conflicts. A
-/// user key and sequence number must name one logical record; a caller that
-/// needs one record per user key should read through a
-/// [`LogicalCursor`](super::LogicalCursor), which collapses identical copies
-/// and rejects conflicting ones. A caller writing a merged stream to a new run must
-/// resolve duplicates first, because a run rejects them.
+/// Records are yielded in key order, including tombstones. Ties are
+/// ordered by input position, earliest first. A fold supplies inputs newest
+/// first and takes the first record of a key.
 ///
 /// This is a lending cursor like [`RunCursor`](super::reader::RunCursor).
 /// Each input holds its head, the next record it would yield, decoded in its
 /// own workspace, and the merge compares heads in place. Its state is one
 /// cursor and at most one decoded block per input, and values are never
-/// copied. Records need no allocation; creating a cursor makes one, and
-/// [`seek`](Self::seek) makes none on a warm workspace.
+/// copied. Records need no allocation; creating a cursor makes one, unless it
+/// reuses the last one's, and a seek makes none on a warm workspace.
 #[derive(Debug)]
 pub struct MergeCursor<'a> {
     cursors: Vec<GroupCursor<'a>>,
@@ -147,38 +131,12 @@ pub struct MergeCursor<'a> {
 }
 
 impl<'a> MergeCursor<'a> {
-    /// Creates a cursor before the first record of the merged stream.
-    ///
-    /// The order of `runs` decides only how identical internal keys are
-    /// ordered. Nothing is decoded until the cursor is read or positioned.
-    #[cfg(test)]
-    pub fn new<I>(runs: I, workspace: &'a mut MergeWorkspace) -> Self
-    where
-        I: IntoIterator<Item = RunView<'a>>,
-        I::IntoIter: ExactSizeIterator,
-    {
-        let runs = runs.into_iter();
-        workspace.reads(runs.len());
-        let MergeWorkspace {
-            runs: workspaces,
-            heap,
-            pending,
-        } = workspace;
-        let cursors = runs
-            .zip(workspaces.iter_mut())
-            .enumerate()
-            .map(|(input, (run, workspace))| GroupCursor::one(run.cursor(workspace), input))
-            .collect();
-        Self::from_cursors(cursors, heap, pending)
-    }
-
     /// Creates a cursor over groups of runs, each a range of positions in
     /// `runs` read as one input with one decoding buffer.
     ///
     /// Each group's runs must have strictly disjoint key ranges, in key order,
-    /// and no group may be empty. Callers checking for conflicting copies
-    /// use ascending ranges to report the lower run position first.
-    /// Catalogs instead supply newest groups first to break ties.
+    /// and no group may be empty. The order of the groups breaks ties.
+    /// Nothing is decoded until the cursor is read or positioned.
     pub(crate) fn grouped<I>(
         runs: &'a dyn RunList,
         groups: I,
@@ -240,19 +198,6 @@ impl<'a> MergeCursor<'a> {
         }
     }
 
-    /// Moves every input before its first record at or above `target` and
-    /// iterates without a bound.
-    ///
-    /// An input whose keys are all below `target` is skipped without decoding.
-    /// An input whose keys are all at or above `target` waits, undecoded, until
-    /// the merge reaches its first key. Any other input decodes one block. If
-    /// this fails, [`next_record`](Self::next_record) reports the same error
-    /// until a later seek succeeds.
-    #[cfg(test)]
-    pub fn seek(&mut self, target: &[u8]) -> Result<(), CorruptRun> {
-        self.reposition(|cursor| cursor.seek(target))
-    }
-
     /// Moves to the first record whose user key starts with `prefix` and
     /// iterates only while keys do, with the behavior of
     /// [`RunCursor::seek_prefix`](super::reader::RunCursor::seek_prefix)
@@ -305,15 +250,6 @@ impl<'a> MergeCursor<'a> {
         result
     }
 
-    /// Advances to the next record of the merged stream, or returns `None`
-    /// when no input has one left. After `None`, it keeps returning `None`
-    /// until a seek.
-    #[cfg(test)]
-    pub fn next_record(&mut self) -> Result<Option<Record<'_>>, CorruptRun> {
-        self.advance()?;
-        self.current()
-    }
-
     /// Advances to the next record of the merged stream and returns whether
     /// there is one, without decoding its value for that. A failure in any
     /// input is returned here and repeated until a later seek succeeds,
@@ -339,12 +275,12 @@ impl<'a> MergeCursor<'a> {
         Ok(self.cursors[input].head_record())
     }
 
-    /// The user key and sequence number of that record and whether it is a
+    /// The key of that record and whether it is a
     /// tombstone, without its value.
-    pub(crate) fn current_key(&self) -> Option<(&[u8], u64, bool)> {
+    pub(crate) fn current_key(&self) -> Option<(&[u8], bool)> {
         let cursor = &self.cursors[*self.heap.first()?];
-        let (key, seq) = cursor.head_key()?;
-        Some((key, seq, cursor.head_is_tombstone()))
+        let key = cursor.head_key()?;
+        Some((key, cursor.head_is_tombstone()))
     }
 
     fn load_value(&mut self, input: usize) -> Result<(), CorruptRun> {
@@ -360,73 +296,6 @@ impl<'a> MergeCursor<'a> {
     /// The input position holding the current record.
     pub(crate) fn current_input(&self) -> Option<usize> {
         Some(self.cursors[*self.heap.first()?].position())
-    }
-
-    /// Finds another copy of the current record: the same user key and
-    /// sequence number, held by another input. Returns its heap position.
-    ///
-    /// Every entry equal to the root has only equal entries above it, so if
-    /// any copy exists, one of the root's children is a copy. Sequence numbers
-    /// are compared first, so distinct records cost no key comparison unless
-    /// their sequence numbers happen to match.
-    #[cfg(test)]
-    pub(super) fn next_copy(&self) -> Option<usize> {
-        let (key, seq) = self.cursors[*self.heap.first()?].head_key()?;
-        (1..self.heap.len().min(3)).find(|&at| {
-            let copy = self.cursors[self.heap[at]].head_key();
-            copy.is_some_and(|(copy_key, copy_seq)| copy_seq == seq && copy_key == key)
-        })
-    }
-
-    /// Returns the current record and the copy at heap position `at`, each
-    /// with the position of the run holding it.
-    #[cfg(test)]
-    pub(super) fn copies(
-        &mut self,
-        at: usize,
-    ) -> Result<Option<[(usize, Record<'_>); 2]>, CorruptRun> {
-        let inputs = [self.heap[0], self.heap[at]];
-        for input in inputs {
-            self.load_value(input)?;
-        }
-        let [first, other] = inputs.map(|input| &self.cursors[input]);
-        Ok(first
-            .head_record()
-            .zip(other.head_record())
-            .map(|(record, copy)| [(first.position(), record), (other.position(), copy)]))
-    }
-
-    /// Removes the copy at heap position `at` from the stream.
-    #[cfg(test)]
-    pub(super) fn drop_copy(&mut self, at: usize) -> Result<(), CorruptRun> {
-        self.advance_at(at)
-    }
-
-    /// Removes identical copies of the current internal key, rejecting any
-    /// disagreement, and returns the number removed.
-    #[cfg(test)]
-    pub(crate) fn collapse_copies(&mut self) -> Result<usize, ReadError> {
-        self.collapse_copies_with(|_, _| {})
-    }
-
-    /// Also counts work from each identical copy before advancing it.
-    #[cfg(test)]
-    pub(super) fn collapse_copies_with(
-        &mut self,
-        mut consumed: impl FnMut(usize, Record<'_>),
-    ) -> Result<usize, ReadError> {
-        let mut count = 0;
-        while let Some(at) = self.next_copy() {
-            if let Some([(first, record), (other, copy)]) = self.copies(at)? {
-                if record.value != copy.value {
-                    return Err(conflict(record.key, record.seq, first, other));
-                }
-                consumed(other, copy);
-            }
-            self.drop_copy(at)?;
-            count += 1;
-        }
-        Ok(count)
     }
 
     /// Makes the heap's first entry the record to return.
@@ -473,7 +342,7 @@ impl<'a> MergeCursor<'a> {
             let first = self.cursors[input].deferred_key();
             let root = self.heap.first();
             let waits = root.is_some_and(|&root| {
-                let key = self.cursors[root].head_key().map(|(key, _)| key);
+                let key = self.cursors[root].head_key();
                 first > key
             });
             if waits {
@@ -532,11 +401,9 @@ fn sift_down(heap: &mut [usize], cursors: &[GroupCursor<'_>], mut at: usize) {
     }
 }
 
-/// Internal order, then input position, so identical keys have one order.
+/// Key order, then input position, so identical keys have one order.
 fn precedes(cursors: &[GroupCursor<'_>], a: usize, b: usize) -> bool {
-    let (a_key, a_seq) = cursors[a].head_key().expect("heap entries hold a head");
-    let (b_key, b_seq) = cursors[b].head_key().expect("heap entries hold a head");
-    cmp_internal(a_key, a_seq, b_key, b_seq)
-        .then(a.cmp(&b))
-        .is_lt()
+    let a_key = cursors[a].head_key().expect("heap entries hold a head");
+    let b_key = cursors[b].head_key().expect("heap entries hold a head");
+    a_key.cmp(b_key).then(a.cmp(&b)).is_lt()
 }

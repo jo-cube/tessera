@@ -1,4 +1,6 @@
-// Benchmark-only C adapter over the RocksDB C++ API.
+// macOS process counters and the optional RocksDB adapter.
+#include <cstdint>
+#ifdef WITH_ROCKSDB
 #include <rocksdb/advanced_cache.h>
 #include <rocksdb/cache.h>
 #include <rocksdb/db.h>
@@ -11,6 +13,7 @@
 #include <rocksdb/table.h>
 #include <rocksdb/version.h>
 #include <rocksdb/write_batch.h>
+#endif
 #include <mach/mach.h>
 #include <malloc/malloc.h>
 #include <libproc.h>
@@ -21,9 +24,7 @@
 #include <memory>
 #include <string>
 #include <vector>
-#if defined(__linux__) && defined(__GLIBC__)
-#include <malloc.h>
-#endif
+#ifdef WITH_ROCKSDB
 using namespace ROCKSDB_NAMESPACE;
 
 static void check(const Status& s) {
@@ -62,6 +63,8 @@ struct Store { std::unique_ptr<Env> env; std::shared_ptr<Cache> cache; Options o
 struct Reader { PinnableSlice value; std::vector<Slice> keys; std::vector<PinnableSlice> values; std::vector<Status> statuses; };
 struct Rec { const char* key; size_t key_len; const char* value; size_t value_len; unsigned char del; };
 
+#endif
+
 extern "C" {
 uint64_t tb_rss() {
   mach_task_basic_info_data_t m{};
@@ -83,16 +86,10 @@ uint64_t tb_footprint() {
   return info.ri_phys_footprint;
 }
 bool tb_relieve_allocator() {
-#if defined(__APPLE__)
   malloc_zone_pressure_relief(nullptr, 0);
   return true;
-#elif defined(__linux__) && defined(__GLIBC__)
-  malloc_trim(0);
-  return true;
-#else
-  return false;
-#endif
 }
+#ifdef WITH_ROCKSDB
 const char* tb_version() { static std::string v = GetRocksVersionAsString(true); return v.c_str(); }
 
 void* tb_open(const char* path, uint64_t cache_bytes) {
@@ -389,4 +386,5 @@ void tb_replay_stats(void* p, uint64_t* a) {
   a[12] = s->opts.statistics->getTickerCount(FLUSH_WRITE_BYTES);
   a[13] = s->opts.statistics->getTickerCount(COMPACT_WRITE_BYTES);
 }
+#endif
 }

@@ -3,6 +3,8 @@
 #[allow(dead_code)]
 #[path = "../../memory.rs"]
 mod memory;
+
+mod frames;
 mod replay;
 
 fn main() {

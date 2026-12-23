@@ -1,12 +1,12 @@
 //! Each source holds up to 1024 frames. The low sixteen address bits
-//! select a frame and one of its 64 slots. Small flush slices start exact.
-//! A key merge moves them into chunks once one of its files fills a chunk.
-//! No shared append cursor or partly filled chunk per range.
+//! select a frame and one of its 64 slots.
+//! A key merge can regroup encoded page ranges. Groups filling at least
+//! seven eighths of a chunk can use the pool.
 use super::*;
 use crate::block::{BlockBuilder, MAX_VALUE_LEN};
 use crate::chunk::{CHUNK_BYTES, Chunk};
 use crate::run::{
-    codec::{Compressor, Decompressor},
+    codec::{Compressor, Decompressor, Layout},
     frame::{self, Frame},
 };
 use std::collections::HashMap;
@@ -47,23 +47,6 @@ pub(super) struct Source {
     pub(super) skipped: usize,
 }
 impl Source {
-    #[cfg(test)]
-    pub(super) fn damage(&mut self) {
-        let b = Arc::get_mut(&mut self.backing).unwrap();
-        b.data.bytes_mut()[self.start + frame::HEADER_LEN] ^= 1;
-    }
-    #[cfg(test)]
-    /// What holds a page, its bytes, and those of the page.
-    pub(super) fn allocation(
-        &self,
-        page: usize,
-    ) -> (std::sync::Weak<dyn Send + Sync>, usize, usize) {
-        (
-            Arc::downgrade(&self.backing) as std::sync::Weak<dyn Send + Sync>,
-            self.backing_bytes(),
-            self.offset(page + 1) - self.offset(page),
-        )
-    }
     pub(super) fn dictionary(&self) -> Option<&Arc<SharedDictionary>> {
         self.pages.dictionary.as_ref()
     }
@@ -126,10 +109,8 @@ impl Source {
     }
 }
 
-/// Values loose in allocations of a flush slice each are gathered in chunks
-/// once a file refers to enough of them to fill one. The file copies only the
-/// pages it refers to, so a neighbour sharing a slice keeps no second copy,
-/// and a chunk never spans more keys than the file it was filled for.
+/// Group page ranges from eligible unpooled sources for one output file.
+/// A neighbouring file can still hold the original backing.
 pub(super) fn pool_pages(pool: &ChunkPool, sources: &mut [Source], used: &[Range<usize>]) {
     const FULL: usize = CHUNK_BYTES * 7 / 8;
     let loose: Vec<_> = sources
@@ -260,14 +241,21 @@ impl<'d> Flush<'d> {
         }
         // A value that fills a page can be encoded from the table itself.
         let raw = singleton.unwrap_or(&self.raw);
-        let layout = self.encoder.encode(raw, raw.len(), &mut self.compressed);
-        if self.encoder.codec() == Codec::Zstd {
+        let codec = self.encoder.codec();
+        let (layout, stored) = if codec == Codec::Zstd {
+            let (layout, start) = self
+                .encoder
+                .encode_zstd(raw, raw.len(), &mut self.compressed);
+            let stored = &self.compressed[start..];
             self.compressed_raw += raw.len();
-            self.short_pages &= self.compressed.len() * 8 > raw.len();
-        }
-        let hdr = frame::header(self.encoder.codec(), layout, raw.len(), &self.compressed);
+            self.short_pages &= stored.len() * 8 > raw.len();
+            (layout, stored)
+        } else {
+            (Layout::default(), raw)
+        };
+        let hdr = frame::header(codec, layout, raw.len(), stored);
         data.extend_from_slice(&hdr);
-        data.extend_from_slice(&self.compressed);
+        data.extend_from_slice(stored);
         ends.push(u32::try_from(data.len()).map_err(|_| BuildError::RunFull)?);
         self.raw.clear();
         Ok(())
@@ -327,6 +315,7 @@ impl<'d> Flush<'d> {
         let mut tail = count % AHEAD;
 
         self.raw.clear();
+        self.compressed_raw = 0;
         self.short_pages = self.encoder.codec() == Codec::Zstd;
         // Limit the bytes pinned by a reference to one surviving page.
         let backing = if pool.ledger().writer_limits().0 == usize::MAX {
@@ -340,10 +329,10 @@ impl<'d> Flush<'d> {
         let mut data = Vec::new();
         let mut ends = Vec::new();
         let mut slot = 0;
-        let mut prev: Option<(&[u8], u64)> = None;
+        let mut prev: Option<&[u8]> = None;
 
         while count > 0 {
-            let Record { key, seq, value } = ring[head].take().unwrap();
+            let Record { key, value, .. } = ring[head].take().unwrap();
             head = (head + 1) % AHEAD;
             if let Some(ahead_rec) = rows.next() {
                 if let Value::Bytes(ahead) = ahead_rec.value
@@ -359,14 +348,14 @@ impl<'d> Flush<'d> {
             }
 
             BlockBuilder::check_limits(key, value)?;
-            if let Some((k, s)) = prev {
-                match cmp_internal(k, s, key, seq) {
+            if let Some(k) = prev {
+                match k.cmp(key) {
                     std::cmp::Ordering::Less => (),
                     std::cmp::Ordering::Equal => return Err(BuildError::DuplicateKey.into()),
                     std::cmp::Ordering::Greater => return Err(BuildError::OutOfOrder.into()),
                 }
             }
-            prev = Some((key, seq));
+            prev = Some(key);
 
             if !keys.is_empty() && (keys.would_overflow(key) || sources.len() >= 65535) {
                 if slot > 0 {
@@ -385,8 +374,6 @@ impl<'d> Flush<'d> {
             }
 
             let mut m = Meta {
-                #[cfg(test)]
-                seq,
                 addr: 0,
                 len: DELETE,
             };
@@ -436,86 +423,14 @@ impl<'d> Flush<'d> {
         if !ends.is_empty() {
             sources.push(self.source(pool, data, ends));
         }
+        // The allowance for a large frame ends with this slice.
+        if self.compressed.capacity() > 2 * TARGET {
+            self.compressed = Vec::new();
+        }
         if !keys.is_empty() {
             out.push(keys.finish(pool, sources));
         }
         Ok(())
-    }
-
-    /// Produce one stream for fixtures that need a single backing.
-    #[cfg(test)]
-    pub(crate) fn flush<'a>(
-        &mut self,
-        pool: &ChunkPool,
-        rows: impl Iterator<Item = Record<'a>>,
-    ) -> Result<Stream, Error> {
-        let n = rows.size_hint().0.min(1 << 20);
-        self.raw.clear();
-        self.short_pages = self.encoder.codec() == Codec::Zstd;
-        let mut keys = Encoder::new(n, crate::PrefixFilter::None);
-        let mut sources = Vec::new();
-        let mut data = Vec::new();
-        let mut ends = Vec::new();
-        let mut slot = 0;
-        let mut prev = None;
-        for Record { key, seq, value } in rows {
-            BlockBuilder::check_limits(key, value)?;
-            if let Some((k, s)) = prev {
-                match cmp_internal(k, s, key, seq) {
-                    std::cmp::Ordering::Less => (),
-                    std::cmp::Ordering::Equal => return Err(BuildError::DuplicateKey.into()),
-                    std::cmp::Ordering::Greater => return Err(BuildError::OutOfOrder.into()),
-                }
-            }
-            prev = Some((key, seq));
-            let mut m = Meta {
-                #[cfg(test)]
-                seq,
-                addr: 0,
-                len: DELETE,
-            };
-            if let Value::Bytes(v) = value {
-                m.len = v.len() as u32;
-                if !v.is_empty() {
-                    if data.capacity() == 0 {
-                        // Avoid allocating value storage for key-only flushes.
-                        data.reserve(n * (v.len().min(30) + 2));
-                        ends.reserve(n.div_ceil(SLOTS).min(MAX_PAGES));
-                    }
-                    if self.full(slot, v.len()) {
-                        self.seal(&mut data, &mut ends, slot, None)?;
-                        slot = 0;
-                    }
-                    if ends.len() == MAX_PAGES || data.len() >= crate::run::MAX_TARGET_RUN_LEN {
-                        sources.push(self.source(
-                            pool,
-                            std::mem::take(&mut data),
-                            std::mem::take(&mut ends),
-                        ));
-                    }
-                    if sources.len() >= 65536 {
-                        return Err(BuildError::RunFull.into());
-                    }
-                    m.addr = ((sources.len() << 16) | (ends.len() << SLOT_BITS) | slot) as u32;
-                    if v.len() > TARGET - 4 {
-                        self.seal(&mut data, &mut ends, 1, Some(v))?;
-                    } else {
-                        self.raw.extend_from_slice(v);
-                        let end = self.raw.len() as u16;
-                        self.offsets[2 * slot..2 * slot + 2].copy_from_slice(&end.to_le_bytes());
-                        slot += 1;
-                    }
-                }
-            }
-            keys.push(key, m)?;
-        }
-        if slot > 0 {
-            self.seal(&mut data, &mut ends, slot, None)?;
-        }
-        if !ends.is_empty() {
-            sources.push(self.source(pool, data, ends));
-        }
-        Ok(keys.finish(pool, sources))
     }
 }
 
@@ -579,6 +494,30 @@ impl Decoder {
             Some(existing) => existing.resize(bytes),
             None => *charge = Some(pool.ledger().charge(Account::BuildWorkspace, bytes)),
         }
+        let cache = self.begin(limit);
+        cache.run_offsets.reserve(inputs.len());
+        let mut off = 0usize;
+        for r in inputs {
+            cache.run_offsets.push(off);
+            off += r.sources.len();
+        }
+        cache.direct.resize(total_sources, EMPTY_SLOT);
+    }
+    /// Releases cached page buffers when a worker goes idle or leaves gathers.
+    pub(super) fn release_cache(&mut self, charge: &mut Option<Charge>) {
+        self.reset();
+        self.raw = Vec::new();
+        self.raw_len = 0;
+        self.cache = None;
+        *charge = None;
+    }
+    /// Source addresses identify pages only within one pinned picture.
+    /// Keep the page buffers, but forget every address before reuse.
+    pub(super) fn begin_scan(&mut self) {
+        self.begin(SCAN_PAGES);
+    }
+
+    fn begin(&mut self, limit: usize) -> &mut Cache {
         self.reset();
         self.loads = 0;
         let cache = self.cache.get_or_insert_with(Cache::default);
@@ -586,51 +525,7 @@ impl Decoder {
             cache.pages.truncate(limit);
             cache.pages.shrink_to_fit();
         }
-        for page in &mut cache.pages {
-            page.id = (0, u32::MAX);
-            page.len = 0;
-        }
-        cache.slots.clear();
-        cache.run_offsets.clear();
-        cache.run_offsets.reserve(inputs.len());
-        let mut off = 0usize;
-        for r in inputs {
-            cache.run_offsets.push(off);
-            off += r.sources.len();
-        }
-        cache.direct.clear();
-        cache.direct.resize(total_sources, EMPTY_SLOT);
-        cache.next = 0;
         cache.limit = limit;
-    }
-    /// Releases cached page buffers when a worker goes idle or leaves gathers.
-    pub(super) fn release_cache(&mut self, charge: &mut Option<Charge>) {
-        self.reset();
-        self.raw = Vec::new();
-        self.raw_len = 0;
-        if let Some(cache) = &mut self.cache {
-            cache.pages = Vec::new();
-            cache.slots = HashMap::new();
-            cache.run_offsets = Vec::new();
-            cache.direct = Vec::new();
-            cache.next = 0;
-            cache.limit = 0;
-        }
-        *charge = None;
-    }
-    #[cfg(test)]
-    pub(super) fn cached_bytes(&self) -> usize {
-        self.cache
-            .as_ref()
-            .map_or(0, |c| c.pages.iter().map(|p| p.raw.capacity()).sum())
-    }
-    /// Source addresses identify pages only within one pinned picture.
-    /// Keep the page buffers, but forget every address before reuse.
-    pub(super) fn begin_scan(&mut self) {
-        self.reset();
-        self.loads = 0;
-        let cache = self.cache.get_or_insert_with(Cache::default);
-        cache.limit = SCAN_PAGES;
         cache.slots.clear();
         cache.run_offsets.clear();
         cache.direct.clear();
@@ -639,6 +534,7 @@ impl Decoder {
             page.len = 0;
         }
         cache.next = 0;
+        cache
     }
     pub(super) fn retained_bytes(&self) -> usize {
         self.capacity()
@@ -770,9 +666,9 @@ impl Decoder {
                 }
             }
             self.raw_len = f.decoded_len;
-            self.loads += 1;
             #[cfg(any(test, feature = "diagnostics"))]
             {
+                self.loads += 1;
                 self.work.loads += 1;
                 self.work.decoded += f.decoded_len as u64;
                 if f.codec != Codec::None {
@@ -816,5 +712,60 @@ impl Decoder {
             return Ok(&page.raw[..page.len]);
         }
         Ok(&self.raw[..self.raw_len])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl Source {
+        pub(crate) fn damage(&mut self) {
+            let b = Arc::get_mut(&mut self.backing).unwrap();
+            b.data.bytes_mut()[self.start + frame::HEADER_LEN] ^= 1;
+        }
+
+        /// What holds a page, its bytes, and those of the page.
+        pub(crate) fn allocation(
+            &self,
+            page: usize,
+        ) -> (std::sync::Weak<dyn Send + Sync>, usize, usize) {
+            (
+                Arc::downgrade(&self.backing) as std::sync::Weak<dyn Send + Sync>,
+                self.backing_bytes(),
+                self.offset(page + 1) - self.offset(page),
+            )
+        }
+    }
+
+    impl Decoder {
+        pub(crate) fn cached_bytes(&self) -> usize {
+            self.cache
+                .as_ref()
+                .map_or(0, |c| c.pages.iter().map(|p| p.raw.capacity()).sum())
+        }
+    }
+
+    #[test]
+    fn flush_releases_large_frame_scratch_with_the_charge() {
+        let pool = ChunkPool::new(0);
+        let mut flush = Flush::new(Codec::Zstd, None);
+        let value = vec![42; 16 * TARGET];
+        let row = Record {
+            key: b"k",
+            seq: 1,
+            value: Value::Bytes(&value),
+        };
+        let mut files = Vec::new();
+        flush
+            .flush_streams(
+                &pool,
+                crate::PrefixFilter::None,
+                std::iter::once(row),
+                &mut files,
+            )
+            .unwrap();
+        assert_eq!(pool.ledger().held(Account::BuildWorkspace), 0);
+        assert!(flush.compressed.capacity() <= 2 * TARGET);
     }
 }

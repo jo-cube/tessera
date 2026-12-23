@@ -1,5 +1,6 @@
-//! Batched lookups: one index sort, table passes, then one ordered pass per
-//! run group. Values and metadata use reusable arenas; no per-key allocation.
+//! Group equal keys by input index, check the tables and then probe
+//! unresolved keys in order. Reuse buffers and return answers in input order.
+
 use super::*;
 use crate::run::{ReadWorkspace, waiting};
 use records::RecordCache;
@@ -28,7 +29,6 @@ pub(super) struct Workspace {
     order: Vec<usize>,
     probes: Vec<usize>,
     partitions: Vec<usize>,
-    touched: Vec<usize>,
     hits: Vec<Hit>,
     values: Vec<u8>,
     unresolved: usize,
@@ -39,10 +39,7 @@ pub(super) struct Workspace {
 
 impl Workspace {
     pub(super) fn retained_bytes(&self) -> usize {
-        (self.order.capacity()
-            + self.probes.capacity()
-            + self.partitions.capacity()
-            + self.touched.capacity())
+        (self.order.capacity() + self.probes.capacity() + self.partitions.capacity())
             * size_of::<usize>()
             + self.hits.capacity() * size_of::<Hit>()
             + self.values.capacity()
@@ -91,39 +88,32 @@ impl Workspace {
         self.unresolved = len;
     }
 
-    pub(super) fn prepare<K: AsRef<[u8]>>(&mut self, keys: &[K]) {
-        self.prepare_empty(keys.len());
-        self.order.extend(0..keys.len());
-        if !keys
-            .windows(2)
-            .all(|pair| pair[0].as_ref() <= pair[1].as_ref())
-        {
-            self.order
-                .sort_unstable_by(|&a, &b| keys[a].as_ref().cmp(keys[b].as_ref()));
-        }
-    }
-
-    pub(super) fn route_keys<K: AsRef<[u8]>>(
+    /// Sort indices once and route keys in caller order. The cut needs
+    /// only the span of partition numbers, not a sorted set.
+    pub(super) fn prepare(
         &mut self,
-        keys: &[K],
+        keys: &[&[u8]],
         rule: PartitionKey,
         count: usize,
-    ) {
-        self.partitions.clear();
-        self.touched.clear();
-        if count > 1 {
-            self.partitions.reserve(keys.len());
-            for key in keys {
-                let p = rule.partition_of(key.as_ref(), count);
-                self.partitions.push(p);
-                if !self.touched.contains(&p) {
-                    self.touched.push(p);
-                }
-            }
-            self.touched.sort_unstable();
-        } else {
-            self.touched.push(0);
+    ) -> Range<usize> {
+        self.prepare_empty(keys.len());
+        self.order.extend(0..keys.len());
+        if !keys.is_sorted() {
+            self.order.sort_unstable_by_key(|&i| keys[i]);
         }
+        self.partitions.clear();
+        if count == 1 || keys.is_empty() {
+            return 0..1;
+        }
+        self.partitions.reserve(keys.len());
+        let (mut first, mut last) = (count, 0);
+        for key in keys {
+            let p = rule.partition_of(key, count);
+            self.partitions.push(p);
+            first = first.min(p);
+            last = last.max(p);
+        }
+        first..last + 1
     }
 }
 
@@ -151,18 +141,18 @@ impl Workspace {
 
     /// Resolve distinct keys against their own tables in one cut. Duplicates
     /// share a range in the value arena, even for large values.
-    fn cut<'a, K: AsRef<[u8]>>(
+    pub(super) fn cut<'a>(
         &mut self,
-        keys: &[K],
+        keys: &[&[u8]],
         prefix: KeyPrefix,
         tables: impl Fn(usize) -> &'a [TableView],
         picture: Option<&catalog::Picture>,
         records: Option<&RecordCache>,
-    ) -> Result<(), ReadError> {
+    ) -> Result<(), CorruptRun> {
         let mut previous: Option<usize> = None;
         self.order.retain(|&i| {
             if let Some(j) = previous
-                && keys[i].as_ref() == keys[j].as_ref()
+                && keys[i] == keys[j]
             {
                 self.hits[i].source = Source::Duplicate(j);
                 self.unresolved -= 1;
@@ -172,19 +162,15 @@ impl Workspace {
             true
         });
         for &i in &self.order {
-            let key = keys[i].as_ref();
+            let key = keys[i];
             let p = self.partitions.get(i).copied().unwrap_or(0);
             let hit = &mut self.hits[i];
-            for table in tables(p) {
-                if table
-                    .read(prefix.key(key), |v| {
-                        hit.set(v.value, Source::TableOrCache, &mut self.values)
-                    })
-                    .is_some()
-                {
-                    self.unresolved -= 1;
-                    break;
-                }
+            if tables::lookup(tables(p), prefix.key(key), |v| {
+                hit.set(v.value, Source::TableOrCache, &mut self.values)
+            })
+            .is_some()
+            {
+                self.unresolved -= 1;
             }
         }
         if self.unresolved > 0
@@ -193,9 +179,11 @@ impl Workspace {
             if let Some(records) = records {
                 self.cached(keys, &prefix, picture.generation, records);
             }
-            self.picture(keys, picture)?;
-            if let Some(records) = records {
-                self.record(keys, &prefix, picture.generation, records);
+            if self.unresolved > 0 {
+                self.picture(keys, picture)?;
+                if let Some(records) = records {
+                    self.record(keys, &prefix, picture.generation, records);
+                }
             }
         }
         if self.order.len() != keys.len() {
@@ -210,11 +198,7 @@ impl Workspace {
 
     /// Visit files in key order within each row, newest row first. A deletion
     /// decides a key just like a value. Page addresses last only for this cut.
-    fn picture<K: AsRef<[u8]>>(
-        &mut self,
-        keys: &[K],
-        picture: &catalog::Picture,
-    ) -> Result<(), ReadError> {
+    fn picture(&mut self, keys: &[&[u8]], picture: &catalog::Picture) -> Result<(), CorruptRun> {
         use catalog::Data;
         if let Some(waiting) = &mut self.waiting {
             waiting.reset();
@@ -230,7 +214,7 @@ impl Workspace {
                     next += 1;
                     continue;
                 }
-                let Some(held) = row.at_or_after(keys[i].as_ref()) else {
+                let Some(held) = row.at_or_after(keys[i]) else {
                     break;
                 };
                 let (first, last) = held.bounds();
@@ -238,7 +222,7 @@ impl Workspace {
                 self.probes.clear();
                 while next < self.order.len() {
                     let index = self.order[next];
-                    let key = keys[index].as_ref();
+                    let key = keys[index];
                     if key > last {
                         break;
                     }
@@ -249,7 +233,7 @@ impl Workspace {
                     }
                     match data {
                         Data::Packed(run) => {
-                            if !run.excludes(key, &mut hit.hash) {
+                            if run.filter_matches(&mut hit.hash, key) != Some(false) {
                                 self.probes.push(index);
                             }
                         }
@@ -276,7 +260,7 @@ impl Workspace {
                     run.view()
                         .get_many(keys, &self.probes, &mut self.read, |i, found| {
                             if let Some(version) = found {
-                                self.hits[i].set(version.value, Source::Catalog, &mut self.values);
+                                self.hits[i].set(version, Source::Catalog, &mut self.values);
                                 self.unresolved -= 1;
                             }
                         })?;
@@ -286,30 +270,58 @@ impl Workspace {
         Ok(())
     }
 
-    pub(super) fn lookup_view<K: AsRef<[u8]>>(
+    pub(super) fn lookup_latest(
         &mut self,
-        keys: &[K],
+        keys: &[&[u8]],
+        shared: &handle::Shared,
+        space: &Keyspace,
+        slot: &mut Option<Arc<ReaderCache>>,
+    ) -> Result<()> {
+        // Nothing to pin or register. The caller already checked closed.
+        if keys.is_empty() {
+            if !space.live().load(Ordering::Acquire) {
+                return Err(Error::keyspace_dropped(space.name()));
+            }
+            self.prepare_empty(0);
+            return Ok(());
+        }
+        let core = &shared.core;
+        let slots = self.prepare(keys, core.partition_key, core.partitions.len());
+        let cache = core.reader_cache(slot);
+        let (_open, pins) = cache.pin(shared, space, slots, None)?;
+        let result = self.cut(
+            keys,
+            KeyPrefix::new(space.id()),
+            |p| pins.tables(Some(p)),
+            pins.picture(space.id()),
+            core.records.as_ref(),
+        );
+        pins.put(core, cache);
+        Ok(result?)
+    }
+
+    pub(super) fn lookup_view(
+        &mut self,
+        keys: &[&[u8]],
         view: &View,
         partition: PartitionKey,
-        prefix: KeyPrefix,
-    ) -> Result<(), ReadError> {
-        self.prepare(keys);
-        let count = view.part_ranges.len();
-        self.route_keys(keys, partition, count);
+        id: u32,
+    ) -> Result<(), CorruptRun> {
+        self.prepare(keys, partition, view.part_ranges.len());
         self.cut(
             keys,
-            prefix,
+            KeyPrefix::new(id),
             |p| view.tables_for(p),
-            view.picture(prefix),
+            view.picture(id),
             None,
         )
     }
 
     /// Resolves the keys the tables left that the record cache holds for
     /// the directory with `generation`.
-    fn cached<K: AsRef<[u8]>>(
+    fn cached(
         &mut self,
-        keys: &[K],
+        keys: &[&[u8]],
         prefix: &KeyPrefix,
         generation: u64,
         records: &RecordCache,
@@ -320,7 +332,7 @@ impl Workspace {
             }
             let start = self.values.len();
             self.values.extend_from_slice(prefix.as_bytes());
-            self.values.extend_from_slice(key.as_ref());
+            self.values.extend_from_slice(key);
             match records.get(&mut self.values, start, generation) {
                 Some(present) => {
                     hit.source = Source::TableOrCache;
@@ -334,9 +346,9 @@ impl Workspace {
 
     /// Records in the record cache what the runs gave each key that neither
     /// the tables nor the cache resolved.
-    fn record<K: AsRef<[u8]>>(
+    fn record(
         &mut self,
-        keys: &[K],
+        keys: &[&[u8]],
         prefix: &KeyPrefix,
         generation: u64,
         records: &RecordCache,
@@ -348,7 +360,7 @@ impl Workspace {
             }
             let start = values.len();
             values.extend_from_slice(prefix.as_bytes());
-            values.extend_from_slice(key.as_ref());
+            values.extend_from_slice(key);
             let value = hit.value.clone().map(|range| &values[range]);
             records.insert(&values[start..], generation, value);
             values.truncate(start);
@@ -363,12 +375,7 @@ impl Workspace {
         if self.hits.capacity() * size_of::<Hit>() > bytes {
             self.hits = Vec::new();
         }
-        for buf in [
-            &mut self.order,
-            &mut self.probes,
-            &mut self.partitions,
-            &mut self.touched,
-        ] {
+        for buf in [&mut self.order, &mut self.probes, &mut self.partitions] {
             if buf.capacity() * size_of::<usize>() > bytes {
                 *buf = Vec::new();
             }
@@ -384,43 +391,5 @@ impl Workspace {
         {
             self.waiting = None;
         }
-    }
-}
-
-impl Core {
-    /// Looks up `keys` in keyspace `keyspace` from one state, leaving the
-    /// values in `multi`. The caller resolves and routes keys before admission.
-    pub(super) fn multi_get(
-        &self,
-        keyspace: u32,
-        live: &std::sync::atomic::AtomicBool,
-        keys: &[&[u8]],
-        cache_slot: &mut Option<Arc<ReaderCache>>,
-        multi: &mut Workspace,
-    ) -> Result<()> {
-        multi.prepare(keys);
-        if keys.is_empty() {
-            if !live.load(std::sync::atomic::Ordering::Acquire) {
-                return Err(UpdateError::KeyspaceDropped.into());
-            }
-            return Ok(());
-        }
-        let cache = self.reader_cache(cache_slot);
-        let pool = &self.waves;
-        let first = multi.touched[0];
-        let slots = first..multi.touched.last().unwrap() + 1;
-        let pins = pins::Pins::take(self, pool, cache, keyspace, slots);
-        if !live.load(Ordering::Acquire) {
-            return Err(UpdateError::KeyspaceDropped.into());
-        }
-        let result = multi.cut(
-            keys,
-            KeyPrefix::new(keyspace),
-            |p| pins.tables(Some(p)),
-            pins.picture(keyspace),
-            self.records.as_ref(),
-        );
-        pins.put(self, cache);
-        Ok(result?)
     }
 }

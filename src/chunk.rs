@@ -4,6 +4,11 @@
 //! limit, which the writer ceiling leaves out.
 //! Shared ownership returns an allocation only after its last user releases it,
 //! bounding idle capacity without constraining live data.
+//!
+//! Slack and diagnostic counts use relaxed operations. Each number has
+//! its own modification order, and none publishes the bytes it counts.
+//! The free list mutex hands storage to its next owner. The arena size
+//! is set before sharing the engine, so it needs no ordering of its own.
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -13,21 +18,13 @@ use crate::ledger::Ledger;
 pub(crate) const CHUNK_BYTES: usize = 1 << 20;
 const MAX_RESERVE_BYTES: usize = 32 << 20;
 
-/// The free reserve's bound `R`: `min(32 MiB, limit / 32)` in whole chunks,
+/// The free reserve's bound `R`: `min(32 MiB, limit / 128)` in whole chunks,
 /// or 32 MiB without a limit.
 pub(crate) fn free_reserve(memory_limit: Option<usize>) -> usize {
     let bytes = memory_limit.map_or(MAX_RESERVE_BYTES, |limit| {
-        (limit / 32).min(MAX_RESERVE_BYTES)
+        (limit / 128).min(MAX_RESERVE_BYTES)
     });
     bytes / CHUNK_BYTES * CHUNK_BYTES
-}
-
-#[derive(Debug)]
-struct State {
-    free: Vec<Box<[u8]>>,
-    /// Bytes checked out, including short arena pages.
-    in_use: usize,
-    limit: usize,
 }
 
 /// Per-partition usage counters, cache-line isolated so writers in different
@@ -35,32 +32,29 @@ struct State {
 #[repr(align(128))]
 #[derive(Default, Debug)]
 pub(crate) struct UsageSlot {
-    /// Checked-out chunk capacity assigned to this slot; changes per chunk.
-    capacity: AtomicUsize,
-    /// Logically charged bytes across checked-out chunks assigned to this slot.
-    used: AtomicUsize,
-    /// Admitted key and value bytes ingested through this slot.
+    /// Capacity still to be paid for by the chunk's owner. One atomic
+    /// per slot keeps checkout, partial use and return indivisible.
+    slack: AtomicUsize,
+    #[cfg(any(test, feature = "diagnostics"))]
     ingested: AtomicU64,
 }
 
 impl UsageSlot {
     pub(crate) fn slack(&self) -> usize {
-        self.capacity
-            .load(Ordering::Relaxed)
-            .saturating_sub(self.used.load(Ordering::Relaxed))
+        self.slack.load(Ordering::Relaxed)
     }
 
     pub(crate) fn returned(&self, used: usize, capacity: usize) {
-        self.used.fetch_sub(used, Ordering::Relaxed);
-        self.capacity.fetch_sub(capacity, Ordering::Relaxed);
+        self.slack.fetch_sub(capacity - used, Ordering::Relaxed);
     }
 }
 
 #[derive(Debug)]
 struct Pool {
-    state: Mutex<State>,
+    free: Mutex<Vec<Box<[u8]>>>,
+    limit: usize,
     arena_bytes: AtomicUsize,
-    /// Partitioned `used` and `raw_bytes_ingested` counters, summed on read.
+    /// Partitioned slack and ingestion counters, summed on read.
     slots: Arc<[UsageSlot]>,
     counters: Counters,
     /// The memory ledger of the engine this pool belongs to.
@@ -121,10 +115,6 @@ impl Counters {
 pub(crate) struct ChunkPool(Arc<Pool>);
 
 impl ChunkPool {
-    pub(crate) fn new(reserve_bytes: usize) -> Self {
-        Self::with_slots(reserve_bytes, 1)
-    }
-
     pub(crate) fn with_slots(reserve_bytes: usize, slots: usize) -> Self {
         let count = slots.max(1);
         let ledger = Ledger::new();
@@ -132,11 +122,8 @@ impl ChunkPool {
         ledger.track_pool(Arc::clone(&slots));
         Self(Arc::new(Pool {
             arena_bytes: AtomicUsize::new(CHUNK_BYTES),
-            state: Mutex::new(State {
-                free: Vec::new(),
-                in_use: 0,
-                limit: reserve_bytes / CHUNK_BYTES,
-            }),
+            free: Mutex::default(),
+            limit: reserve_bytes / CHUNK_BYTES,
             slots,
             counters: Counters::default(),
             ledger,
@@ -158,6 +145,9 @@ impl ChunkPool {
 
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub(crate) fn counters(&self) -> BuildCounters {
+        #[cfg(not(any(test, feature = "diagnostics")))]
+        let ingested = 0;
+        #[cfg(any(test, feature = "diagnostics"))]
         let ingested: u64 = self
             .0
             .slots
@@ -171,12 +161,17 @@ impl ChunkPool {
         self.ingested_in(self.default_slot(), bytes);
     }
 
-    pub(crate) fn ingested_in(&self, slot: usize, bytes: usize) {
-        self.0.slots[self.slot_index(slot)]
+    #[inline]
+    pub(crate) fn ingested_in(&self, _slot: usize, _bytes: usize) {
+        #[cfg(any(test, feature = "diagnostics"))]
+        self.0.slots[self.slot_index(_slot)]
             .ingested
-            .fetch_add(bytes as u64, Ordering::Relaxed);
+            .fetch_add(_bytes as u64, Ordering::Relaxed);
     }
     pub(crate) fn reused(&self, stored: usize) {
+        if !crate::COUNT_WORK {
+            return;
+        }
         self.0
             .counters
             .blocks_reused
@@ -191,6 +186,9 @@ impl ChunkPool {
     }
 
     pub(crate) fn compressed_many(&self, blocks: u64, raw: usize, stored: usize) {
+        if !crate::COUNT_WORK {
+            return;
+        }
         let counters = &self.0.counters;
         counters
             .blocks_compressed
@@ -221,14 +219,15 @@ impl ChunkPool {
             .each_ref()
             .map(|slot| slot.each_ref().map(|n| n.load(Ordering::Relaxed)))
     }
-    /// Set once before the first write. A sparse table can otherwise
+    /// Set before the first write. A sparse table can otherwise
     /// leave one full chunk per partition pinned by every snapshot.
-    pub(crate) fn limit_arena(&self, limit: usize, partitions: usize) -> usize {
+    pub(crate) fn limit_arena(&self, limit: usize, partitions: usize) {
         let size = (limit / (256 * partitions)).clamp(32 << 10, CHUNK_BYTES);
         self.0.arena_bytes.store(size, Ordering::Relaxed);
-        let mut state = self.0.state.lock().unwrap();
-        state.limit = state.limit.min(limit / 128 / CHUNK_BYTES);
-        state.limit * CHUNK_BYTES
+    }
+
+    pub(crate) fn reserve_limit(&self) -> usize {
+        self.0.limit * CHUNK_BYTES
     }
 
     pub(crate) fn arena_bytes(&self) -> usize {
@@ -246,19 +245,14 @@ impl ChunkPool {
         } else {
             self.arena_bytes()
         };
-        let bytes = {
-            let mut state = self
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            state.in_use += capacity;
-            self.0.slots[slot]
-                .capacity
-                .fetch_add(capacity, Ordering::Relaxed);
-            (capacity == CHUNK_BYTES)
-                .then(|| state.free.pop())
-                .flatten()
+        self.0.ledger.checkout(capacity);
+        self.0.slots[slot]
+            .slack
+            .fetch_add(capacity, Ordering::Relaxed);
+        let bytes = if capacity == CHUNK_BYTES && self.0.limit != 0 {
+            self.0.free.lock().unwrap_or_else(|e| e.into_inner()).pop()
+        } else {
+            None
         }
         .unwrap_or_else(|| vec![0; capacity].into_boxed_slice());
         Chunk {
@@ -270,43 +264,15 @@ impl ChunkPool {
         }
     }
 
-    /// (free reserve bytes, checked-out bytes, reserve cap bytes).
-    #[cfg(test)]
+    /// Free bytes, checked-out bytes and the free cap. The ledger already
+    /// samples slack for engine statistics, so skip the partition walk.
     pub(crate) fn stats(&self) -> (usize, usize, usize) {
-        let (reserve, in_use, cap, _) = self.accounting();
-        (reserve, in_use, cap)
-    }
-    /// A coherent snapshot, including capacity beyond logically charged bytes.
-    pub(crate) fn accounting(&self) -> (usize, usize, usize, usize) {
-        let state = self
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let used: usize = self
-            .0
-            .slots
-            .iter()
-            .map(|slot| slot.used.load(Ordering::Relaxed))
-            .sum();
+        let free = self.0.free.lock().unwrap_or_else(|e| e.into_inner()).len();
         (
-            state.free.len() * CHUNK_BYTES,
-            state.in_use,
-            state.limit * CHUNK_BYTES,
-            state.in_use.saturating_sub(used),
+            free * CHUNK_BYTES,
+            self.0.ledger.checked_out(),
+            self.reserve_limit(),
         )
-    }
-    #[cfg(test)]
-    pub(crate) fn trim(&self) {
-        let dropped = {
-            let mut state = self
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            std::mem::take(&mut state.free)
-        };
-        drop(dropped);
     }
 }
 
@@ -332,25 +298,7 @@ impl Chunk {
     }
 
     pub(crate) fn exact_parts(parts: &[&[u8]]) -> Self {
-        let bytes = parts.concat().into_boxed_slice();
-        Self {
-            bytes,
-            pool: Weak::new(),
-            used: 0,
-            slot: 0,
-            ledger: None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_used(&mut self, used: usize) {
-        if used == self.used {
-            return;
-        }
-        if let Some(pool) = self.pool.upgrade() {
-            Self::update_pool_used(&pool, self.slot, self.used, used);
-        }
-        self.used = used;
+        Self::exact(parts.concat())
     }
 
     /// Updates used bytes using the caller's strong handle to this chunk's
@@ -359,18 +307,15 @@ impl Chunk {
         if used == self.used {
             return;
         }
+        debug_assert!(used <= self.bytes.len());
         debug_assert!(self.pool.ptr_eq(&Arc::downgrade(&pool.0)));
-        Self::update_pool_used(&pool.0, self.slot, self.used, used);
-        self.used = used;
-    }
-
-    fn update_pool_used(pool: &Pool, slot: usize, old: usize, new: usize) {
-        let counter = &pool.slots[slot].used;
-        if new > old {
-            counter.fetch_add(new - old, Ordering::Relaxed);
+        let counter = &pool.0.slots[self.slot].slack;
+        if used > self.used {
+            counter.fetch_sub(used - self.used, Ordering::Relaxed);
         } else {
-            counter.fetch_sub(old - new, Ordering::Relaxed);
+            counter.fetch_add(self.used - used, Ordering::Relaxed);
         }
+        self.used = used;
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
@@ -397,16 +342,17 @@ impl Clone for Chunk {
 
 impl Drop for Chunk {
     fn drop(&mut self) {
-        if let Some(pool) = self.pool.upgrade() {
-            let mut state = pool.state.lock().unwrap_or_else(|error| error.into_inner());
-            pool.ledger
-                .return_chunk(self.slot, self.used, self.bytes.len());
-            state.in_use -= self.bytes.len();
-            if self.bytes.len() == CHUNK_BYTES && state.free.len() < state.limit {
-                state.free.push(std::mem::take(&mut self.bytes));
-            }
-        } else if let Some(ledger) = &self.ledger {
+        if let Some(ledger) = &self.ledger {
             ledger.return_chunk(self.slot, self.used, self.bytes.len());
+        }
+        if self.bytes.len() == CHUNK_BYTES
+            && let Some(pool) = self.pool.upgrade()
+            && pool.limit != 0
+        {
+            let mut free = pool.free.lock().unwrap_or_else(|e| e.into_inner());
+            if free.len() < pool.limit {
+                free.push(std::mem::take(&mut self.bytes));
+            }
         }
     }
 }
@@ -422,108 +368,76 @@ impl fmt::Debug for Chunk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Rng;
 
+    impl ChunkPool {
+        pub(crate) fn new(reserve_bytes: usize) -> Self {
+            Self::with_slots(reserve_bytes, 1)
+        }
+    }
+
+    /// What chunks were taken for and do not use is charged as slack, by
+    /// whichever slot, whatever is copied, resized or returned.
     #[test]
-    fn pool_ledger_counts_slack_through_reuse_clone_and_trim() {
-        let pool = ChunkPool::with_slots(CHUNK_BYTES, 3);
-        let check = || {
-            let (_, _, _, slack) = pool.accounting();
-            assert_eq!(pool.ledger().used(), slack);
-        };
-        check();
-        let mut first = pool.take_in(0);
-        let mut second = pool.take_in(2);
-        check();
-        first.set_used_in(&pool, 1000);
-        second.set_used_in(&pool, 3000);
-        check();
-        let copy = first.clone();
-        check();
-        first.set_used_in(&pool, 400);
-        check();
-        drop(second);
-        check();
-        let reused = pool.take_in(1);
-        check();
-        drop((first, copy, reused));
-        check();
-        pool.trim();
-        check();
-        assert_eq!(pool.ledger().used(), 0);
+    fn the_unused_part_of_every_chunk_taken_is_charged() {
+        let pool = ChunkPool::with_slots(2 * CHUNK_BYTES, 3);
+        let ledger = pool.ledger();
+        let mut rng = Rng(5);
+        let mut held: Vec<Chunk> = Vec::new();
+        let mut free = 0;
+        for _ in 0..2_000 {
+            let at = rng.below(held.len() + 1);
+            match rng.below(4) {
+                _ if at == held.len() => {
+                    held.push(pool.take_in(rng.below(3)));
+                    free = usize::saturating_sub(free, CHUNK_BYTES);
+                }
+                0 if held.len() < 8 => {
+                    held.push(held[at].clone());
+                    free = usize::saturating_sub(free, CHUNK_BYTES);
+                }
+                1 | 2 => held[at].set_used_in(&pool, rng.below(CHUNK_BYTES + 1)),
+                _ => {
+                    held.swap_remove(at);
+                    free = (free + CHUNK_BYTES).min(2 * CHUNK_BYTES);
+                }
+            }
+            let taken = held.len() * CHUNK_BYTES;
+            let slack = taken - held.iter().map(|chunk| chunk.used).sum::<usize>();
+            assert_eq!(pool.stats(), (free, taken, 2 * CHUNK_BYTES));
+            assert_eq!([ledger.checked_out(), ledger.used()], [taken, slack]);
+            // The cheap bound of writers never refuses what the sum admits.
+            for ceiling in [slack, slack + 1, taken, taken + 1] {
+                assert_eq!(ledger.admission_used(ceiling) < ceiling, slack < ceiling);
+            }
+        }
     }
 
     #[test]
-    fn pool_ledger_counts_slack_until_the_chunk_outliving_its_pool_drops() {
+    fn a_returned_chunk_is_reused_as_it_was() {
+        let pool = ChunkPool::new(CHUNK_BYTES);
+        let mut chunk = pool.take();
+        chunk.bytes_mut()[7] = 91;
+        let address = chunk.bytes().as_ptr();
+        drop(chunk);
+        // Allocations of other sizes never join the reserve.
+        drop(Chunk::exact(vec![4; CHUNK_BYTES + 1]));
+        let reused = pool.take();
+        assert_eq!((reused.bytes().as_ptr(), reused.bytes()[7]), (address, 91));
+    }
+
+    #[test]
+    fn a_chunk_outlives_its_pool_and_stays_charged() {
         let pool = ChunkPool::new(CHUNK_BYTES);
         let ledger = Arc::clone(pool.ledger());
         let mut chunk = pool.take();
+        chunk.bytes_mut()[0] = 42;
         chunk.set_used_in(&pool, 123);
         drop(pool);
+        assert_eq!(chunk.bytes()[0], 42);
         assert_eq!(ledger.used(), CHUNK_BYTES - 123);
         drop(chunk);
         assert_eq!(ledger.used(), 0);
-    }
-
-    #[test]
-    fn reuse_returns_the_same_allocation_and_only_keeps_the_reserve() {
-        let pool = ChunkPool::new(CHUNK_BYTES);
-        let mut first = pool.take();
-        first.bytes_mut()[7] = 91;
-        let address = first.bytes().as_ptr();
-        let second = pool.take();
-        assert_eq!(pool.stats(), (0, 2 * CHUNK_BYTES, CHUNK_BYTES));
-        drop(first);
-        drop(second);
-        assert_eq!(pool.stats(), (CHUNK_BYTES, 0, CHUNK_BYTES));
-        // Free chunks are not charged.
-        assert_eq!(pool.ledger().used(), 0);
-        let reused = pool.take();
-        assert_eq!(reused.bytes().as_ptr(), address);
-        assert_eq!(reused.bytes()[7], 91);
-        assert_eq!(pool.stats(), (0, CHUNK_BYTES, CHUNK_BYTES));
-    }
-
-    #[test]
-    fn exact_allocations_do_not_raise_or_fill_the_reserve() {
-        let pool = ChunkPool::new(CHUNK_BYTES);
-        let chunks = [pool.take(), pool.take(), pool.take()];
-        let oversized = Chunk::exact(vec![4; CHUNK_BYTES + 1]);
-        drop(chunks);
-        assert_eq!(pool.stats(), (CHUNK_BYTES, 0, CHUNK_BYTES));
-        drop(oversized);
-        assert_eq!(pool.stats(), (CHUNK_BYTES, 0, CHUNK_BYTES));
-    }
-
-    #[test]
-    fn the_last_owner_can_outlive_the_engine_pool() {
-        let pool = ChunkPool::new(CHUNK_BYTES);
-        let mut chunk = pool.take();
-        chunk.bytes_mut()[0] = 42;
-        drop(pool);
-        assert_eq!(chunk.bytes()[0], 42);
-        drop(chunk);
-    }
-
-    #[test]
-    fn accounting_tracks_used_bytes_across_updates_and_drops() {
-        let pool = ChunkPool::new(2 * CHUNK_BYTES);
-        let mut first = pool.take();
-        let mut second = pool.take();
-        assert_eq!(
-            pool.accounting(),
-            (0, 2 * CHUNK_BYTES, 2 * CHUNK_BYTES, 2 * CHUNK_BYTES)
-        );
-        first.set_used(1000);
-        second.set_used(3000);
-        assert_eq!(pool.accounting().3, 2 * CHUNK_BYTES - 4000);
-        first.set_used(400);
-        assert_eq!(pool.accounting().3, 2 * CHUNK_BYTES - 3400);
-        drop(first);
-        assert_eq!(pool.accounting().3, CHUNK_BYTES - 3000);
-        drop(second);
-        assert_eq!(pool.accounting(), (2 * CHUNK_BYTES, 0, 2 * CHUNK_BYTES, 0));
-        pool.trim();
-        assert_eq!(pool.accounting(), (0, 0, 2 * CHUNK_BYTES, 0));
     }
 
     #[test]
@@ -593,16 +507,11 @@ mod tests {
             drop(txs);
 
             mid_barrier.wait();
-            let (reserve, in_use, cap, unaccounted) = pool.accounting();
-            assert_eq!(reserve, 0);
-            assert_eq!(in_use, expected_chunks * CHUNK_BYTES);
-            assert_eq!(cap, SLOTS * CHUNK_BYTES);
-            assert_eq!(
-                unaccounted,
-                expected_chunks * CHUNK_BYTES - SLOTS * expected_used_per_slot
-            );
+            let taken = expected_chunks * CHUNK_BYTES;
+            assert_eq!(pool.stats(), (0, taken, SLOTS * CHUNK_BYTES));
             assert_eq!(pool.counters().raw_bytes_ingested, expected_ingested);
-            assert_eq!(pool.ledger().used(), unaccounted);
+            let slack = taken - SLOTS * expected_used_per_slot;
+            assert_eq!(pool.ledger().used(), slack);
             release_barrier.wait();
 
             for producer in producers {
@@ -612,20 +521,17 @@ mod tests {
             assert_eq!(dropped, expected_chunks);
         });
 
-        assert_eq!(
-            pool.accounting(),
-            (SLOTS * CHUNK_BYTES, 0, SLOTS * CHUNK_BYTES, 0)
-        );
+        assert_eq!(pool.stats(), (SLOTS * CHUNK_BYTES, 0, SLOTS * CHUNK_BYTES));
         assert_eq!(pool.counters().raw_bytes_ingested, expected_ingested);
         assert_eq!(pool.ledger().used(), 0);
     }
 
     #[test]
-    fn the_free_reserve_is_a_thirty_second_of_the_limit_up_to_32_mib() {
+    fn the_free_reserve_is_a_128th_of_the_limit_in_whole_chunks_up_to_32_mib() {
         assert_eq!(free_reserve(None), 32 << 20);
         assert_eq!(free_reserve(Some(20 << 30)), 32 << 20);
-        assert_eq!(free_reserve(Some(256 << 20)), 8 << 20);
-        assert_eq!(free_reserve(Some(100 << 20)), 3 << 20);
+        assert_eq!(free_reserve(Some(256 << 20)), 2 << 20);
+        assert_eq!(free_reserve(Some(100 << 20)), 0);
         assert_eq!(free_reserve(Some(2 << 20)), 0);
     }
 }

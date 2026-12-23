@@ -3,6 +3,13 @@
 use super::*;
 
 impl RecordCache {
+    /// Records held, read under each shard's lock.
+    pub(in crate::engine) fn len(&self) -> usize {
+        self.shards.iter().map(|shard| shard.lock().map.len()).sum()
+    }
+}
+
+impl RecordCache {
     /// The generation and value cached for `key`, if any.
     pub(in crate::engine) fn entry(&self, key: &[u8]) -> Option<(u64, Option<Vec<u8>>)> {
         let (_, shard) = self.shard(key);

@@ -5,7 +5,7 @@ use super::*;
 use crate::engine::options::MAX_PARTITIONS;
 
 /// Number of partition indices stored inline before allocating a vector.
-pub(in crate::engine) const INLINE_OPS: usize = wide::PARALLEL_OPS - 1;
+pub(in crate::engine) const INLINE_OPS: usize = 31;
 
 /// The operations of a batch that route to one partition, in input order,
 /// borrowed from the batch.
@@ -103,8 +103,6 @@ impl<'a> Slice<'a> {
             .iter()
             .map(|&id| (id, Arc::clone(self.batch.live_flag(id))))
             .collect();
-        out.mixed = self.keyspaces.len() > 1;
-        out.first_partition = out.operations.first().map(|op| op.partition);
         out.has_put = !self.all_deletes;
         out
     }
@@ -226,7 +224,7 @@ impl Core {
                 }
                 _ => {
                     let single;
-                    let keyspaces = if batch.mixed {
+                    let keyspaces = if batch.live.len() > 1 {
                         mixed_keyspaces.clear();
                         for &i in indices {
                             let id = batch.operations[i].keyspace;

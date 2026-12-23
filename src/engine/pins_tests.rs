@@ -107,7 +107,7 @@ fn a_read_finds_one_state_whatever_happens_while_it_pins() {
         let world = World::new(seed);
         let steps = Arc::new(AtomicUsize::new(0));
         let (weak, counted) = (Arc::downgrade(&world), Arc::clone(&steps));
-        *world.engine.core.during_pin.lock().unwrap() = Some(Arc::new(move || {
+        world.engine.core.hooks.during_pin.set(move |()| {
             let step = counted.fetch_add(1, Ordering::Relaxed);
             // A reader starts again when something happened: let it finish.
             if step % 16 < 10
@@ -117,7 +117,7 @@ fn a_read_finds_one_state_whatever_happens_while_it_pins() {
                     world.act();
                 }
             }
-        }));
+        });
         let (engine, ks) = (&world.engine, &world.ks);
         let mut reader = engine.reader();
         let mut held = Vec::new();
@@ -195,7 +195,7 @@ fn a_read_finds_one_state_whatever_happens_while_it_pins() {
             assert_eq!(all(&mut snapshot.reader(), ks), then);
         }
         drop(reader);
-        *engine.core.during_pin.lock().unwrap() = None;
+        engine.core.hooks.during_pin.clear();
         assert!(steps.load(Ordering::Relaxed) > 300);
     }
 }
@@ -209,9 +209,9 @@ fn a_reader_pins_again_only_after_a_freeze_or_publication() {
     let steps = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&steps);
     ks.put(b"a", b"0").unwrap();
-    *engine.core.during_pin.lock().unwrap() = Some(Arc::new(move || {
+    engine.core.hooks.during_pin.set(move |()| {
         counted.fetch_add(1, Ordering::Relaxed);
-    }));
+    });
     let mut reader = engine.reader();
     let mut pinned_by = |value: &[u8]| {
         let before = steps.load(Ordering::Relaxed);
@@ -369,13 +369,13 @@ fn read_during_bulk_publication(snapshot: bool) {
     let ks = engine.keyspace("items").unwrap();
     let writer = engine.clone();
     let target = ks.clone();
-    *engine.core.during_pin.lock().unwrap() = Some(Arc::new(move || {
-        writer.core.during_pin.lock().unwrap().take();
+    engine.core.hooks.during_pin.set(move |()| {
+        writer.core.hooks.during_pin.clear();
         target.put(b"a", b"first").unwrap();
         let mut batch = WriteBatch::new();
         batch.put(&target, b"b", b"second");
         writer.write(&batch).unwrap();
-    }));
+    });
 
     let found = if snapshot {
         all(&mut engine.snapshot().reader(), &ks)
@@ -386,4 +386,58 @@ fn read_during_bulk_publication(snapshot: bool) {
         !found.contains_key(&b"b"[..]) || found.contains_key(&b"a"[..]),
         "snapshot={snapshot}, {found:?}"
     );
+}
+
+#[test]
+fn bulk_loads_skip_tables_only_when_files_cover_every_write() {
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let ks = engine.keyspace("items").unwrap();
+    for key in [b"a", b"b", b"c"] {
+        let mut batch = WriteBatch::new();
+        batch.put(&ks, key, key);
+        let seq = engine.ingest_sorted(&batch).unwrap();
+        let snap = engine.snapshot();
+        assert_eq!(snap.last_seq(), seq);
+        assert_eq!(snap.reader().get(&ks, key).unwrap(), Some(key.as_slice()));
+        assert_eq!(snap.view.tables.is_empty(), key != b"c");
+        if key == b"b" {
+            ks.put(b"other", b"active").unwrap();
+        }
+    }
+    assert_eq!(
+        engine.reader().get(&ks, b"other").unwrap(),
+        Some(&b"active"[..])
+    );
+}
+
+#[test]
+fn a_snapshot_during_drop_releases_the_dropped_picture() {
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let ks = engine.keyspace("items").unwrap();
+    ks.put(b"k", b"v").unwrap();
+    engine.flush().unwrap();
+    engine.wait_for_compaction().unwrap();
+    let core = &engine.core;
+    let before = engine.snapshot();
+    // Pause the drop between removing the name and removing the picture.
+    let parts = core.write_all_partitions();
+    let mut shared = core.write_shared();
+    assert!(shared.remove_keyspace("items", &core.gates.dir_version));
+    let after = std::thread::scope(|scope| {
+        let reads = &core.resources.catalog_read_locks;
+        let n = reads.load(Ordering::Relaxed);
+        let taking = scope.spawn(|| engine.snapshot());
+        crate::test_support::wait_until(|| reads.load(Ordering::Relaxed) > n);
+        let retired = core.waves.remove(core, ks.id());
+        drop(shared);
+        drop(parts);
+        drop(retired);
+        taking.join().unwrap()
+    });
+    assert_eq!(before.reader().get(&ks, b"k").unwrap(), Some(&b"v"[..]));
+    assert_eq!(
+        after.reader().get(&ks, b"k").unwrap_err().kind(),
+        ErrorKind::KeyspaceDropped
+    );
+    assert!(!after.view.pictures.contains_key(&ks.id()));
 }

@@ -39,7 +39,8 @@ pub(crate) fn segments_slice(bytes: &[u8], delim: u8, count: usize) -> Option<&[
 /// runs or run-level filters (see [`PrefixFilter`]). It decides what one
 /// partition can serve alone:
 ///
-/// - A [`WriteBatch`] whose keys share routing bytes locks one partition.
+/// - A [`WriteBatch`] whose keys share routing bytes can use one partition's
+///   write queue. Rotation and ingestion can still involve other partitions.
 /// - [`Reader::prefix`] reads one partition when its prefix contains a
 ///   complete partition key, and [`Reader::range`] when the longest common
 ///   prefix of its two bounds does. Other scans, and every scan under
@@ -86,7 +87,7 @@ pub enum PartitionKey {
     /// none. If it returns `n` for a scan prefix, it must return `n` for every
     /// key starting with that prefix, or scans may miss keys.
     ///
-    /// Rules compare equal by function identity ([`std::ptr::fn_addr_eq`]).
+    /// Equality compares function addresses (see [`std::ptr::fn_addr_eq`]).
     Custom(fn(&[u8]) -> Option<usize>),
 }
 
@@ -149,10 +150,9 @@ impl PartitionKey {
 /// Which prefix of a key a keyspace indexes in its runs' prefix Bloom filters:
 /// the per-keyspace rule set through [`KeyspaceOptions`].
 ///
-/// When enabled, runs built for that keyspace carry a blocked Bloom filter
-/// over the distinct prefixes the rule finds in their keys (always on
-/// non-bottom runs, and on bottom runs when at least 16 records share each
-/// distinct prefix). A [`Reader::prefix`] whose prefix contains a complete
+/// Builders can omit filters that exceed their budget. On the oldest runs
+/// each depth also needs at least 16 records per distinct prefix on average.
+/// A [`Reader::prefix`] whose prefix contains a complete
 /// filter prefix, or a [`Reader::range`] whose two bounds share one, skips
 /// any run whose filter rules that prefix out without decoding a block. Keys
 /// the rule does not fit add nothing to the filter; such a key never starts
@@ -202,7 +202,7 @@ pub enum PrefixFilter {
     /// `delim` (`count >= 1`; levels past 64 are not indexed), indexed
     /// together in one filter per run.
     ///
-    /// A scan at any indexed level skips runs that cannot hold its prefix. On
+    /// A negative probe can rule out a file before decoding a block. On
     /// bottom runs each level faces the 16-record density gate on its own, so
     /// a run keeps whichever levels are dense enough and a finer scan falls
     /// back to the deepest kept coarser level.
@@ -265,7 +265,8 @@ impl PrefixFilter {
     }
 
     /// Canonical tag persisted in manifests and beside each run's prefix
-    /// filter: 0 for [`None`](Self::None), bijective over all valid rules.
+    /// filter. Zero means [`None`](Self::None). Lengths and counts saturate
+    /// at `u32::MAX`, beyond the length of any key.
     pub(crate) fn tag(self) -> u64 {
         match self {
             Self::None => 0,
@@ -429,23 +430,31 @@ impl SharedState {
         self.keyspaces.get(&id).ok_or(UpdateError::KeyspaceDropped)
     }
 
-    /// The live keyspace `id`, which the caller knows is live.
-    pub(super) fn space_mut(&mut self, id: u32) -> &mut KeyspaceState {
-        self.keyspaces.get_mut(&id).expect("a live keyspace")
-    }
-
     /// Creates keyspace `name` with the next ID.
     pub(super) fn create_keyspace(
         &mut self,
         name: &str,
         prefix_filter: PrefixFilter,
         dir_version: &AtomicU64,
-    ) -> Result<u32, UpdateError> {
+    ) -> Result<u32> {
         if self.keyspaces.len() >= MAX_KEYSPACES {
-            return Err(UpdateError::Keyspaces);
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "cannot create {name:?} with {MAX_KEYSPACES} live keyspaces. Reuse a keyspace or drop an unused one"
+                ),
+            ));
         }
         let id = self.next_keyspace;
-        self.next_keyspace = id.checked_add(1).ok_or(UpdateError::Keyspaces)?;
+        self.next_keyspace = id.checked_add(1).ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "cannot create {name:?} because all keyspace IDs have been used. \
+                     Move the data to a new store"
+                ),
+            )
+        })?;
         let name: Arc<str> = Arc::from(name);
         self.names.insert(Arc::clone(&name), id);
         self.keyspaces
@@ -466,6 +475,41 @@ impl SharedState {
         space.live.store(false, Ordering::Release);
         self.live_ids = self.keyspaces.keys().copied().collect();
         dir_version.fetch_add(1, Ordering::Release);
+        true
+    }
+}
+
+impl Core {
+    /// Drops keyspace `name` and retires its runs, and returns whether it
+    /// was live. Snapshots keep what they hold. Its memtable records stay
+    /// charged until the next flush leaves them out.
+    ///
+    /// Holding every partition lock and the state lock keeps any in-flight
+    /// write from reading or publishing after this; a batch built outside the
+    /// lock checks its keyspaces when it publishes. It does not wait for a
+    /// flush or compaction in progress: each checks the keyspace under the
+    /// state lock when it publishes, and publishes no runs for it if gone.
+    pub(super) fn drop_keyspace(&self, name: &str) -> bool {
+        if !self.read_shared().names.contains_key(name) {
+            return false;
+        }
+        let _parts = self.write_all_partitions();
+        let mut shared = self.write_shared();
+        let Some(&id) = shared.names.get(name) else {
+            return false;
+        };
+        if !shared.remove_keyspace(name, &self.gates.dir_version) {
+            return false;
+        }
+        let retired = self.waves.remove(self, id);
+        drop(shared);
+        drop(_parts);
+        drop(retired);
+        if let Some(records) = &self.records {
+            records.forget_prefix(KeyPrefix::new(id).as_bytes());
+        }
+        self.evict_reader_caches();
+        self.ingest_gate.notify();
         true
     }
 }

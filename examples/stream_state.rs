@@ -35,7 +35,7 @@ fn number(space: &Keyspace, key: &[u8]) -> tessera::Result<u64> {
 
 const FIRST_OPEN: &[u8] = b"first-open";
 
-/// Commit each slice with its exclusive end offset, even within a single poll.
+/// Apply each slice with its exclusive end offset. A checkpoint saves both.
 fn poll(engine: &Engine, size: u64) -> tessera::Result<()> {
     let state = engine.keyspace("state")?;
     let offsets = engine.keyspace("offsets")?;
@@ -184,8 +184,8 @@ fn verify(engine: &Engine, end: u64) -> tessera::Result<()> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::temp_dir().join(format!("tessera-stream-{}", std::process::id()));
     std::fs::create_dir(&dir)?;
-    // Keys start with their stream partition (`p0/...`): route by it, so each
-    // poll's batch and its window reads lock one memtable partition.
+    // A poll can span several partitions and windows. Each slice uses
+    // the same stream prefix (such as `p0/`) for state, counters and offset.
     let mut options = Options::default();
     options.partition_key = PartitionKey::Segments {
         delim: b'/',

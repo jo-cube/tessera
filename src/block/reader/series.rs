@@ -173,10 +173,7 @@ impl BlockPosition {
         self.gathered_len = 0;
         self.state.index += 1;
         self.state.meta += usize::from(self.state.index == self.state.suffix);
-        Ok(Some(Head {
-            seq: 0,
-            tombstone: false,
-        }))
+        Ok(Some(Head { tombstone: false }))
     }
 }
 
@@ -205,20 +202,17 @@ impl RecordWalk {
         }
         while position.next_head(block)?.is_some() {
             if self.record_count > 0 {
-                match cmp_internal(&self.key, self.seq, position.key(), 0) {
+                match self.key.as_slice().cmp(position.key()) {
                     Ordering::Less => {}
                     Ordering::Equal => return Err(corrupt(0, Corruption::DuplicateKey)),
                     Ordering::Greater => return Err(corrupt(0, Corruption::OutOfOrder)),
                 }
-                self.reclaimable |= self.key == position.key();
             }
             self.key.clone_from(&position.key);
             visit(&self.key);
             self.payload_bytes = self
                 .payload_bytes
                 .saturating_add(self.key.len() + block.width());
-            self.seq = 0;
-            self.min_seq = 0;
             self.record_count += 1;
         }
         if position.state.meta != block.bases() {

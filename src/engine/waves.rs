@@ -1,76 +1,42 @@
-//! Workers share one planner. Lock order is partitions, shared metadata,
-//! pool, cohort queue. A worker never holds the pool while choosing cuts,
-//! building a file, training a dictionary or releasing a replaced picture.
+//! The background pool. Its workers share one [`Planner`], which decides what
+//! to do next. This file says when a worker asks it, runs what it offers and
+//! deals with failures. [`State`] is all there is to know about the pool at a
+//! moment: its [`Mode`], every frozen [`Table`], every keyspace, and the watch
+//! over the active table ([`Tail`]).
+//!
+//! Lock order is partitions, shared metadata, pool, cohort queue. A worker
+//! never holds the pool while choosing cuts, building a file, training a
+//! dictionary or releasing a replaced picture.
+//!
+//! Workers can wait for other workers or a deadline. With no work in flight
+//! and too little room they can park. Publication, parking and failures
+//! wake writers to check progress and admission again.
+//!
+//! An ordinary build failure can return its claim and pause the pool until
+//! a writer observes the error. A panic in scheduling can break the pool
+//! permanently. In that case even a checkpoint cannot rely on the schedule.
+
 use super::*;
 use crate::ledger::Account;
-use crate::run::{CapturedDictionary, DictionaryContext, RunBuilder, waiting};
+use crate::run::{DictionaryContext, RunBuilder, SharedDictionary, waiting};
 use catalog::{Catalog, Picture};
 use cohorts::Cohort;
+use memory::{Budget, filter_workspace, scratch_bytes};
 use planner::{Flushed, Id, Kind, Limits, Piece, Planner, Writers};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Condvar;
+use std::sync::{Condvar, LockResult};
 use std::time::{Duration, Instant};
 
 mod flush;
+mod memory;
 mod persist;
+mod table;
+mod tail;
 pub(super) use persist::Snapshot as Checkpoint;
+use table::{Built, Table};
+use tail::{TAIL_PERIOD, Tail, TailWatch};
 #[cfg(test)]
 mod tests;
-
-/// Reserve for what a worker can add, without counting on the inputs
-/// going away. The ledger already charges files, cached pages and builder
-/// output as they appear. Reservations only gate dispatch.
-#[derive(Clone, Copy)]
-struct Budget {
-    usable: usize,
-    piece: usize,
-    cache: usize,
-    slot: usize,
-}
-
-impl Budget {
-    fn new(chunks: &ChunkPool, block_size: usize, limit: usize) -> Self {
-        let piece = (limit / 48).min(64 << 20);
-        // Each page slot also buys one more short rotation before a
-        // gather. Give the cache room for repeated updates to meet while
-        // still reserving it in full beside every concurrent output.
-        let cache = (limit / 32).min(40 << 20);
-        let usable = limit - chunks.accounting().2;
-        // The weighted cuts aim for less than twice the mean. Include
-        // an open output chunk and scratch before starting any sibling.
-        let slot =
-            2 * piece + cache + crate::chunk::CHUNK_BYTES + scratch_bytes(block_size, Some(limit));
-        Self {
-            usable,
-            piece,
-            cache,
-            slot,
-        }
-    }
-}
-
-fn scratch_bytes(block_size: usize, limit: Option<usize>) -> usize {
-    // Block builder, frame and codec scratch. Oversized blocks and
-    // the gather cache have their own charges. Include the key hashes
-    // and the filter that briefly coexists with them before publication.
-    (512 << 10) + 6 * crate::run::raw_block_cap(block_size) + limit.map_or(0, filter_workspace)
-}
-
-fn filter_workspace(limit: usize) -> usize {
-    (limit / 512).min(1 << 20)
-}
-
-impl Core {
-    /// Large requests on disjoint partitions must not all spend the same
-    /// headroom. Take this turn before queuing or locking any partition.
-    pub(super) fn large_write(&self, bytes: usize) -> Option<std::sync::MutexGuard<'_, ()>> {
-        let pool = &self.waves;
-        let budget = pool.budget?;
-        let threshold =
-            (budget.usable / (64 * self.partitions.len())).max(crate::memtable::credit::STEP);
-        (bytes > threshold).then(|| pool.large.lock().unwrap())
-    }
-}
 
 impl Pool {
     pub(super) fn new(
@@ -83,10 +49,14 @@ impl Pool {
         let budget = options.memory_limit.map(|limit| {
             let share = (limit / 12).min(320 << 20);
             let deletes = (limit / 64).clamp(512 << 10, 8 << 20).min(limit / 16);
-            let free = chunks.limit_arena(limit, parts);
-            chunks
-                .ledger()
-                .configure_limits(share, 0, Some(limit), deletes, free);
+            chunks.limit_arena(limit, parts);
+            chunks.ledger().configure_limits(
+                share,
+                0,
+                Some(limit),
+                deletes,
+                chunks.reserve_limit(),
+            );
             *step = (*step).min((limit / (384 * parts)).max(1));
 
             let b = Budget::new(chunks, options.block_size, limit);
@@ -108,17 +78,12 @@ impl Pool {
                 large: Mutex::new(()),
                 work: Condvar::new(),
                 done: Condvar::new(),
-                failed: AtomicBool::new(false),
                 published: AtomicU64::new(0),
                 pictures: Mutex::default(),
                 tail_period: TAIL_PERIOD,
                 tail_armed: AtomicBool::new(false),
                 #[cfg(test)]
-                before: Mutex::new(None),
-                #[cfg(test)]
-                after_fold_publish: Mutex::new(None),
-                #[cfg(test)]
-                on_memory_wait: Mutex::new(None),
+                hooks: Default::default(),
                 state: Mutex::new(State {
                     planner: Planner::new(limits),
                     tables: BTreeMap::new(),
@@ -128,16 +93,13 @@ impl Pool {
                     train_check: std::collections::BTreeSet::new(),
                     training: false,
                     reserved: 0,
-                    parked: false,
-                    tail: None,
-                    tail_busy: false,
-                    timer: false,
+                    mode: Mode::Working,
+                    tail: Tail::Off,
+                    alarm: None,
+                    #[cfg(test)]
+                    frozen_time: None,
                     stop: false,
-                    failure: None,
-                    repeated_panic: false,
                     status: worker::BackgroundStatus::default(),
-                    #[cfg(any(test, feature = "diagnostics"))]
-                    violations: 0,
                 }),
             }),
             tables,
@@ -145,32 +107,26 @@ impl Pool {
     }
 }
 
-#[cfg(test)]
-type Hook = Arc<dyn Fn(Piece) -> Result<(), CompactionError> + Send + Sync>;
-
 pub(super) struct Pool {
     budget: Option<Budget>,
     relief: Mutex<()>,
     large: Mutex<()>,
     #[cfg(test)]
-    pub(super) before: Mutex<Option<Hook>>,
-    #[cfg(test)]
-    pub(super) after_fold_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
-    pub(super) on_memory_wait: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    pub(super) hooks: hooks::PoolHooks,
     state: Mutex<State>,
     /// Every catalog's current picture, for readers: they never wait for the
     /// scheduler, which plans and publishes under the lock of `state`. This
     /// one is held for a few pointers, and may be taken with that one held.
     pictures: Mutex<Pictures>,
+    /// Wakes a worker: there is something to do, or a new deadline.
     work: Condvar,
+    /// Wakes writers that wait for memory, and whoever waits for the pool.
     done: Condvar,
-    failed: AtomicBool,
-    /// Sequence through the last whole cohort installed in the catalogs.
+    /// All writes through this sequence are in the catalogs.
     published: AtomicU64,
     tail_period: Duration,
-    /// Mirrors whether a tail watch is currently armed or running, so writers
-    /// above the quiet-tail floor avoid taking the pool mutex.
+    /// Mirrors whether `tail` is on, so that writers above the quiet-tail
+    /// floor need not lock the state.
     tail_armed: AtomicBool,
 }
 
@@ -208,49 +164,54 @@ impl Pictures {
     }
 }
 
-#[derive(Clone, Copy)]
-struct TailWatch {
-    next_check: Instant,
-    silent_since: Instant,
-    last_seq: u64,
-    rate_since: Instant,
-    rate_bytes: usize,
-}
-
-impl TailWatch {
-    fn new(now: Instant, period: Duration, seq: u64, bytes: usize) -> Self {
-        let step = (period / 5).max(Duration::from_millis(1));
-        Self {
-            next_check: now + step,
-            silent_since: now,
-            last_seq: seq,
-            rate_since: now,
-            rate_bytes: bytes,
-        }
-    }
-}
-
 struct State {
     planner: Planner,
     tables: BTreeMap<Id, Table>,
     spaces: BTreeMap<u32, Space>,
+    /// When to ask whether each keyspace has fallen silent.
     deadlines: std::collections::BTreeSet<(Instant, u32)>,
+    /// When each quiet keyspace has earned its last fold.
     tidies: std::collections::BTreeSet<(Instant, u32)>,
+    /// Keyspaces to ask whether a dictionary training is due, one at a time.
     train_check: std::collections::BTreeSet<u32>,
     training: bool,
-    /// Kept until retired pictures and the worker's scratch have dropped.
+    /// Memory set aside for the tasks under way, beside what they have charged
+    /// already. Kept until retired pictures and the worker's scratch have dropped.
     reserved: usize,
-    /// Even one rewrite would crowd out the remaining memory.
-    parked: bool,
-    tail: Option<TailWatch>,
-    tail_busy: bool,
-    timer: bool,
+    mode: Mode,
+    tail: Tail,
+    /// The next time that a sleeping worker wakes up by itself.
+    alarm: Option<Instant>,
+    #[cfg(test)]
+    frozen_time: Option<Instant>,
+    /// The engine closes. Workers finish their piece and end, whatever the
+    /// mode: a failure still has to reach whoever closes.
     stop: bool,
-    failure: Option<BackgroundError>,
-    repeated_panic: bool,
     status: worker::BackgroundStatus,
-    #[cfg(any(test, feature = "diagnostics"))]
-    violations: u64,
+}
+
+/// What the pool as a whole does.
+///
+/// Workers never wait for writers or readers, only for each other. So a pool
+/// that works comes to rest or parks, and tells `done` either way.
+enum Mode {
+    /// Workers begin what the planner offers, and sleep while it has nothing.
+    Working,
+    /// Memory lacks room for a single rewrite and nothing is under way that
+    /// could free some. Workers look again when a writer, a dropped keyspace
+    /// or a deadline wakes them.
+    Parked,
+    /// A task failed. None is begun until a writer or `settle` resumes
+    /// the pool. That writer gets the error, unless it is the first panic,
+    /// which is kept for whoever waits or closes.
+    Failed {
+        error: BackgroundError,
+        first_panic: bool,
+    },
+    /// A thread panicked with the state locked, and may have left the planner
+    /// and a catalog at odds. The pool never builds again, and refuses all
+    /// writers. Published pictures and frozen tables stay readable.
+    Broken,
 }
 
 pub(super) struct Space {
@@ -258,11 +219,15 @@ pub(super) struct Space {
     context: Arc<DictionaryContext>,
     prefix: Arc<AtomicU64>,
     live: Arc<AtomicBool>,
+    /// The highest key in the catalog and in the tables cut so far. A table
+    /// wholly above it can extend the last stripe.
     high: Option<Vec<u8>>,
-    // Planning can run ahead of publication. Only this bound belongs
-    // to the pinned picture, including deletes that produced no file.
+    /// The same without tables that are still to be published. It belongs to
+    /// the pinned picture, and counts deletes that produced no file.
     published_high: Option<Vec<u8>>,
+    /// Set from a write until the keyspace has fallen silent.
     silence: Option<Silence>,
+    /// Set while its last fold waits: when it is paid, and for how many bytes.
     tidy: Option<(Instant, u64)>,
 }
 
@@ -281,12 +246,37 @@ impl Space {
     }
 }
 
-struct Table {
-    through: u64,
-    cohort: Arc<Cohort>,
-    plan: Option<Arc<flush::Plan>>,
-    slices: BTreeMap<u32, flush::Slice>,
-    batches: flush::Batches,
+/// What a publication replaced. Dropping it can take long, so it outlives
+/// the locks. The guards go last: they tell that the tables are gone.
+#[derive(Default)]
+struct Replaced<'a> {
+    pictures: Vec<Arc<Picture>>,
+    _job: Option<catalog::Active>,
+    slices: Option<Built>,
+    discarded: Vec<catalog::Batch>,
+    tables: Vec<(Arc<Cohort>, cohorts::ReleaseGuard<'a>)>,
+}
+
+/// Goes on with a poisoned state, but never builds from it.
+fn usable(lock: LockResult<MutexGuard<'_, State>>) -> MutexGuard<'_, State> {
+    lock.unwrap_or_else(|poisoned| {
+        let mut s = poisoned.into_inner();
+        s.mode = Mode::Broken;
+        s
+    })
+}
+
+/// Declare before locking the state to change the schedule. If this thread
+/// panics with the lock held, those who wait for the pool learn about it.
+struct Witness<'a>(&'a Pool, &'a Core);
+
+impl Drop for Witness<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() && self.0.state.is_poisoned() {
+            drop(self.0.lock());
+            self.0.tell_failure(self.1);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -296,10 +286,8 @@ enum Task {
     Tail(TailWatch),
 }
 
+/// A keyspace without writes for so long gets its waiting records gathered.
 const SILENCE: Duration = Duration::from_secs(1);
-/// Idle or trickle period after which an active table above the quiet-tail
-/// threshold is frozen and flushed.
-const TAIL_PERIOD: Duration = Duration::from_secs(5);
 
 impl State {
     fn writing(
@@ -362,6 +350,15 @@ impl State {
                 space.silence = Some(watch);
                 continue;
             }
+            // The last gathers and folds should find the final dictionary.
+            // They need not wait for a training that has missed too much.
+            if space.context.arrived() != 0
+                && dictionaries::due(&space.context, &space.catalog.pin(), true).is_some()
+            {
+                space.context.supersede();
+                self.planner.set_hold_gather(id, true);
+                self.train_check.insert(id);
+            }
             self.planner.set_writers(id, Writers::Still);
             self.schedule_tidy(id);
         }
@@ -393,22 +390,84 @@ impl State {
 
     fn is_idle(&self) -> bool {
         self.reserved == 0
-            && !self.tail_busy
-            && (self.parked || self.planner.idle() && !self.training && self.train_check.is_empty())
+            && !matches!(self.tail, Tail::Checking)
+            && (self.parked()
+                || self.planner.idle() && !self.training && self.train_check.is_empty())
+    }
+
+    /// Whether a worker could begin something, memory permitting.
+    fn has_work(&self) -> bool {
+        self.planner.ready() || !self.training && !self.train_check.is_empty()
+    }
+
+    /// Whether a deadline comes before anyone wakes up.
+    fn unwatched(&self) -> Option<Instant> {
+        #[cfg(test)]
+        if self.frozen_time.is_some() {
+            return None;
+        }
+        let deadline = self.earliest_deadline()?;
+        (self.alarm.is_none_or(|alarm| deadline < alarm)).then_some(deadline)
+    }
+
+    fn parked(&self) -> bool {
+        matches!(self.mode, Mode::Parked)
+    }
+
+    /// Something changed that may have made room.
+    fn unpark(&mut self) {
+        if self.parked() {
+            self.mode = Mode::Working;
+        }
+    }
+
+    fn failed(&self) -> bool {
+        matches!(self.mode, Mode::Failed { .. } | Mode::Broken)
+    }
+
+    fn failure(&self) -> Option<BackgroundError> {
+        match &self.mode {
+            Mode::Working | Mode::Parked => None,
+            Mode::Failed { error, .. } => Some(error.clone()),
+            Mode::Broken => {
+                // Only a worker's own panic leaves its message.
+                let message = self.status.panic.clone();
+                Some(BackgroundError::Panicked(message.unwrap_or_else(|| {
+                    "a thread panicked while it changed the schedule".into()
+                })))
+            }
+        }
+    }
+
+    /// What to tell whoever waits for the pool or closes it: any panic so
+    /// far, or a failure that no writer has been told.
+    fn verdict(&self) -> Result<(), BackgroundError> {
+        if let Some(message) = &self.status.panic {
+            return Err(BackgroundError::Panicked(message.clone()));
+        }
+        self.failure().map_or(Ok(()), Err)
     }
 
     fn earliest_deadline(&self) -> Option<Instant> {
         [
             self.deadlines.first().map(|&(at, _)| at),
             self.tidies.first().map(|&(at, _)| at),
-            self.tail.as_ref().map(|w| w.next_check),
+            match &self.tail {
+                Tail::Armed(watch) => Some(watch.next_check),
+                _ => None,
+            },
         ]
         .into_iter()
         .flatten()
         .min()
     }
 
-    fn refresh_stale(&mut self, id: u32) {
+    fn refresh_stale(&mut self, core: &Core, id: u32) {
+        // Recovered files keep their decoders. A raw builder can never
+        // bring them into agreement with an active dictionary.
+        if core.encoding.codec != Codec::Zstd {
+            return;
+        }
         let Some(space) = self.spaces.get(&id) else {
             return;
         };
@@ -419,120 +478,56 @@ impl State {
 }
 
 impl Pool {
-    /// The caller holds no partition locks. Let already admitted work
-    /// finish before spending a rotation or an extra pass. Return the
-    /// charge at refusal, or `None` to retry admission under partition locks.
-    pub(super) fn relieve(
-        &self,
-        core: &Core,
-        ceiling: usize,
-        delete: bool,
-    ) -> Result<Option<usize>, UpdateError> {
-        let _turn = self.relief.lock().unwrap();
-        let used = || core.chunks.ledger().totals().used();
-        let drain = |seal, reclaim| {
-            let mut s = self.state.lock().unwrap();
-            s.parked = false;
-            if seal {
-                s.planner.seal_wave();
-            }
-            if reclaim {
-                s.planner.reclaim();
-            }
-            self.work.notify_all();
-            while !s.is_idle()
-                && !s.stop
-                && !core.is_closing()
-                && s.failure.is_none()
-                && used() >= ceiling
-            {
-                #[cfg(test)]
-                {
-                    crate::ledger::Ledger::note_wait();
-                    if let Some(tx) = self.on_memory_wait.lock().unwrap().take() {
-                        tx.send(()).unwrap();
-                    }
-                }
-                s = self.done.wait(s).unwrap();
-            }
-            // Sample while the scheduler still excludes new claims. A
-            // later sample could include a build we never waited for.
-            let charge = used();
-            let blocked = (charge >= ceiling && s.is_idle()).then_some(charge);
-            drop(s);
-            core.check_writing()?;
-            Ok::<_, UpdateError>(blocked)
-        };
-        let made_room = || -> Result<bool, UpdateError> {
-            Ok(drain(false, false)?.is_none() || drain(true, false)?.is_none())
-        };
-        if used() < ceiling || made_room()? {
-            return Ok(None);
-        }
-        let floor = core.rotation_budget().div_ceil(16);
-        if core.freeze_if(|bytes| delete || bytes >= floor).is_some() && made_room()? {
-            return Ok(None);
-        }
-        core.reclaim_buffers(ceiling);
-        if used() < ceiling {
-            return Ok(None);
-        }
-        drain(true, true)
+    pub(super) fn wake_writers(&self) {
+        drop(self.lock());
+        self.done.notify_all();
     }
 
-    pub(super) fn wake_writers(&self) {
-        drop(self.state.lock().unwrap());
-        self.done.notify_all();
+    fn lock(&self) -> MutexGuard<'_, State> {
+        usable(self.state.lock())
     }
 
     /// Retry on demand. A permanently bad input must not spin the pool,
     /// and the requesting writer gets the reason for the failed attempt.
-    fn resume(&self, core: &Core, s: &mut State) -> Option<BackgroundError> {
-        let error = s.failure.take()?;
+    fn resume(&self, core: &Core, s: &mut State) {
+        s.mode = Mode::Working;
         s.status.last_failure = None;
-        s.parked = false;
-        core.cohorts.resume();
-        self.failed.store(false, Ordering::Release);
-        self.work.notify_all();
-        Some(error)
-    }
-
-    pub(super) fn failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
+        core.cohorts.set_failed(false);
+        self.work.notify_one();
     }
 
     pub(super) fn check_writing(&self, core: &Core) -> Result<(), UpdateError> {
-        if !self.failed() {
+        if !core.cohorts.failed() {
             return Ok(());
         }
-        let mut s = self.state.lock().unwrap();
-        match self.resume(core, &mut s) {
-            Some(BackgroundError::Failed(CompactionError::Stale)) => Err(UpdateError::Worker),
-            Some(BackgroundError::Failed(e)) => Err(UpdateError::Compaction(e)),
-            // The first panic is reported by waits and close. Let a writer
-            // finish its drain, but bound retries if the job keeps panicking.
-            Some(BackgroundError::Panicked(_)) if s.repeated_panic => Err(UpdateError::Worker),
-            _ => Ok(()),
-        }
+        self.check_locked(core, &mut self.lock())
     }
 
-    pub(super) fn panic_message(&self) -> Option<String> {
-        self.state.lock().unwrap().status.panic.clone()
+    fn check_locked(&self, core: &Core, s: &mut State) -> Result<(), UpdateError> {
+        let answer = match &s.mode {
+            // Another writer has taken the answer.
+            Mode::Working | Mode::Parked => return Ok(()),
+            Mode::Broken => return Err(UpdateError::Worker),
+            Mode::Failed { first_panic, .. } if *first_panic => Ok(()),
+            Mode::Failed { error, .. } => Err(match error {
+                BackgroundError::Failed(CompactionError::Stale) | BackgroundError::Panicked(_) => {
+                    UpdateError::Worker
+                }
+                BackgroundError::Failed(error) => UpdateError::Compaction(error.clone()),
+            }),
+        };
+        self.resume(core, s);
+        answer
     }
 
-    pub(super) fn tail_armed(&self) -> bool {
-        self.tail_armed.load(Ordering::Relaxed)
+    /// Why the pool stands still, if it failed and nobody has resumed it.
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+    pub(super) fn failure(&self) -> Option<BackgroundError> {
+        self.lock().failure()
     }
 
-    /// Arms the active-tail watch when active memtable memory crosses the
-    /// quiet-tail floor and no watch is already pending.
-    pub(super) fn arm_tail(&self, seq: u64, bytes: usize) {
-        let mut s = self.state.lock().unwrap();
-        if !s.stop && s.tail.is_none() && !s.tail_busy {
-            s.tail = Some(TailWatch::new(Instant::now(), self.tail_period, seq, bytes));
-            self.tail_armed.store(true, Ordering::Release);
-            self.work.notify_all();
-        }
+    pub(super) fn verdict(&self) -> Result<(), BackgroundError> {
+        self.lock().verdict()
     }
 
     pub(super) fn enqueue(&self, core: &Core, cohort: Arc<Cohort>) {
@@ -540,12 +535,15 @@ impl Pool {
     }
 
     fn enqueue_through(&self, core: &Core, cohort: Arc<Cohort>, through: u64) {
+        let _witness = Witness(self, core);
         let shared = core.read_shared();
-        let mut s = self.state.lock().unwrap();
-        s.parked = false;
-        s.tail = None;
-        if !s.tail_busy {
-            self.tail_armed.store(false, Ordering::Release);
+        let mut s = self.lock();
+        if matches!(s.mode, Mode::Broken) {
+            return;
+        }
+        s.unpark();
+        if let Tail::Armed(_) = s.tail {
+            self.set_tail(&mut s, Tail::Off);
         }
         let now = Instant::now();
         let size = cohort
@@ -573,13 +571,11 @@ impl Pool {
                 // reserves its sequences under those locks.
                 through,
                 cohort,
-                plan: None,
-                slices: BTreeMap::new(),
-                batches: Vec::new(),
+                built: Built::Uncut,
             },
         );
         drop(s);
-        self.work.notify_all();
+        self.work.notify_one();
     }
 
     /// The caller holds the touched partitions and shared metadata and
@@ -590,9 +586,17 @@ impl Pool {
         core: &Core,
         shared: &SharedState,
         batches: Vec<(u32, catalog::Batch)>,
-        commit: impl FnOnce(),
-    ) -> Vec<Arc<Picture>> {
-        let mut s = self.state.lock().unwrap();
+        commit: impl FnOnce(u64),
+    ) -> Result<(u64, Vec<Arc<Picture>>), UpdateError> {
+        let _witness = Witness(self, core);
+        let mut s = self.lock();
+        // The pool can fail between the last admission and taking its
+        // lock. Check under the lock before spending a sequence.
+        self.check_locked(core, &mut s)?;
+        let Some(seq) = core.try_alloc_seqs(1) else {
+            drop(s);
+            panic!("{SEQUENCES}");
+        };
         let mut retired = Vec::with_capacity(batches.len());
         let mut next = Vec::with_capacity(batches.len());
         let now = Instant::now();
@@ -605,7 +609,11 @@ impl Pool {
                 space.high = Some(last.to_vec());
                 space.published_high = space.high.clone();
             }
-            let (table, stripe) = s.planner.ingest(id, batch.report(id).0.size, above);
+            let size = batch.report(id).0.size;
+            if core.encoding.codec == Codec::Zstd {
+                space.context.arrive(size);
+            }
+            let (table, stripe) = s.planner.ingest(id, size, above);
             let catalog = &mut s.spaces.get_mut(&id).unwrap().catalog;
             retired.push(
                 catalog
@@ -621,12 +629,18 @@ impl Pool {
         for (id, picture) in next {
             pictures.insert(id, picture);
         }
-        commit();
+        commit(seq);
+        // Pin steps 1 and 5. Only extend an unbroken published prefix.
+        // A disjoint put may have taken an earlier sequence and still
+        // need its table. Publish coverage after invalidating old pictures.
         core.gates.dir_version.fetch_add(1, Ordering::Release);
+        if self.published.load(Ordering::Relaxed) == seq - 1 {
+            self.published.store(seq, Ordering::Release);
+        }
         drop(pictures);
-        s.parked = false;
-        self.work.notify_all();
-        retired
+        s.unpark();
+        self.work.notify_one();
+        Ok((seq, retired))
     }
 
     /// Equality means the picture covers all writes at the second load.
@@ -677,23 +691,22 @@ impl Pool {
         Picture::retained(live.values(), &past)
     }
 
-    #[cfg(test)]
-    pub(super) fn damage_largest_run(&self, id: u32) {
-        let mut s = self.state.lock().unwrap();
-        let catalog = &mut s.spaces.get_mut(&id).unwrap().catalog;
-        catalog.damage_largest_run();
-        self.show(id, catalog);
-    }
-
-    pub(super) fn remove(&self, id: u32) -> Option<Space> {
-        let mut s = self.state.lock().unwrap();
+    pub(super) fn remove(&self, core: &Core, id: u32) -> Option<Space> {
+        let _witness = Witness(self, core);
+        let mut s = self.lock();
         let space = s.spaces.remove(&id)?;
         let mut pictures = self.pictures.lock().unwrap();
+        // Pin step 2. The caller holds shared through this removal.
         let old = pictures.live.remove(&id);
         #[cfg(feature = "diagnostics")]
         diagnostics::observe_catalog(id, old.as_deref(), None);
         pictures.remember(old);
         drop(pictures);
+        if matches!(s.mode, Mode::Broken) {
+            return Some(space);
+        }
+        #[cfg(test)]
+        self.hooks.under_lock.run(());
         s.planner.drop_space(id);
         s.train_check.remove(&id);
         if let Some((at, _)) = space.tidy {
@@ -702,16 +715,15 @@ impl Pool {
         if let Some(watch) = &space.silence {
             s.deadlines.remove(&(watch.at, id));
         }
-        self.work.notify_all();
+        self.work.notify_one();
         self.done.notify_all();
         Some(space)
     }
 
     pub(super) fn stop(&self) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.lock();
         s.stop = true;
-        s.tail = None;
-        self.tail_armed.store(false, Ordering::Release);
+        self.set_tail(&mut s, Tail::Off);
         drop(s);
         self.work.notify_all();
         self.done.notify_all();
@@ -719,43 +731,34 @@ impl Pool {
 
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn status(&self) -> worker::BackgroundStatus {
-        let s = self.state.lock().unwrap();
+        let s = self.lock();
         worker::BackgroundStatus {
-            running: !s.stop && s.failure.is_none(),
-            busy: !s.stop
-                && s.failure.is_none()
-                && (!s.is_idle() || s.parked || s.planner.has_waiting()),
+            running: !s.stop && !s.failed(),
+            busy: !s.stop && !s.failed() && (!s.is_idle() || s.parked() || s.planner.has_waiting()),
             ..s.status.clone()
         }
     }
 
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn pending_folds(&self) -> u64 {
-        self.state.lock().unwrap().planner.pending_folds()
+        self.lock().planner.pending_folds()
     }
 
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn settle(&self, core: &Core) -> Result<(), BackgroundError> {
-        let mut s = self.state.lock().unwrap();
-        if matches!(s.failure, Some(BackgroundError::Failed(_))) {
+        let mut s = self.lock();
+        if matches!(s.failure(), Some(BackgroundError::Failed(_))) {
             self.resume(core, &mut s);
         }
-        s.parked = false;
-        s.quiet(None, None);
-        self.work.notify_all();
-        while !s.is_idle() && s.failure.is_none() && !s.stop {
-            s = self.done.wait(s).unwrap();
+        if !s.failed() {
+            s.unpark();
+            s.quiet(None, None);
+            self.work.notify_one();
         }
-        if let Some(message) = &s.status.panic {
-            return Err(BackgroundError::Panicked(message.clone()));
+        while !s.is_idle() && !s.failed() && !s.stop {
+            s = usable(self.done.wait(s));
         }
-        s.failure.clone().map_or(Ok(()), Err)
-    }
-
-    #[cfg(test)]
-    pub(super) fn quiet_now(&self) {
-        self.state.lock().unwrap().quiet(None, None);
-        self.work.notify_all();
+        s.verdict()
     }
 
     /// Explicit eager compaction can pay for a final fold now. Normal
@@ -763,223 +766,166 @@ impl Pool {
     #[cfg(any(test, feature = "diagnostics"))]
     pub(super) fn eager(&self, core: &Core) -> Result<bool, BackgroundError> {
         self.settle(core)?;
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.lock();
         let Some(&(at, _)) = s.tidies.last() else {
             return Ok(false);
         };
-        if s.parked || s.stop {
+        if s.parked() || s.stop {
             return Ok(false);
         }
         let before = s.status.compactions;
         s.quiet(Some(at), None);
         drop(s);
         self.settle(core)?;
-        Ok(self.state.lock().unwrap().status.compactions > before)
+        Ok(self.lock().status.compactions > before)
     }
 
-    #[cfg(test)]
-    pub(super) fn tidy(&self, core: &Core) {
-        while self.eager(core).unwrap() {}
-    }
-
+    /// Waits for the next task, or for the end.
+    ///
+    /// Whoever has something for the workers wakes one. A worker that takes a
+    /// task wakes another if more is left to begin, or a deadline to watch.
     fn next(&self, core: &Core, scratch: &mut catalog::Scratch) -> Option<Task> {
-        let mut s = self.state.lock().unwrap();
+        let mut rested = false;
+        let mut s = self.lock();
         loop {
             if s.stop {
                 return None;
             }
-            if s.failure.is_some() {
+            if !s.failed()
+                && let Some(task) = self.choose(core, &mut s, scratch)
+            {
+                let more = s.has_work() || s.unwatched().is_some();
+                drop(s);
+                if more {
+                    self.work.notify_one();
+                }
+                return Some(task);
+            }
+            if !rested {
+                // Hold no memory while asleep, and leave no active table
+                // behind that writers filled during a flush. Then look again.
                 drop(s);
                 scratch.release();
-                s = self.state.lock().unwrap();
-                if s.stop {
+                self.watch_tail(core);
+                rested = true;
+                s = self.lock();
+                continue;
+            }
+            s = self.sleep(s);
+        }
+    }
+
+    /// Sleeps until woken. The first deadline also ends the sleep of the last
+    /// worker to see it, whatever else keeps that one from working.
+    fn sleep<'a>(&self, mut s: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        let Some(at) = s.unwatched().filter(|_| !s.failed()) else {
+            return usable(self.work.wait(s));
+        };
+        s.alarm = Some(at);
+        let delay = at.saturating_duration_since(Instant::now());
+        let woken = self.work.wait_timeout(s, delay);
+        let mut s = usable(woken.map(|(s, _)| s).map_err(|poisoned| {
+            let (s, _) = poisoned.into_inner();
+            PoisonError::new(s)
+        }));
+        if s.alarm == Some(at) {
+            s.alarm = None;
+        }
+        s
+    }
+
+    /// Takes on the most urgent task there is room for.
+    fn choose(&self, core: &Core, s: &mut State, scratch: &mut catalog::Scratch) -> Option<Task> {
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = s.frozen_time.unwrap_or(now);
+        if !s.deadlines.is_empty() || !s.tidies.is_empty() {
+            let growing = (!matches!(s.tail, Tail::Off)).then(|| core.current_seq());
+            s.quiet(Some(now), growing);
+        }
+        if let Tail::Armed(watch) = s.tail
+            && now >= watch.next_check
+        {
+            self.set_tail(s, Tail::Checking);
+            return Some(Task::Tail(watch));
+        }
+        let mut drain = false;
+        if let Some(b) = self.budget {
+            let used = core.chunks.ledger().totals().used();
+            let left = b.usable.saturating_sub(used).saturating_sub(s.reserved);
+            scratch.limit_gather(b.cache);
+            if left < b.slot && s.has_work() {
+                // Only wait for work already in flight, never for
+                // writers or for a reader to release a picture.
+                if s.reserved != 0 {
                     return None;
                 }
-                if s.failure.is_some() {
-                    s = self.work.wait(s).unwrap();
-                    continue;
+                // With no sibling, let the output occupy the open
+                // chunk and trim the cache before parking. Only a
+                // partially filled last chunk can add more slack.
+                let fixed = b.piece.max(crate::chunk::CHUNK_BYTES)
+                    + scratch_bytes(core.target_block_compressed, core.memory_limit);
+                drain = !s.tables.is_empty();
+                if !drain && left < fixed {
+                    s.mode = Mode::Parked;
+                    self.done.notify_all();
+                    return None;
                 }
+                scratch.limit_gather(b.cache.min(left.saturating_sub(fixed)));
             }
-            if !s.deadlines.is_empty() || !s.tidies.is_empty() {
-                let growing = (s.tail.is_some() || s.tail_busy).then(|| core.current_seq());
-                s.quiet(Some(Instant::now()), growing);
-            }
-            if !s.tail_busy
-                && s.tail
-                    .as_ref()
-                    .is_some_and(|w| Instant::now() >= w.next_check)
-            {
-                let watch = s.tail.take().unwrap();
-                s.tail_busy = true;
-                return Some(Task::Tail(watch));
-            }
-            let mut drain = false;
-            if let Some(b) = self.budget {
-                let used = core.chunks.ledger().totals().used();
-                let left = b.usable.saturating_sub(used).saturating_sub(s.reserved);
-                if left < b.slot && (s.planner.ready() || !s.train_check.is_empty()) {
-                    // Only wait for work already in flight, never for
-                    // writers or for a reader to release a picture.
-                    if s.reserved != 0 {
-                        s = self.work.wait(s).unwrap();
-                        continue;
-                    }
-                    // With no sibling, let the output occupy the open
-                    // chunk and trim the cache before parking. Only a
-                    // partially filled last chunk can add more slack.
-                    let fixed = b.piece.max(crate::chunk::CHUNK_BYTES)
-                        + scratch_bytes(core.target_block_compressed, core.memory_limit);
-                    if s.tables.is_empty() && left < fixed {
-                        s.parked = true;
-                        self.done.notify_all();
-                        s = self.work.wait(s).unwrap();
-                        continue;
-                    }
-                    drain = !s.tables.is_empty();
-                    scratch.limit_gather(b.cache.min(left.saturating_sub(fixed)));
-                } else {
-                    scratch.limit_gather(b.cache);
-                }
-                s.parked = false;
-            }
-            // At most one worker runs dictionary training asynchronously while
-            // other workers remain free for flushes and merges.
-            if !drain
-                && !s.training
-                && !s.train_check.is_empty()
-                && s.planner.stop().is_none()
-                && s.planner.running() + 1 < core.background_threads
-                && let Some(id) = s.train_check.pop_first()
-            {
-                s.training = true;
-                if let Some(b) = self.budget {
-                    s.reserved += b.slot;
-                }
-                return Some(Task::Train(id));
-            }
+            s.unpark();
+        }
+        // One worker at most trains a dictionary, while others remain free
+        // for flushes and merges, or when there is nothing else to do.
+        let spare = s.planner.stop().is_none() && s.planner.running() + 1 < core.background_threads;
+        let training = |s: &mut State| {
+            let id = (!s.training).then(|| s.train_check.pop_first())??;
+            s.training = true;
+            Some(Task::Train(id))
+        };
+        let piece = |s: &mut State| {
             let piece = if drain {
                 s.planner.drain_table()
             } else {
                 s.planner.claim()
+            }?;
+            let prepare = match s.planner.job_space(piece.job) {
+                Some(id) => !s.spaces[&id].catalog.active(piece.job),
+                None => matches!(s.tables[&piece.job].built, Built::Uncut),
             };
-            if let Some(piece) = piece {
-                if let Some(b) = self.budget {
-                    s.reserved += b.slot;
-                }
-                let prepare = match s.planner.job_space(piece.job) {
-                    Some(id) => !s.spaces[&id].catalog.active(piece.job),
-                    None => s.tables[&piece.job].plan.is_none(),
-                };
-                if prepare {
-                    s.planner.preparing(piece, true);
-                }
-                return Some(Task::Piece(piece));
+            if prepare {
+                s.planner.preparing(piece, true);
             }
-            if !s.training
-                && let Some(id) = s.train_check.pop_first()
-            {
-                s.training = true;
-                if let Some(b) = self.budget {
-                    s.reserved += b.slot;
-                }
-                return Some(Task::Train(id));
-            }
-            #[cfg(any(test, feature = "diagnostics"))]
-            if s.planner.ready() {
-                s.violations += 1;
-            }
-            drop(s);
-            scratch.release();
-            let active_for_tail =
-                (!core.cohorts.has_frozen()).then(|| core.active_charged_approx());
-            s = self.state.lock().unwrap();
-            if s.stop
-                || s.failure.is_some()
-                || s.planner.ready()
-                || (!s.training && !s.train_check.is_empty())
-            {
-                continue;
-            }
-            if s.tail.is_none()
-                && !s.tail_busy
-                && !core.cohorts.has_frozen()
-                && let Some((active, slack)) = active_for_tail
-                && active.saturating_add(slack) >= core.quiet_tail_min()
-            {
-                s.tail = Some(TailWatch::new(
-                    Instant::now(),
-                    self.tail_period,
-                    core.current_seq(),
-                    active,
-                ));
-                self.tail_armed.store(true, Ordering::Release);
-            }
-            // One sleeper owns the next transition to Still or tail check.
-            // There is no periodic wakeup once idle below the tail floor.
-            if !s.timer
-                && let Some(at) = s.earliest_deadline()
-            {
-                s.timer = true;
-                (s, _) = self
-                    .work
-                    .wait_timeout(s, at.saturating_duration_since(Instant::now()))
-                    .unwrap();
-                s.timer = false;
-            } else {
-                s = self.work.wait(s).unwrap();
-            }
-        }
+            Some(Task::Piece(piece))
+        };
+        let task = if spare && !drain {
+            training(s).or_else(|| piece(s))
+        } else {
+            piece(s).or_else(|| training(s))
+        }?;
+        s.reserved += self.budget.map_or(0, |b| b.slot);
+        Some(task)
     }
 
     fn run(&self, core: &Core) {
+        let _witness = Witness(self, core);
         let mut scratch = catalog::Scratch::default();
         while let Some(task) = self.next(core, &mut scratch) {
-            let workspace = |piece: Piece| {
-                let bytes = match piece.kind {
-                    Kind::Merge => 128 << 10,
-                    _ => scratch_bytes(core.target_block_compressed, core.memory_limit),
-                };
-                core.chunks.ledger().charge(Account::BuildWorkspace, bytes)
-            };
             let mut charge = None;
+            let mut claimed = Some(task);
             #[cfg(feature = "diagnostics")]
             let start = Instant::now();
-            let outcome = catch_unwind(AssertUnwindSafe(|| match task {
-                Task::Piece(piece) => {
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                let replaced = self.perform(core, task, &mut scratch, &mut charge)?;
+                // The task is done, whatever dropping the old files does.
+                claimed = None;
+                if let Some(replaced) = replaced {
+                    core.evict_reader_caches();
                     #[cfg(test)]
-                    {
-                        if piece.kind == Kind::Flush && piece.index == 0 {
-                            let select = core.before_flush_select.lock().unwrap().clone();
-                            if let Some(select) = select {
-                                select();
-                            }
-                            let build = core.before_flush_build.lock().unwrap().take();
-                            if let Some(build) = build {
-                                build();
-                            }
-                        }
-                        let hook = self.before.lock().unwrap().clone();
-                        if let Some(hook) = hook {
-                            hook(piece)?;
-                        }
-                    }
-                    charge = Some(workspace(piece));
-                    if piece.kind == Kind::Flush {
-                        scratch.release_gather();
-                        self.flush(core, piece)
-                    } else {
-                        self.compact(core, piece, &mut scratch)
-                    }
+                    self.run_after_publication(core, task, &replaced);
+                    drop(replaced);
                 }
-                Task::Train(id) => {
-                    scratch.release_gather();
-                    self.train_space(core, id)
-                }
-                Task::Tail(watch) => {
-                    scratch.release_gather();
-                    self.check_tail(core, watch);
-                    Ok(())
-                }
+                Ok(())
             }));
             #[cfg(feature = "diagnostics")]
             if let Task::Piece(piece) = task {
@@ -999,201 +945,182 @@ impl Pool {
             {
                 scratch.release();
                 drop(charge);
-                let mut s = self.state.lock().unwrap();
+                let mut s = self.lock();
                 s.reserved -= b.slot;
                 self.done.notify_all();
-                self.work.notify_all();
                 self.changed(&mut s);
             }
-            let error = match outcome {
-                Ok(Ok(())) => continue,
-                Ok(Err(e)) => BackgroundError::Failed(e),
-                Err(e) => BackgroundError::Panicked(worker::message(&*e)),
-            };
-            let mut s = self.state.lock().unwrap();
-            match task {
-                Task::Piece(piece) => {
-                    s.planner.preparing(piece, false);
-                    s.planner.give_back(piece);
-                }
-                Task::Train(id) => {
-                    s.training = false;
-                    s.planner.set_hold_gather(id, false);
-                }
-                Task::Tail(_) => {
-                    s.tail_busy = false;
-                    if s.tail.is_none() {
-                        self.tail_armed.store(false, Ordering::Release);
-                    }
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => self.fail(core, claimed, BackgroundError::Failed(e)),
+                Err(e) => {
+                    let message = worker::message(&*e);
+                    self.fail(core, claimed, BackgroundError::Panicked(message));
                 }
             }
-            s.status.busy = false;
-            s.status.passes += 1;
-            s.status.failures += 1;
-            match &error {
-                BackgroundError::Panicked(message) => {
-                    s.repeated_panic = s.status.panic.replace(message.clone()).is_some();
-                    s.failure = Some(error.clone());
-                }
-                BackgroundError::Failed(failure) => {
-                    s.status.last_failure = Some(failure.clone());
-                }
-            }
-            let error = s.failure.get_or_insert(error).clone();
-            self.failed.store(true, Ordering::Release);
-            core.cohorts.mark_failed(error);
-            self.done.notify_all();
-            self.work.notify_all();
         }
     }
 
+    /// Returns what a publication replaced.
+    fn perform<'a>(
+        &self,
+        core: &'a Core,
+        task: Task,
+        scratch: &mut catalog::Scratch,
+        charge: &mut Option<crate::ledger::Charge>,
+    ) -> Result<Option<Replaced<'a>>, CompactionError> {
+        let piece = match task {
+            Task::Piece(piece) => piece,
+            Task::Train(id) => {
+                scratch.release_gather();
+                self.train_space(core, id)?;
+                return Ok(None);
+            }
+            Task::Tail(watch) => {
+                scratch.release_gather();
+                self.check_tail(core, watch);
+                return Ok(None);
+            }
+        };
+        #[cfg(test)]
+        {
+            if piece.kind == Kind::Flush && piece.index == 0 {
+                core.hooks.before_flush_build.run(());
+            }
+            self.hooks.before.run(piece).unwrap_or(Ok(()))?;
+        }
+        let workspace = match piece.kind {
+            Kind::Merge => 128 << 10,
+            _ => scratch_bytes(core.target_block_compressed, core.memory_limit),
+        };
+        *charge = Some((core.chunks.ledger()).charge(Account::BuildWorkspace, workspace));
+        if piece.kind == Kind::Flush {
+            scratch.release_gather();
+            self.flush(core, piece)
+        } else {
+            self.compact(core, piece, scratch)
+        }
+    }
+
+    /// Puts a task back that is still claimed, and stops the pool until
+    /// [`resume`](Self::resume).
+    fn fail(&self, core: &Core, claimed: Option<Task>, error: BackgroundError) {
+        let mut s = self.lock();
+        if crate::COUNT_WORK {
+            s.status.busy = false;
+            s.status.passes += 1;
+            s.status.failures += 1;
+        }
+        let mut first_panic = false;
+        // Of several failures a writer gets the first, or else the last panic.
+        let telling = match &error {
+            BackgroundError::Panicked(message) => {
+                first_panic = s.status.panic.replace(message.clone()).is_none();
+                true
+            }
+            BackgroundError::Failed(failure) => {
+                s.status.last_failure = Some(failure.clone());
+                !s.failed()
+            }
+        };
+        if !matches!(s.mode, Mode::Broken) {
+            match claimed {
+                Some(Task::Piece(piece)) => {
+                    s.planner.preparing(piece, false);
+                    s.planner.give_back(piece);
+                }
+                Some(Task::Train(id)) => {
+                    s.training = false;
+                    s.planner.set_hold_gather(id, false);
+                }
+                Some(Task::Tail(_)) => self.set_tail(&mut s, Tail::Off),
+                None => {}
+            }
+            if telling {
+                s.mode = Mode::Failed { error, first_panic };
+            }
+        }
+        self.tell_failure(core);
+    }
+
+    /// Wakes all who wait for the pool, once its mode says that it failed.
+    fn tell_failure(&self, core: &Core) {
+        core.cohorts.set_failed(true);
+        self.done.notify_all();
+    }
+
     fn train_space(&self, core: &Core, id: u32) -> Result<(), CompactionError> {
-        let target = {
-            let s = self.state.lock().unwrap();
-            s.spaces.get(&id).map(|space| {
-                (
+        // Claim against one publication. A later flush must count towards
+        // the next training even if this worker has yet to start sampling.
+        let job = {
+            let s = self.lock();
+            s.spaces.get(&id).and_then(|space| {
+                core.claim_training(
                     space.catalog.pin(),
                     space.context.clone(),
                     space.live.clone(),
+                    space.silence.is_none(),
                 )
             })
         };
-        let changed = if let Some((picture, context, live)) = target {
-            if let Some(job) = core.claim_training(&picture, &context, &live) {
-                drop(picture);
-                core.train(job)?
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        let mut s = self.state.lock().unwrap();
+        let claimed = job.is_some();
+        let changed = job.map_or(Ok(false), |job| core.train(job))?;
+        let mut s = self.lock();
         s.training = false;
-        s.planner.set_hold_gather(id, false);
+        // Much can arrive during a training. Gathers then wait for the next.
+        let again = s.spaces.get(&id).is_some_and(|space| {
+            let still = space.silence.is_none();
+            claimed && dictionaries::due(&space.context, &space.catalog.pin(), still).is_some()
+        });
+        if again {
+            s.train_check.insert(id);
+        }
+        s.planner.set_hold_gather(id, again);
         if changed {
-            s.refresh_stale(id);
+            s.refresh_stale(core, id);
         }
         s.schedule_tidy(id);
         self.changed(&mut s);
         Ok(())
     }
 
-    /// Freezes the active memtable when it exceeds the quiet-tail floor and
-    /// writers have either been silent for `tail_period` or trickled below a
-    /// quarter of the floor over `tail_period`. Re-arms without taking
-    /// partition locks while writes continue at a normal rate.
-    fn check_tail(&self, core: &Core, mut watch: TailWatch) {
-        let now = Instant::now();
-        let period = self.tail_period;
-        let step = (period / 5).max(Duration::from_millis(1));
-        let min = core.quiet_tail_min();
-        let (active_est, slack) = core.active_charged_approx();
-        if core.is_closing() || core.cohorts.has_frozen() || active_est.saturating_add(slack) < min
-        {
-            let mut s = self.state.lock().unwrap();
-            s.tail_busy = false;
-            if s.tail.is_none() {
-                self.tail_armed.store(false, Ordering::Release);
-            }
-            self.changed(&mut s);
-            return;
-        }
-        let seq_now = core.current_seq();
-        if seq_now != watch.last_seq {
-            watch.last_seq = seq_now;
-            watch.silent_since = now;
-        }
-        let silent = now.duration_since(watch.silent_since) >= period;
-        let rate_elapsed = now.duration_since(watch.rate_since) >= period;
-        let trickle = rate_elapsed && active_est.saturating_sub(watch.rate_bytes) < min.div_ceil(4);
-        if !silent && !trickle {
-            if rate_elapsed {
-                watch.rate_since = now;
-                watch.rate_bytes = active_est;
-            }
-            watch.next_check = now + step;
-            let mut s = self.state.lock().unwrap();
-            s.tail_busy = false;
-            if !s.stop && s.tail.is_none() {
-                s.tail = Some(watch);
-            }
-            self.work.notify_all();
-            self.changed(&mut s);
-            return;
-        }
-        // Acquire partition locks first to respect lock order:
-        // partitions -> shared metadata -> pool -> cohort queue.
-        let mut parts = core.write_all_partitions();
-        let total = core.sync_all_active_charged(&mut parts);
-        let seq_locked = core.current_seq();
-        let still_silent = silent && seq_locked == watch.last_seq;
-        let still_trickle = trickle && total.saturating_sub(watch.rate_bytes) < min.div_ceil(4);
-        let should_freeze = !core.is_closing()
-            && !core.cohorts.has_frozen()
-            && total >= min
-            && (still_silent || still_trickle)
-            && core.cohorts.has_room()
-            && {
-                let s = self.state.lock().unwrap();
-                !s.stop && s.failure.is_none() && s.planner.stop().is_none()
-            };
-        if should_freeze {
-            core.freeze_cohort(&mut parts, false);
-            drop(parts);
-            let mut s = self.state.lock().unwrap();
-            s.tail_busy = false;
-            if s.tail.is_none() {
-                self.tail_armed.store(false, Ordering::Release);
-            }
-            self.changed(&mut s);
-            return;
-        }
-        drop(parts);
-        let mut s = self.state.lock().unwrap();
-        s.tail_busy = false;
-        if !s.stop && !core.cohorts.has_frozen() && total >= min && s.tail.is_none() {
-            s.tail = Some(TailWatch::new(Instant::now(), period, seq_locked, total));
-            self.tail_armed.store(true, Ordering::Release);
-            self.work.notify_all();
-        } else if s.tail.is_none() {
-            self.tail_armed.store(false, Ordering::Release);
-        }
-        self.changed(&mut s);
-    }
-
     fn compact(
         &self,
         core: &Core,
-        piece: Piece,
+        mut piece: Piece,
         scratch: &mut catalog::Scratch,
-    ) -> Result<(), CompactionError> {
-        let mut s = self.state.lock().unwrap();
-        let Some(id) = s.planner.job_space(piece.job) else {
+    ) -> Result<Option<Replaced<'static>>, CompactionError> {
+        let mut s = self.lock();
+        let Some(plan) = s.planner.plan(piece.job) else {
             s.planner.give_back(piece);
             self.changed(&mut s);
-            return Ok(());
+            return Ok(None);
         };
+        let id = plan.space;
         let old = if !s.spaces[&id].catalog.active(piece.job) {
             let picture = s.spaces[&id].catalog.pin();
-            let (ids, bottom) = s.planner.inputs(piece.job).unwrap();
-            let ids = ids.to_vec();
+            let plan = plan.clone();
             drop(s);
             let prepared = picture
-                .prepare(&core.chunks, piece, &ids, bottom)
+                .prepare(&core.chunks, piece, plan)
                 .map_err(catalog_error)?;
             drop(picture);
-            s = self.state.lock().unwrap();
-            let Some(space) = s.spaces.get_mut(&id) else {
-                s.planner.give_back(piece);
+            s = self.lock();
+            let State {
+                planner, spaces, ..
+            } = &mut *s;
+            let Some(space) = spaces.get_mut(&id) else {
+                planner.give_back(piece);
                 self.changed(&mut s);
-                return Ok(());
+                return Ok(None);
             };
             // Reserving the rows changes no key or file. Readers can
             // keep their pins until an interval is actually replaced.
-            let old = space.catalog.begin(prepared).map_err(catalog_error)?;
+            let old = space
+                .catalog
+                .install(planner, &mut piece, prepared)
+                .map_err(catalog_error)?;
             self.show(id, &space.catalog);
-            s.planner.preparing(piece, false);
             self.changed(&mut s);
             Some(old)
         } else {
@@ -1202,247 +1129,107 @@ impl Pool {
         let space = &s.spaces[&id];
         let work = space.catalog.take(piece).map_err(catalog_error)?;
         let bottom = work.is_bottom();
-        let captured = space.context.capture();
+        let dictionary = space.context.active();
         let prefix = space.prefix_rule();
-        let captured_id = captured.active.as_ref().map(|d| d.id);
+        let captured = dictionary.as_ref().map(|d| d.id);
         drop(s);
         drop(old);
         let output = work
             .build_with(&core.chunks, scratch, prefix, || {
-                packed(core, &captured, bottom, prefix)
+                packed(core, dictionary.as_ref(), bottom, prefix)
             })
             .map_err(data_error)?;
         #[cfg(any(test, feature = "diagnostics"))]
         let (input_bytes, output_bytes) = output.work(&core.chunks);
         #[cfg(test)]
-        {
-            let hook = core.after_build.lock().unwrap().clone();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
-        let mut s = self.state.lock().unwrap();
-        let size = output.size;
-        let replaced = output.replaced;
-        let mut dict_raced = false;
-        let retired = if let Some(space) = s.spaces.get_mut(&id) {
-            let replaced = space.catalog.apply(output).map_err(catalog_error)?;
+        core.hooks.after_build.run(piece);
+        let mut s = self.lock();
+        #[cfg(test)]
+        self.hooks.under_lock.run(());
+        let State {
+            planner, spaces, ..
+        } = &mut *s;
+        let replaced = if let Some(space) = spaces.get_mut(&id) {
+            let (picture, job) = space
+                .catalog
+                .finish(planner, piece, output)
+                .map_err(catalog_error)?;
             self.show(id, &space.catalog);
+            // Pin step 5. Invalidate a cached picture after the swap.
             core.gates.dir_version.fetch_add(1, Ordering::Release);
-            dict_raced =
-                piece.kind != Kind::Merge && space.context.active().map(|d| d.id) != captured_id;
+            let dict_raced =
+                piece.kind != Kind::Merge && space.context.active().map(|d| d.id) != captured;
             #[cfg(any(test, feature = "diagnostics"))]
             {
                 #[cfg(feature = "diagnostics")]
-                if let Some(job) = &replaced.1 {
+                if let Some(job) = &job {
                     core.resources
                         .merge_busy_ns
                         .fetch_add(job.elapsed_ns(), Ordering::Relaxed);
                 }
                 s.status.input_bytes += input_bytes;
                 s.status.output_bytes += output_bytes;
+                s.status.compactions += 1;
             }
-            Some(replaced)
-        } else {
-            None
-        };
-        if s.planner.finish(piece, size, replaced) {
-            s.status.compactions += 1;
-            if piece.kind != Kind::Merge && core.encoding.codec == Codec::Zstd {
+            if job.is_some() && piece.kind != Kind::Merge && core.encoding.codec == Codec::Zstd {
                 s.train_check.insert(id);
-            }
-            if dict_raced {
-                s.refresh_stale(id);
-            }
-            s.schedule_tidy(id);
-            s.status.busy = true;
-        }
-        self.changed(&mut s);
-        drop(s);
-        if retired.is_some() {
-            core.evict_reader_caches();
-            #[cfg(test)]
-            if piece.kind == Kind::Fold {
-                let hook = self.after_fold_publish.lock().unwrap().take();
-                if let Some(hook) = hook {
-                    hook();
+                // Only the last piece exposes the stripe. An earlier piece
+                // may have used a different dictionary even if this one did not.
+                if dict_raced || piece.of > 1 {
+                    s.refresh_stale(core, id);
                 }
             }
+            s.schedule_tidy(id);
+            if crate::COUNT_WORK {
+                s.status.busy = true;
+            }
+            Some(Replaced {
+                pictures: vec![picture],
+                _job: job,
+                ..Replaced::default()
+            })
+        } else {
+            planner.give_back(piece);
+            None
+        };
+        self.changed(&mut s);
+        Ok(replaced)
+    }
+
+    #[cfg(test)]
+    fn run_after_publication(&self, core: &Core, task: Task, replaced: &Replaced<'_>) {
+        let Task::Piece(piece) = task else { return };
+        if !replaced.tables.is_empty() {
+            core.hooks.after_flush_publish.run(());
+        } else if piece.kind == Kind::Fold {
+            self.hooks.after_fold_publish.run(());
         }
-        drop(retired);
-        Ok(())
     }
 
     fn changed(&self, s: &mut State) {
         if s.is_idle() {
             // The last piece can leave a reservation or training behind.
             // Count the pass once at the actual transition to idle.
-            if std::mem::take(&mut s.status.busy) {
+            if crate::COUNT_WORK && std::mem::take(&mut s.status.busy) {
                 s.status.passes += 1;
             }
             self.done.notify_all();
-            // The last gather may have scheduled an earlier deadline
-            // than the one another worker is sleeping on.
-            if s.timer && !s.tidies.is_empty() {
-                self.work.notify_all();
-            }
-        } else if s.planner.ready() || (!s.training && !s.train_check.is_empty()) {
-            self.work.notify_all();
+        } else if s.has_work() {
+            // This worker still has to let go of what it replaced.
+            self.work.notify_one();
         }
-    }
-
-    fn flush(&self, core: &Core, piece: Piece) -> Result<(), CompactionError> {
-        #[cfg(test)]
-        core.cohorts.wait_unpaused();
-        let mut s = self.state.lock().unwrap();
-        let table = s.tables.get_mut(&piece.job).unwrap();
-        let cohort = table.cohort.clone();
-        let plan = if let Some(plan) = &table.plan {
-            let plan = plan.clone();
-            drop(s);
-            plan
-        } else {
-            drop(s);
-            let bounds = flush::Bounds::choose(&cohort, piece.of);
-            let mut s = self.state.lock().unwrap();
-            let plan = Arc::new(bounds.install(&mut s));
-            s.tables.get_mut(&piece.job).unwrap().plan = Some(plan.clone());
-            s.planner.preparing(piece, false);
-            drop(s);
-            self.work.notify_all();
-            plan
-        };
-        let slice = plan
-            .build(core, &cohort, piece.index as usize)
-            .map_err(data_error)?;
-        drop(cohort);
-        let mut s = self.state.lock().unwrap();
-        #[cfg(feature = "diagnostics")]
-        if s.tables[&piece.job].slices.len() + 1 == piece.of as usize {
-            // Observers can unwind. Keep this slice claimed and its peers
-            // intact until the last fallible callback has returned.
-            drop(s);
-            diagnostics::observe_flush(core);
-            s = self.state.lock().unwrap();
-        }
-        let last = s.planner.finish_slice(piece);
-        let table = s.tables.get_mut(&piece.job).unwrap();
-        table.slices.insert(piece.index, slice);
-        if !last {
-            // No cohort can publish yet. At most one additional worker
-            // may now work ahead, and this worker asks again immediately.
-            return Ok(());
-        }
-        let slices = std::mem::take(&mut table.slices);
-        drop(s);
-        let (held, batches) = flush::assemble(&core.chunks, slices);
-        let mut shared = core.write_shared();
-        let mut s = self.state.lock().unwrap();
-        s.tables.get_mut(&piece.job).unwrap().batches = batches;
-        let mut retired = vec![];
-        let mut released = vec![];
-        let mut discarded = vec![];
-        let mut refresh = vec![];
-        let mut hold = vec![];
-        for published in s.planner.flushed(piece.job, held) {
-            let table = s.tables.remove(&published.table).unwrap();
-            table.plan.as_ref().unwrap().publish_bounds(&mut s);
-            let claim = core
-                .cohorts
-                .claim(table.cohort.epoch)
-                .expect("publish oldest cohort");
-            let mut report = FlushReport {
-                tables: table.cohort.tables().count(),
-                records: table.cohort.tables().map(|t| t.len()).sum(),
-                ..Default::default()
-            };
-            for (id, part, batch) in table.batches {
-                let Some(space) = s.spaces.get_mut(&id) else {
-                    discarded.push(batch);
-                    continue;
-                };
-                let stripe = published
-                    .extended
-                    .binary_search_by_key(&id, |e| e.0)
-                    .ok()
-                    .map(|i| published.extended[i].1);
-                report.add(part);
-                retired.push(
-                    space
-                        .catalog
-                        .flush(id, published.table, stripe, batch)
-                        .expect("planner and catalog agree"),
-                );
-                self.show(id, &space.catalog);
-                if core.encoding.codec == Codec::Zstd {
-                    if stripe.is_none()
-                        && space
-                            .context
-                            .state
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .last_attempt
-                            .is_none()
-                        && space.catalog.pin().waiting_training_stats().0 >= crate::run::MIN_STORED
-                    {
-                        hold.push(id);
-                    }
-                    s.train_check.insert(id);
-                }
-                if stripe.is_some() {
-                    refresh.push(id);
-                }
-            }
-            shared.flushed_bytes = shared.flushed_bytes.wrapping_add(report.run_bytes as u64);
-            shared.flushes = shared.flushes.wrapping_add(1);
-            shared.flush_totals.add(report);
-            // Invalidate before removing the frozen table. Readers that
-            // miss it must already see the new picture generation.
-            core.gates.dir_version.fetch_add(1, Ordering::Release);
-            let (visible, release) = claim.publish();
-            self.published.store(table.through, Ordering::Release);
-            for t in visible.tables() {
-                t.retire();
-                shared.retire(t.retained_credit());
-            }
-            released.push((visible, release));
-        }
-        for id in hold {
-            s.planner.set_hold_gather(id, true);
-        }
-        for id in refresh {
-            s.refresh_stale(id);
-            s.schedule_tidy(id);
-        }
-        self.changed(&mut s);
-        drop(s);
-        drop(shared);
-        if !released.is_empty() {
-            core.evict_reader_caches();
-            #[cfg(test)]
-            {
-                let hook = core.after_flush_publish.lock().unwrap().take();
-                if let Some(hook) = hook {
-                    hook();
-                }
-            }
-        }
-        drop(retired);
-        drop(discarded);
-        drop(released);
-        Ok(())
     }
 }
 
 fn packed<'a>(
     core: &Core,
-    captured: &'a CapturedDictionary,
+    dictionary: Option<&'a Arc<SharedDictionary>>,
     bottom: bool,
     prefix: crate::PrefixFilter,
 ) -> RunBuilder<'a> {
     let mut builder =
         RunBuilder::in_pool(core.encoding, core.target_block_compressed, &core.chunks);
-    builder.set_captured(captured);
+    builder.set_dictionary(dictionary);
     builder.prefix_filter(prefix, bottom);
     if prefix != crate::PrefixFilter::None {
         builder.bound_prefix_blocks();

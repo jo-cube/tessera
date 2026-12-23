@@ -5,6 +5,9 @@
 //! A full page is sealed: readers then borrow its bytes without a lock. Only
 //! the open page, which the writer still fills, has one. The writer holds it
 //! for the copy of one record, a reader for at most one lookup.
+//! A row's release store in the tree publishes the append. Sealing sets
+//! the page's OnceLock before releasing the write lock, so a reader that
+//! misses the page can check again after acquiring the read lock.
 //!
 //! A record starts with its sequence number and lengths. One that replaces
 //! an older record of its key also links to it, and to one further back, so
@@ -15,10 +18,11 @@ use std::sync::{OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
 use super::Key;
 use super::slots::Slots;
-use crate::block::{Record, Value};
+use crate::block::Value;
 #[cfg(test)]
 use crate::chunk::CHUNK_BYTES;
 use crate::chunk::{Chunk, ChunkPool};
+use crate::memtable::Record;
 
 /// A record's place: its page, counted from 1, and its offset.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

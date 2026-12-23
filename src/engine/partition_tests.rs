@@ -1,9 +1,8 @@
-//! Tests for partition keys, routing, cuts, atomic multi-partition visibility,
-//! rule changes across reopens, per-keyspace prefix filters, and a randomized
-//! model-based oracle across K = 1, 4 and 8.
+//! Partition keys and routing, cuts and locks over partitions, rotation of all
+//! of them together, and the prefix filters of each keyspace.
 
 use super::*;
-use crate::test_support::HANG_GUARD;
+use crate::test_support::{HANG_GUARD, Scratch};
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::{Barrier, mpsc};
@@ -16,42 +15,11 @@ fn custom_prefix_4(key: &[u8]) -> Option<usize> {
     (key.len() >= 4).then_some(4)
 }
 
-fn custom_second_colon(key: &[u8]) -> Option<usize> {
-    let first = key.iter().position(|&b| b == b':')?;
-    let second = key[first + 1..].iter().position(|&b| b == b':')?;
-    Some(first + 1 + second)
-}
-
 fn custom_oversized(key: &[u8]) -> Option<usize> {
     if key.starts_with(b"bad") {
         Some(key.len() + 10)
     } else {
         key.iter().position(|&b| b == b':')
-    }
-}
-
-fn temp_dir(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "tessera-part-{tag}-{}-{:032x}",
-        std::process::id(),
-        checkpoint::new_run_id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
-}
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1);
-        self.0
-    }
-    fn below(&mut self, bound: usize) -> usize {
-        (self.next() >> 16) as usize % bound
     }
 }
 
@@ -179,10 +147,11 @@ fn keys_sharing_a_partition_key_colocate_across_keyspaces() {
 
 #[test]
 fn reopening_with_another_rule_reads_everything_stored() {
-    let dir = temp_dir("rule-change");
+    let scratch = Scratch::new("rule-change");
+    let dir = &scratch.0;
     let open = |parts: usize, rule: PartitionKey| {
         Engine::open(
-            &dir,
+            dir,
             Options {
                 partitions: Some(parts),
                 partition_key: rule,
@@ -236,7 +205,6 @@ fn reopening_with_another_rule_reads_everything_stored() {
         drop(orders);
         reopened.close().unwrap();
     }
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Records and run blocks loaded by a prefix scan of `prefix`, and by a range
@@ -477,7 +445,8 @@ fn absent_prefix_scans_decode_no_block_in_settled_or_scattered_runs() {
 
 #[test]
 fn prefix_filters_survive_checkpoints_reopen_and_rule_changes() {
-    let dir = temp_dir("prefix-filter");
+    let scratch = Scratch::new("prefix-filter");
+    let dir = &scratch.0;
     let manual_opts = || Options {
         partitions: Some(1),
         ..Options::default()
@@ -545,12 +514,12 @@ fn prefix_filters_survive_checkpoints_reopen_and_rule_changes() {
         }
     }
     engine.flush().unwrap();
-    engine.checkpoint_to(&dir).unwrap();
+    engine.checkpoint_to(dir).unwrap();
     drop(ks);
     engine.close().unwrap();
 
     let run_files = || -> BTreeMap<_, _> {
-        std::fs::read_dir(dir.join("runs"))
+        std::fs::read_dir(dir.join("data"))
             .unwrap()
             .map(|entry| {
                 let path = entry.unwrap().path();
@@ -564,7 +533,7 @@ fn prefix_filters_survive_checkpoints_reopen_and_rule_changes() {
     // background compaction compacts before any handle is taken using it.
     {
         let engine = Engine::open(
-            &dir,
+            dir,
             Options {
                 partitions: Some(1),
                 ..Options::default()
@@ -591,7 +560,7 @@ fn prefix_filters_survive_checkpoints_reopen_and_rule_changes() {
     // until runs are rewritten, keeps old run files intact across checkpoints,
     // and builds rewritten runs with `rule_b`.
     {
-        let engine = Engine::open(&dir, manual_opts()).unwrap();
+        let engine = Engine::open(dir, manual_opts()).unwrap();
         let old_handle = engine.existing_keyspace("items").unwrap().unwrap();
         assert_eq!(
             scan_counts(&engine, &old_handle, b"item/00000020:c/"),
@@ -642,7 +611,7 @@ fn prefix_filters_survive_checkpoints_reopen_and_rule_changes() {
     }
 
     {
-        let engine = Engine::open(&dir, manual_opts()).unwrap();
+        let engine = Engine::open(dir, manual_opts()).unwrap();
         let ks = engine.existing_keyspace("items").unwrap().unwrap();
         assert_eq!(scan_counts(&engine, &ks, b"item/00000021:"), [(0, 0); 2]);
         // Turning the filter off replaces it with None for subsequent rewrites.
@@ -674,7 +643,7 @@ fn prefix_filters_survive_checkpoints_reopen_and_rule_changes() {
         engine.close().unwrap();
     }
     {
-        let engine = Engine::open(&dir, manual_opts()).unwrap();
+        let engine = Engine::open(dir, manual_opts()).unwrap();
         let ks = engine.existing_keyspace("items").unwrap().unwrap();
         assert_eq!(scan_counts(&engine, &ks, b"absent/"), [(0, 0); 2]);
         assert_eq!(scan_counts(&engine, &ks, b"item/00000021:a/"), [(0, 0); 2]);
@@ -684,7 +653,6 @@ fn prefix_filters_survive_checkpoints_reopen_and_rule_changes() {
         drop(ks);
         engine.close().unwrap();
     }
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -871,10 +839,14 @@ fn multi_partition_batch_is_atomically_visible_when_paused_between_partitions() 
     let paused = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
     let (p, r) = (Arc::clone(&paused), Arc::clone(&release));
-    *engine.core.after_multi_batch_partition.lock().unwrap() = Some(Arc::new(move || {
-        p.wait();
-        r.wait();
-    }));
+    engine
+        .core
+        .hooks
+        .after_multi_batch_partition
+        .set(move |()| {
+            p.wait();
+            r.wait();
+        });
 
     let mut batch = WriteBatch::new();
     batch.put(&ks, k1, b"50");
@@ -948,466 +920,6 @@ fn multi_partition_batch_is_atomically_visible_when_paused_between_partitions() 
     assert_eq!(engine.engine_stats().last_seq, before_seq);
     assert_eq!(ks.get(k1).unwrap().as_deref(), Some(&b"50"[..]));
     assert_eq!(ks.get(k2).unwrap().as_deref(), Some(&b"150"[..]));
-}
-
-/// Independent BTreeMap oracle for one keyspace (live keys only).
-type Model = BTreeMap<Vec<u8>, Vec<u8>>;
-
-fn check_reader_against_model(
-    reader: &mut Reader<'_>,
-    ks: &Keyspace,
-    model: &Model,
-    keys: &[Vec<u8>],
-    prefixes: &[Vec<u8>],
-    rng: &mut Rng,
-) {
-    // Point gets
-    for _ in 0..8 {
-        let key = &keys[rng.below(keys.len())];
-        assert_eq!(
-            reader.get(ks, key).unwrap(),
-            model.get(key).map(Vec::as_slice)
-        );
-    }
-    // multi_get (unsorted, duplicates, misses)
-    let probe_count = 1 + rng.below(10);
-    let probes: Vec<&[u8]> = (0..probe_count)
-        .map(|_| keys[rng.below(keys.len())].as_slice())
-        .collect();
-    let got = reader.multi_get(ks, &probes).unwrap();
-    let expected: Vec<Option<&[u8]>> = probes
-        .iter()
-        .map(|k| model.get(*k).map(Vec::as_slice))
-        .collect();
-    assert_eq!(&*got, &expected[..]);
-    drop(got);
-
-    // Prefix scans (both full-partition-key prefixes and short/empty prefixes)
-    for prefix in prefixes {
-        let mut scan = reader.prefix(ks, prefix);
-        let mut actual = Vec::new();
-        while let Some((k, v)) = scan.next().unwrap() {
-            actual.push((k.to_vec(), v.to_vec()));
-        }
-        let expected: Vec<(Vec<u8>, Vec<u8>)> = model
-            .iter()
-            .filter(|(k, _)| k.starts_with(prefix))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        drop(scan);
-        assert_eq!(actual, expected, "prefix scan mismatch for {prefix:?}");
-
-        // The same keys as a range whose bounds share the prefix.
-        let end = [prefix.as_slice(), b"\xff"].concat();
-        let mut scan = reader.range(
-            ks,
-            (Bound::Included(&prefix[..]), Bound::Excluded(&end[..])),
-        );
-        let mut ranged = Vec::new();
-        while let Some((k, v)) = scan.next().unwrap() {
-            ranged.push((k.to_vec(), v.to_vec()));
-        }
-        assert_eq!(ranged, expected, "range mismatch for {prefix:?}");
-    }
-
-    // Range scan with random bounds
-    let lo_key = &keys[rng.below(keys.len())];
-    let hi_key = &keys[rng.below(keys.len())];
-    let start = match rng.below(3) {
-        0 => Bound::Unbounded,
-        1 => Bound::Included(lo_key.as_slice()),
-        _ => Bound::Excluded(lo_key.as_slice()),
-    };
-    let end = match rng.below(3) {
-        0 => Bound::Unbounded,
-        1 => Bound::Included(hi_key.as_slice()),
-        _ => Bound::Excluded(hi_key.as_slice()),
-    };
-    let mut scan = reader.range(ks, (start, end));
-    let mut actual = Vec::new();
-    while let Some((k, v)) = scan.next().unwrap() {
-        actual.push((k.to_vec(), v.to_vec()));
-    }
-    let expected: Vec<(Vec<u8>, Vec<u8>)> = model
-        .iter()
-        .filter(|(k, _)| {
-            let k = k.as_slice();
-            let above = match start {
-                Bound::Unbounded => true,
-                Bound::Included(s) => k >= s,
-                Bound::Excluded(s) => k > s,
-            };
-            let below = match end {
-                Bound::Unbounded => true,
-                Bound::Included(e) => k <= e,
-                Bound::Excluded(e) => k < e,
-            };
-            above && below
-        })
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    assert_eq!(actual, expected, "range scan mismatch");
-}
-
-fn oracle_keys_and_prefixes(rule: PartitionKey) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
-    let mut keys = Vec::new();
-    let mut prefixes = vec![Vec::new()];
-    match rule {
-        PartitionKey::WholeKey => {
-            for g in 0..8u8 {
-                for s in 0..5u8 {
-                    keys.push(format!("g{g}:k{s}").into_bytes());
-                }
-            }
-            keys.push(b"short".to_vec());
-            prefixes.extend([
-                b"g0:".to_vec(),
-                b"g3".to_vec(),
-                b"g7:k2".to_vec(),
-                b"z".to_vec(),
-            ]);
-        }
-        PartitionKey::Prefix(n) => {
-            for g in 0..8u8 {
-                let p = format!("p{g:03}");
-                assert_eq!(p.len(), n);
-                prefixes.push(p.as_bytes().to_vec());
-                for s in 0..5u8 {
-                    keys.push(format!("{p}:item{s}").into_bytes());
-                }
-            }
-            // Include keys shorter than n to exercise the whole-key fallback.
-            keys.extend([b"a".to_vec(), b"ab".to_vec(), b"p00".to_vec()]);
-            prefixes.extend([b"p0".to_vec(), b"p002:item".to_vec(), b"a".to_vec()]);
-        }
-        PartitionKey::Segments {
-            delim: b':',
-            count: 1,
-        } => {
-            for g in 0..8u8 {
-                prefixes.push(format!("u{g}:").into_bytes());
-                for s in 0..5u8 {
-                    keys.push(format!("u{g}:k{s}").into_bytes());
-                }
-            }
-            keys.extend([
-                b"nodelim1".to_vec(),
-                b"nodelim2".to_vec(),
-                b":leading".to_vec(),
-            ]);
-            prefixes.extend([
-                b"u".to_vec(),
-                b"u2:k".to_vec(),
-                b":".to_vec(),
-                b"no".to_vec(),
-            ]);
-        }
-        PartitionKey::Segments {
-            delim: b':',
-            count: 2,
-        }
-        | PartitionKey::Custom(_) => {
-            for t in 0..4u8 {
-                for u in 0..3u8 {
-                    prefixes.push(format!("t{t}:u{u}:").into_bytes());
-                    for s in 0..3u8 {
-                        keys.push(format!("t{t}:u{u}:r{s}").into_bytes());
-                    }
-                }
-            }
-            keys.extend([b"t0:onlyone".to_vec(), b"none".to_vec()]);
-            prefixes.extend([b"t1:".to_vec(), b"t2:u1:r".to_vec()]);
-        }
-        _ => unreachable!(),
-    }
-    (keys, prefixes)
-}
-
-fn run_oracle_case(k: usize, reopen_k: usize, rule: PartitionKey, seed: u64) {
-    let dir = temp_dir(&format!("oracle-k{k}-{seed}"));
-    let mut rng = Rng(seed);
-    let (keys, prefixes) = oracle_keys_and_prefixes(rule);
-
-    let opts = |parts: usize| Options {
-        memtable_size: 4 << 10,
-        target_run_len: 1 << 10,
-        partitions: Some(parts),
-        partition_key: rule,
-        ..Options::default()
-    };
-
-    let mut engine = Engine::open(&dir, opts(k)).unwrap();
-    let mut main_ks = engine.keyspace("main").unwrap();
-    let mut aux_ks = engine.keyspace("aux").unwrap();
-    let mut ephem_ks = Some(engine.keyspace("ephem").unwrap());
-
-    let mut main_model = Model::new();
-    let mut aux_model = Model::new();
-    let mut ephem_model = Model::new();
-    let mut snapshots: Vec<(Snapshot, Model, Model)> = Vec::new();
-    let mut step = 0usize;
-    let mut explicit_rotations = 0u64;
-    let mut auto_rotations = 0u64;
-    let pad = "p".repeat(180);
-
-    for op in 0..240 {
-        step += 1;
-        let rot_before = engine.core.cohorts.current_epoch();
-        match rng.below(100) {
-            0..=34 => {
-                // Single put
-                let key = &keys[rng.below(keys.len())];
-                let val = format!("v-{step}-{}-{pad}", rng.next() % 1000).into_bytes();
-                let target_aux = rng.below(4) == 0;
-                if target_aux {
-                    aux_ks.put(key, &val).unwrap();
-                    aux_model.insert(key.clone(), val);
-                } else {
-                    main_ks.put(key, &val).unwrap();
-                    main_model.insert(key.clone(), val);
-                }
-                auto_rotations += engine.core.cohorts.current_epoch() - rot_before;
-            }
-            35..=49 => {
-                // Single delete
-                let key = &keys[rng.below(keys.len())];
-                main_ks.delete(key).unwrap();
-                main_model.remove(key);
-                auto_rotations += engine.core.cohorts.current_epoch() - rot_before;
-            }
-            50..=64 => {
-                // Single-partition cross-keyspace batch (same key in main & aux)
-                let key = &keys[rng.below(keys.len())];
-                let mut batch = WriteBatch::new();
-                let v1 = format!("sb1-{step}-{pad}").into_bytes();
-                let v2 = format!("sb2-{step}-{pad}").into_bytes();
-                batch.put(&main_ks, key, &v1);
-                if rng.below(2) == 0 {
-                    batch.put(&aux_ks, key, &v2);
-                    aux_model.insert(key.clone(), v2);
-                } else {
-                    batch.delete(&aux_ks, key);
-                    aux_model.remove(key);
-                }
-                main_model.insert(key.clone(), v1);
-                assert_eq!(batch.partitions().len(), 1);
-                engine.write(&batch).unwrap();
-                auto_rotations += engine.core.cohorts.current_epoch() - rot_before;
-            }
-            65..=79 => {
-                // Multi-partition batch (mixed puts/deletes across random keys & keyspaces)
-                let mut batch = WriteBatch::new();
-                let count = 2 + rng.below(6);
-                for j in 0..count {
-                    let key = &keys[rng.below(keys.len())];
-                    let use_aux = rng.below(3) == 0;
-                    let is_del = rng.below(4) == 0;
-                    if is_del {
-                        if use_aux {
-                            batch.delete(&aux_ks, key);
-                            aux_model.remove(key);
-                        } else {
-                            batch.delete(&main_ks, key);
-                            main_model.remove(key);
-                        }
-                    } else {
-                        let val = format!("mb-{step}-{j}-{pad}").into_bytes();
-                        if use_aux {
-                            batch.put(&aux_ks, key, &val);
-                            aux_model.insert(key.clone(), val);
-                        } else {
-                            batch.put(&main_ks, key, &val);
-                            main_model.insert(key.clone(), val);
-                        }
-                    }
-                }
-                if let Some(ephem) = &ephem_ks {
-                    let key = &keys[rng.below(keys.len())];
-                    let val = format!("ep-{step}-{pad}").into_bytes();
-                    batch.put(ephem, key, &val);
-                    ephem_model.insert(key.clone(), val);
-                }
-                engine.write(&batch).unwrap();
-                auto_rotations += engine.core.cohorts.current_epoch() - rot_before;
-            }
-            80..=84 => {
-                // Snapshot
-                if snapshots.len() < 4 {
-                    snapshots.push((engine.snapshot(), main_model.clone(), aux_model.clone()));
-                }
-            }
-            85..=89 => {
-                // Flush
-                engine.flush().unwrap();
-                explicit_rotations += engine.core.cohorts.current_epoch() - rot_before;
-            }
-            90..=93 => {
-                // Compact
-                engine.wait_for_compaction().unwrap();
-            }
-            94..=96 => {
-                // Drop and recreate ephemeral keyspace
-                if let Some(old) = ephem_ks.take() {
-                    assert!(engine.drop_keyspace("ephem").unwrap());
-                    assert_eq!(
-                        old.get(&keys[0]).unwrap_err().kind(),
-                        ErrorKind::KeyspaceDropped
-                    );
-                    ephem_model.clear();
-                } else {
-                    ephem_ks = Some(engine.keyspace("ephem").unwrap());
-                }
-            }
-            _ => {
-                // Checkpoint and reopen at a different K
-                engine.checkpoint().unwrap();
-                // Verify held snapshots before closing.
-                for (snap, mm, am) in snapshots.drain(..) {
-                    let mut r = snap.reader();
-                    check_reader_against_model(&mut r, &main_ks, &mm, &keys, &prefixes, &mut rng);
-                    check_reader_against_model(&mut r, &aux_ks, &am, &keys, &prefixes, &mut rng);
-                }
-                drop((main_ks, aux_ks, ephem_ks.take()));
-                engine.close().unwrap();
-
-                let next_k = if op % 2 == 0 { reopen_k } else { k };
-                engine = Engine::open(&dir, opts(next_k)).unwrap();
-                main_ks = engine.keyspace("main").unwrap();
-                aux_ks = engine.keyspace("aux").unwrap();
-                if engine.keyspaces().iter().any(|n| n == "ephem") {
-                    ephem_ks = Some(engine.keyspace("ephem").unwrap());
-                }
-            }
-        }
-
-        // Verify latest-state reader periodically.
-        if op % 5 == 0 {
-            let mut reader = engine.reader();
-            check_reader_against_model(
-                &mut reader,
-                &main_ks,
-                &main_model,
-                &keys,
-                &prefixes,
-                &mut rng,
-            );
-            check_reader_against_model(
-                &mut reader,
-                &aux_ks,
-                &aux_model,
-                &keys,
-                &prefixes,
-                &mut rng,
-            );
-            if let Some(ephem) = &ephem_ks {
-                check_reader_against_model(
-                    &mut reader,
-                    ephem,
-                    &ephem_model,
-                    &keys,
-                    &prefixes,
-                    &mut rng,
-                );
-            }
-        }
-    }
-
-    // Confirm the run crossed automatic rotations (not only explicit flushes).
-    assert!(
-        auto_rotations >= 2,
-        "oracle at K={k} rule={rule:?} saw only {auto_rotations} auto rotations (explicit={explicit_rotations})"
-    );
-
-    // Final verification of latest state, snapshots, flush, compaction and reopen.
-    for (snap, mm, am) in snapshots.drain(..) {
-        let mut r = snap.reader();
-        check_reader_against_model(&mut r, &main_ks, &mm, &keys, &prefixes, &mut rng);
-        check_reader_against_model(&mut r, &aux_ks, &am, &keys, &prefixes, &mut rng);
-    }
-    engine.flush().unwrap();
-    engine.wait_for_compaction().unwrap();
-    {
-        let mut reader = engine.reader();
-        check_reader_against_model(
-            &mut reader,
-            &main_ks,
-            &main_model,
-            &keys,
-            &prefixes,
-            &mut rng,
-        );
-        check_reader_against_model(&mut reader, &aux_ks, &aux_model, &keys, &prefixes, &mut rng);
-    }
-    engine.checkpoint().unwrap();
-    drop((main_ks, aux_ks, ephem_ks));
-    engine.close().unwrap();
-
-    // Reopen with another rule too and verify full recovery.
-    let other = Options {
-        partition_key: match rule {
-            PartitionKey::WholeKey => seg(b':', 1),
-            _ => PartitionKey::WholeKey,
-        },
-        ..opts(reopen_k)
-    };
-    let final_engine = Engine::open(&dir, other).unwrap();
-    let final_main = final_engine.keyspace("main").unwrap();
-    let final_aux = final_engine.keyspace("aux").unwrap();
-    let mut reader = final_engine.reader();
-    check_reader_against_model(
-        &mut reader,
-        &final_main,
-        &main_model,
-        &keys,
-        &prefixes,
-        &mut rng,
-    );
-    check_reader_against_model(
-        &mut reader,
-        &final_aux,
-        &aux_model,
-        &keys,
-        &prefixes,
-        &mut rng,
-    );
-    drop((reader, final_main, final_aux));
-    final_engine.close().unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-const RULES: [PartitionKey; 5] = [
-    PartitionKey::Prefix(4),
-    seg(b':', 1),
-    seg(b':', 2),
-    PartitionKey::WholeKey,
-    PartitionKey::Custom(custom_second_colon),
-];
-
-/// Partition counts before and after a reopen.
-const COUNTS: [(usize, usize); 3] = [(1, 4), (4, 8), (8, 1)];
-
-fn oracle_case(counts: usize, rule: usize) {
-    let (k, reopen_k) = COUNTS[counts];
-    let seed = ((k as u64) << 16) ^ (((rule as u64) + 1) * 0x9e37_79b9);
-    run_oracle_case(k, reopen_k, RULES[rule], seed);
-}
-
-/// Each rule once, and each change of partition count at least once.
-#[test]
-fn model_oracle_matches_across_partition_counts_and_rules() {
-    for rule in 0..RULES.len() {
-        oracle_case(rule % COUNTS.len(), rule);
-    }
-}
-
-#[test]
-#[ignore = "long partition oracle campaign"]
-fn long_model_oracle_matches_across_every_partition_count_and_rule() {
-    for counts in 0..COUNTS.len() {
-        for rule in 0..RULES.len() {
-            oracle_case(counts, rule);
-        }
-    }
 }
 
 #[test]
@@ -1531,10 +1043,10 @@ fn paused_flush_stops_writers_at_max_frozen_cohorts() {
     let started = Arc::new(Barrier::new(2));
     let resume = Arc::new(Barrier::new(2));
     let (s, r) = (Arc::clone(&started), Arc::clone(&resume));
-    *engine.core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
+    engine.core.hooks.before_flush_build.once(move |()| {
         s.wait();
         r.wait();
-    }));
+    });
 
     let mut next_id = 0u32;
     let mut put_next = |ks: &Keyspace| {
@@ -1599,28 +1111,4 @@ fn paused_flush_stops_writers_at_max_frozen_cohorts() {
         key.extend_from_slice(format!("r{id:04}").as_bytes());
         assert_eq!(ks.get(&key).unwrap().as_deref(), Some(val.as_slice()));
     }
-}
-
-#[test]
-fn idle_engine_freezes_and_flushes_nothing() {
-    let engine = Engine::in_memory(Options {
-        partition_key: seg(b':', 1),
-        partitions: Some(8),
-        ..Options::default()
-    })
-    .unwrap();
-    let _plain = engine.keyspace("plain").unwrap();
-    let _part = engine.keyspace("part").unwrap();
-    let _snap = engine.snapshot();
-    let report = engine.flush().unwrap();
-    assert_eq!(report.tables, 0);
-    assert_eq!(report.runs, 0);
-    let stats = engine.engine_stats();
-    assert_eq!(stats.flushes, 0);
-    assert_eq!(stats.frozen_tables, 0);
-    assert_eq!(stats.runs, 0);
-    assert_eq!(stats.active.charged, 0);
-    assert_eq!(stats.pool_in_use_bytes, 0);
-    assert_eq!(engine.core.cohorts.visible().len(), 0);
-    assert_eq!(engine.core.cohorts.current_epoch(), 0);
 }

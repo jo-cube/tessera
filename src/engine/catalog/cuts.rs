@@ -1,7 +1,7 @@
 //! Choose weighted quantiles of restart heads or packed block separators.
 //! Both indexes know the weight before each fence, so a row offers samples
-//! one step apart without a visit to what lies between them. Equal cuts are
-//! legal: no interval splits a version chain.
+//! one step apart without a visit to what lies between them. A version
+//! chain supplies at most one boundary, even if it holds most of the bytes.
 use super::*;
 use crate::run::{ReadWorkspace, input_len};
 
@@ -19,14 +19,14 @@ fn weight(file: &File) -> u64 {
 fn fences(file: &File) -> usize {
     match &file.data {
         Data::Waiting(s) => s.fences(),
-        Data::Packed(run) => run.view().block_count(),
+        Data::Packed(run) => run.block_count(),
     }
 }
 
 fn records(file: &File) -> usize {
     match &file.data {
         Data::Waiting(s) => s.n,
-        Data::Packed(run) => run.view().len(),
+        Data::Packed(run) => run.len(),
     }
 }
 
@@ -110,7 +110,7 @@ fn read(row: &Row, step: u64) -> Result<Found, waiting::Error> {
                 }
             }
             Data::Packed(run) => {
-                let mut cursor = run.view().cursor(&mut scratch);
+                let mut cursor = run.cursor(&mut scratch);
                 while let Some(r) = cursor.next_record()? {
                     visit(r.key, input_len(r.key, r.value) as u64);
                 }
@@ -120,7 +120,7 @@ fn read(row: &Row, step: u64) -> Result<Found, waiting::Error> {
     Ok((found, at))
 }
 
-/// Cuts for `count` pieces of about equal weight, and the weight of all rows.
+/// Cuts for up to `count` pieces, and the weight of all rows.
 ///
 /// With steps of `total / (count * (16 + rows))` every row is placed within
 /// half a step at each cut, so a piece differs from the mean by less than the
@@ -170,8 +170,8 @@ pub(super) fn choose(
     }
     // Rows come sorted, which a stable sort merges instead of starting over.
     samples.sort_by(|a, b| a.0.cmp(&b.0));
-    // A heavy version chain has one possible boundary, however many
-    // samples landed on it. Reserve distinct fences for later pieces.
+    // The same key sampled in several rows gives only one boundary.
+    // Reserve distinct fences for later pieces.
     samples.dedup_by(|a, b| {
         if a.0 != b.0 {
             return false;
@@ -187,8 +187,10 @@ pub(super) fn choose(
         sum = here + *forth;
         *back = here;
     }
-    let mut cuts = Vec::with_capacity(count - 1);
+    // Leave the smallest key in the first interval. A heavy key must
+    // stay together even when it outweighs several requested pieces.
     let pieces = count.min(samples.len());
+    let mut cuts = Vec::with_capacity(pieces - 1);
     let mut at = 0;
     for i in 1..pieces {
         at += 1;
@@ -198,9 +200,6 @@ pub(super) fn choose(
             at += 1;
         }
         cuts.push(samples[at].0.clone());
-    }
-    if let Some((last, ..)) = samples.last() {
-        cuts.resize(count - 1, last.clone());
     }
     Ok((cuts, total))
 }

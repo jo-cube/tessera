@@ -1,6 +1,6 @@
-//! Restart groups are checksummed independently. The index and its restart
-//! keys are constructed in memory, like the filter. Only the encoded byte
-//! stream is parsed by readers.
+//! Each restart group has its own checksum. Checkpoints store the encoded
+//! stream, restart index and filters together. Readers seek to a restart
+//! before decoding keys.
 use super::*;
 use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, common_prefix_len};
 use crate::run::filter::{KeyHashes, PrefixHashes};
@@ -180,8 +180,6 @@ impl Keys {
 pub(super) struct Encoder {
     n: usize,
     pub(super) weight: u64,
-    #[cfg(test)]
-    sequences: Vec<u64>,
     prev: InlineKey,
     data: Vec<u8>,
     heads: Vec<u8>,
@@ -194,8 +192,6 @@ impl Encoder {
         Self {
             n: 0,
             weight: 0,
-            #[cfg(test)]
-            sequences: Vec::new(),
             prev: InlineKey::default(),
             data: Vec::with_capacity(n.min(1 << 20) * 15),
             heads: vec![],
@@ -245,8 +241,6 @@ impl Encoder {
         };
         let suffix = &key[shared..];
         let buf = &mut self.data;
-        #[cfg(test)]
-        self.sequences.push(m.seq);
         let len = match m.len {
             DELETE => TOMBSTONE,
             WORD => INLINE_WORD,
@@ -255,7 +249,7 @@ impl Encoder {
             n if n >= u32::from(INLINE_HIGH) => WIDE,
             n => n as u16,
         };
-        let short = m.addr <= u16::MAX as u32 && m.bytes() != 0;
+        let short = m.addr <= u16::MAX as u32;
         let tag = (shared.min(31) as u16)
             | ((suffix.len().min(31) as u16) << 5)
             | (len << 10)
@@ -307,10 +301,6 @@ impl Encoder {
             disk: Default::default(),
             n: self.n,
             weight: self.weight,
-            #[cfg(test)]
-            sequences: self.sequences,
-            #[cfg(test)]
-            history: false,
             data: self.data.into(),
             index: self.index.into(),
             heads: self.heads.into(),
@@ -354,11 +344,9 @@ impl<'a> Cursor<'a> {
         if &*run.last < key {
             return Ok(None);
         }
-        // Start one group earlier on equality: a version chain may
-        // already have begun at the end of that group.
         let page = run
             .index
-            .partition_point(|r| run.head(r) < key)
+            .partition_point(|r| run.head(r) <= key)
             .saturating_sub(1);
         let mut c = Self::at(run, page * INTERVAL);
         c.key.adopt_spare(spare);
@@ -468,8 +456,6 @@ impl<'a> Cursor<'a> {
             n => u32::from(n),
         };
         let m = Meta {
-            #[cfg(test)]
-            seq: self.run.sequences[self.row],
             addr,
             len: len_value,
         };

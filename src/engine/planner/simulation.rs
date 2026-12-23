@@ -4,7 +4,7 @@
 //! with each other; they promise nothing.
 //!
 //! Run on request:
-//! `cargo test --release planner::simulation -- --ignored --nocapture`
+//! `scripts/validate.sh exec 900 just work-counts`
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -94,6 +94,8 @@ struct Scenario {
     base: u64,
     spaces: u32,
     keys: Keys,
+    /// Raw bytes per byte that they take while they wait.
+    packing: u64,
     steps: Vec<Step>,
     /// Compressions a record may take, all work finished.
     compressions: f64,
@@ -153,6 +155,7 @@ struct World {
     machine: Machine,
     flush_micros: Micros,
     keys: Keys,
+    packing: u64,
     spaces: u32,
     planner: Planner,
     rng: Rng,
@@ -165,6 +168,9 @@ struct World {
     rate: Option<f64>,
     totals: Totals,
     stops: [Micros; 4],
+    /// How long the writer has waited with this table, and the longest wait.
+    stop: Micros,
+    longest_stop: Micros,
     peak_waiting: u64,
     peak_packed: u64,
     runs_met: Vec<u32>,
@@ -196,6 +202,7 @@ impl World {
             machine,
             flush_micros: flush_micros(),
             keys: scenario.keys,
+            packing: scenario.packing,
             spaces: scenario.spaces,
             planner,
             rng: Rng(7),
@@ -208,6 +215,8 @@ impl World {
             rate: None,
             totals: Totals::default(),
             stops: [0.0; 4],
+            stop: 0.0,
+            longest_stop: 0.0,
             peak_waiting: 0,
             peak_packed: 0,
             runs_met: Vec::new(),
@@ -258,6 +267,7 @@ impl World {
     }
 
     fn hand_over(&mut self, records: u64) {
+        self.stop = 0.0;
         self.planner.add_table(records * RECORD);
         self.totals.written += records as f64;
         self.marks.push((self.totals.written as u64, self.now));
@@ -279,7 +289,7 @@ impl World {
                 let each = match kind {
                     Kind::Merge => MERGE,
                     Kind::Gather => GATHER,
-                    _ => FOLD + WIDER_FOLD * (job.inputs.len() as f64 / 8.0).log2().max(0.0),
+                    _ => FOLD + WIDER_FOLD * (job.plan.inputs.len() as f64 / 8.0).log2().max(0.0),
                 };
                 (job.share(1), each)
             }
@@ -299,7 +309,7 @@ impl World {
                     .map(|space| Flushed {
                         space,
                         size: size / u64::from(self.spaces),
-                        waiting_cost: size / u64::from(self.spaces) / 16,
+                        waiting_cost: size / u64::from(self.spaces) / self.packing,
                         records: size / u64::from(self.spaces) / RECORD,
                         above: self.keys == Keys::Ordered,
                     })
@@ -309,7 +319,7 @@ impl World {
             return;
         }
         let job = &self.planner.jobs[&piece.job];
-        let space = &self.planner.spaces[&job.space];
+        let space = &self.planner.spaces[&job.plan.space];
         let of = f64::from(piece.of);
         let (size, replaced) = match piece.kind {
             Kind::Fold => {
@@ -320,9 +330,9 @@ impl World {
                 let mut runs = space.sealed.iter().chain([&space.open]);
                 let runs = runs
                     .find_map(|part| {
-                        let first = job.inputs[0];
+                        let first = job.plan.inputs[0];
                         let at = part.runs.iter().position(|run| run.id == first)?;
-                        Some(&part.runs[at..at + job.inputs.len()])
+                        Some(&part.runs[at..at + job.plan.inputs.len()])
                     })
                     .unwrap();
                 let size = self.union(runs.iter().map(|run| run.size));
@@ -405,6 +415,8 @@ impl World {
         self.totals.busy += self.busy as f64 * passed;
         if let Writing::Stopped(_) = self.writing {
             self.totals.stopped += passed;
+            self.stop += passed;
+            self.longest_stop = self.longest_stop.max(self.stop);
             if idle > 0 {
                 self.totals.stopped_idle += passed;
             }
@@ -572,12 +584,14 @@ fn play(machine: Machine, limits: Limits, scenario: &Scenario) -> Outcome {
     }
     println!(
         "  waiting at most {:.1} M records; workers idle {:.1} s, busy {:.1} s; writers stopped \
-         {:.2} s, {:.3} s of it beside an idle worker; by tables/runs/waiting/stripes {:.1?} s",
+         {:.2} s, {:.3} s of it beside an idle worker, {:.3} s at once; by \
+         tables/runs/waiting/stripes {:.1?} s",
         world.peak_waiting as f64 / RECORD as f64 / 1e6,
         seconds(total.idle),
         seconds(total.busy),
         seconds(total.stopped),
         seconds(total.stopped_idle),
+        seconds(world.longest_stop),
         world.stops.map(seconds),
     );
     if let Keys::Among(keys) = scenario.keys {
@@ -600,6 +614,7 @@ fn play(machine: Machine, limits: Limits, scenario: &Scenario) -> Outcome {
         runs_added: after_bursts.iter().max().unwrap_or(&first_rest) - before,
         waiting: world.peak_waiting as f64 / limits.most_waiting() as f64,
         stopped_idle: total.stopped_idle / last_written,
+        longest_stop: seconds(world.longest_stop),
     }
 }
 
@@ -614,6 +629,8 @@ struct Outcome {
     waiting: f64,
     /// The share of the writing time that writers stood beside an idle worker.
     stopped_idle: f64,
+    /// The longest that a writer waited with a full table, in seconds.
+    longest_stop: f64,
 }
 
 fn scenarios() -> Vec<Scenario> {
@@ -623,6 +640,7 @@ fn scenarios() -> Vec<Scenario> {
         base: base * M,
         spaces,
         keys,
+        packing: 16,
         steps,
         compressions,
     };
@@ -638,6 +656,8 @@ fn scenarios() -> Vec<Scenario> {
         Step::Settle,
     ];
     let some = Keys::Among(64e6);
+    let mut small_waves = new("3B in small waves", 0, 1, Keys::New, 5.1, load(3000));
+    small_waves.packing = 3;
     vec![
         new("random 64M", 0, 1, Keys::New, 2.1, load(64)),
         new("random 200M", 0, 1, Keys::New, 3.1, load(200)),
@@ -656,6 +676,7 @@ fn scenarios() -> Vec<Scenario> {
         // Two growing groups can cross the pause before the final pass.
         new("2.5B twice, 30 s between", 0, 1, Keys::New, 4.1, resumed),
         new("1B updates of 64M keys", 64, 1, some, 4.1, load(1000)),
+        small_waves,
     ]
 }
 
@@ -664,9 +685,15 @@ fn play_and_check(machine: Machine, scenario: &Scenario) {
     assert!(outcome.compressions <= scenario.compressions);
     assert!(outcome.waiting <= 1.0);
     // On shared cores even a stopped writer can leave a worker idle
-    // waiting for the last interval of a wide fold or gather.
-    let idle = if machine.writers == 0 { 0.001 } else { 0.002 };
+    // waiting for the last interval of a wide fold or gather. Small waves
+    // bring the ceiling on what may wait closer.
+    let idle = match (machine.writers, scenario.packing) {
+        (0, _) => 0.001,
+        (_, 16) => 0.002,
+        _ => 0.005,
+    };
     assert!(outcome.stopped_idle < idle);
+    assert!(outcome.longest_stop < 2.0, "{}", outcome.longest_stop);
     if scenario.name.contains("bursts") {
         assert!(outcome.runs_added <= 3);
     }
@@ -684,6 +711,27 @@ fn records_are_compressed_rarely_and_bursts_leave_few_stripes() {
     {
         play_and_check(FIVE, scenario);
     }
+}
+
+/// Each fold of a large store takes in the ones before it, and so holds
+/// several times what is written until the next one is due.
+#[test]
+fn no_writer_waits_for_a_whole_fold() {
+    let limits = Limits {
+        wave: 4,
+        ..Limits::new(TABLE, FIVE.workers)
+    };
+    let load = Scenario {
+        name: "random 150M in small waves".to_string(),
+        base: 0,
+        spaces: 1,
+        keys: Keys::New,
+        packing: 16,
+        steps: vec![Step::Load(150_000_000), Step::Settle],
+        compressions: 6.0,
+    };
+    let outcome = play(FIVE, limits, &load);
+    assert!(outcome.longest_stop < 1.0, "{}", outcome.longest_stop);
 }
 
 #[test]

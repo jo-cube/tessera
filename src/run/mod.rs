@@ -1,48 +1,27 @@
-//! Self-contained, immutable sorted runs of independently compressed blocks.
+//! Immutable sorted runs of independently decodable blocks.
 //!
-//! A run stores versioned records across many [`block`](crate::block)s, with a
-//! sparse index holding upper separators between blocks. [`RunBuilder`] consumes
-//! records in internal-key order and compresses each block as it is cut.
+//! A run stores one value or tombstone per key across many [blocks](crate::block).
+//! A sparse index holds upper separators between blocks. [`RunBuilder`] consumes
+//! records in strictly increasing key order and compresses each block as it is cut.
 //!
 //! # Reading and ownership
 //!
-//! Every read takes a [`ReadWorkspace`], which owns the decompression buffer.
-//! Returned values borrow from the run for uncompressed blocks and from the
-//! workspace otherwise, under one signature. The borrow checker therefore
-//! rejects a second read through the workspace while a result is alive.
+//! Scans reuse a [`ReadWorkspace`] per active group. A point reader has
+//! two [`LookupWorkspace`] slots across inputs. A lookup finds the first
+//! separator at or above its key. Only that block can contain the key.
+//! A split frame can be decoded first for keys and then in full on a hit.
+//! A raw block may still require assembling a value stored in byte planes
+//! or with a shared suffix.
 //!
-//! # Trust
+//! [`Run::recover_persisted`] checks the index, frames and record order
+//! when opening a checkpoint. A new run from [`RunBuilder::finish`] needs
+//! no such pass. Decoding checks the frame CRC before decompression.
+//! Raw blocks can be read in place without repeating the recovery check.
+//! Reads report damage they detect through [`CorruptRun`].
 //!
-//! Four concerns are kept apart:
+//! # Format version 8
 //!
-//! - **Structural validation** is [`Run::recover_persisted`], for checkpoint bytes.
-//!   It verifies every checksum, decompresses every block and walks every
-//!   record, using memory for one decoded block at a time.
-//! - **Trusted runs** come from [`RunBuilder::finish`], which is not walked
-//!   again. Reads of any [`Run`] never scan it.
-//! - **Integrity** is a CRC-32 over each frame's header fields and stored
-//!   bytes. Decompressing a frame verifies it first, at a small cost relative
-//!   to decompression. An uncompressed frame is read in place, where a checksum
-//!   would turn a lookup into a read of the whole block, so recovery
-//!   verifies it. A checksum shows bytes are unchanged. It cannot show that
-//!   whoever wrote them produced a valid run.
-//!   External trained dictionaries are verified once during recovery and
-//!   shared immutably by their runs, like validated run structure.
-//! - **Checked decoding** is what [`RunView`] reads do on every path: they are
-//!   panic free and report whatever malformed structure they touch, through
-//!   [`CorruptRun`], whether or not the run was validated. Memory corruption
-//!   of a validated compressed run is a reportable event, so reads on [`Run`]
-//!   are fallible too.
-//!
-//! A point lookup binary searches restart keys, scans at most sixteen index
-//! entries and then decodes one frame.
-//!
-//! # Format
-//!
-//! All integers are little-endian. A given record sequence, encoding, target
-//! block length and dictionary always encode to the same bytes. A run
-//! contains no process pointers.
-//!
+//! The following fields are little-endian.
 //! A run stores independently decodable blocks, the sparse block index, keys
 //! and footer. It refers to at most one external immutable dictionary.
 //!
@@ -50,19 +29,19 @@
 //! frame := decoded_len_and_layout:u32 checksum:u32 stored
 //! entry := frame_offset:u32 key_end:u32
 //! index_key := shared_prefix:u16 suffix (length delimited by key_end)
-//! footer := index_offset:u64 record_count:u64 block_count:u32 min_key_len:u32
-//!           dictionary_id:u64 reserved_zero:u32 index_crc:u32 version:u32 magic:u32
+//! footer := index_offset:u32 record_count:u64 block_count:u32 min_key_len:u32
+//!           dictionary_id:u64 index_crc:u32 version:u32 magic:u32
 //! ```
 //!
 //! The frame's low two bits are its layout, the third marks a split payload
 //! and the upper 29 bits are the decoded length. Layout 0 stores the block
 //! uncompressed. Layout 1 stores the blocks of a Zstandard frame without its
 //! frame header; layout 2 also omits the header of the last, compressed
-//! Zstandard block. A store holds no byte the frame header or the index
-//! determines: the omitted frame header is a zero descriptor and a window of
+//! Zstandard block. The omitted frame header has a zero
+//! descriptor and a window of
 //! the decoded length rounded up to a power of two, at least 1 KiB; the
 //! omitted block header marks the last block, which fills the rest of the
-//! payload. Frames carry no content size, checksum or dictionary ID.
+//! payload. Zstandard adds no content size, checksum or dictionary ID.
 //! Dictionary ID zero means no dictionary. The frame CRC covers its first four
 //! bytes and stored payload. The index CRC covers the dictionary ID followed by
 //! table and keys.
@@ -78,24 +57,21 @@
 //! next bit, and its stored length in the upper 10. `codec.rs` decides which
 //! blocks are split.
 //!
-//! The CRC is checked before either part is decoded, so changed bytes are
-//! reported whichever part they lie in. A reader that decodes only the keys
-//! does not notice values that were written wrongly under a valid CRC.
+//! The CRC covers both parts even when a lookup decodes just the keys.
 //! Recovery decodes both parts.
 //!
 //! Prepared compression and decompression tables live in the shared dictionary.
 //!
 //! The key area starts with the minimum key, then prefix-compressed separators.
-//! Each separator is at least its block maximum and below the next first key,
-//! except when a version chain crosses the boundary. The final key is the exact
-//! run maximum. Every sixteenth key and the final key have zero shared prefix. Shared lengths
-//! refer to the previous key and are capped at 65,535. The index CRC is
-//! verified during full validation, while trusted reads check the entries they
-//! touch. Runs must fit in `u32::MAX` bytes.
+//! Each separator is at least its block maximum and below the next first key.
+//! The final key is the exact run maximum. Every sixteenth key and the final
+//! key have zero shared prefix. Shared lengths refer to the previous key and
+//! are capped at 65,535. Full validation checks the index CRC. Trusted reads
+//! check the entries they touch. Runs must fit in `u32::MAX` bytes.
 //!
 //! Validation checks all regions, checksums, record ordering, index keys,
 //! the minimum key and record count. Empty runs contain only the footer.
-//! Internal keys increase across blocks; versions of one key may span blocks.
+//! Keys strictly increase across blocks.
 //! A lookup chooses the first block whose separator is at least the target.
 
 mod builder;
@@ -106,7 +82,6 @@ mod filter;
 mod frame;
 mod group;
 mod index;
-mod logical;
 mod merge;
 mod reader;
 mod settled;
@@ -126,14 +101,8 @@ pub(crate) use cache::BlockCache;
 pub use codec::{Codec, Encoding};
 
 pub(crate) use filter::hash as key_hash;
-#[cfg(feature = "diagnostics")]
-pub(crate) use filter::take_prefix_hashes_built;
 pub(crate) use filter::{MAX_FILTER_BYTES, MAX_PREFIX_FILTER_BYTES, PrefixProbe};
 pub(crate) use group::RunList;
-pub(crate) use logical::ReadError;
-#[cfg(test)]
-pub(crate) use logical::latest_in;
-pub use logical::{LiveRecord, LiveValue, LogicalWorkspace};
 pub(crate) use merge::Groups;
 pub use merge::{MergeCursor, MergeWorkspace};
 
@@ -144,17 +113,9 @@ pub use reader::{
 pub use reader::{Run, RunView};
 
 pub(crate) use dictionary::DICTIONARY_MULTIPLE;
-pub(crate) use dictionary::{
-    CapturedDictionary, DictionaryBaseline, DictionaryContext, SharedDictionary,
-};
-pub(crate) use dictionary::{
-    MAX_DICTIONARY, MAX_SAMPLE, MIN_DICTIONARY, MIN_STORED, SAMPLE_CHUNK, SAMPLE_MULTIPLE,
-};
-pub(crate) use dictionary::{dictionary_size, incompressible_sample};
-#[cfg(test)]
-pub(crate) use logical::ConflictingCopies;
-#[cfg(test)]
-pub use logical::{LogicalCursor, RunSet};
+pub(crate) use dictionary::dictionary_size;
+pub(crate) use dictionary::{DictionaryContext, SharedDictionary, Trained};
+pub(crate) use dictionary::{MAX_DICTIONARY, MIN_DICTIONARY, MIN_STORED, SAMPLE_CHUNK};
 #[cfg(test)]
 pub use reader::RunCursor;
 pub(crate) use reader::{LookupWorkspace, PersistedFilters, ReadWorkspace};
@@ -189,18 +150,12 @@ pub const fn raw_block_cap(block_size: usize) -> usize {
     RAW_CAP_MULTIPLE * size
 }
 /// Raw cap at the default stored target.
-#[cfg(any(test, feature = "diagnostics"))]
+#[cfg(test)]
 pub const RAW_BLOCK_CAP: usize = raw_block_cap(TARGET_BLOCK_COMPRESSED);
 /// Scratch capacity kept per reader buffer when idle; also bounds point-lookup
 /// block memoization so memo entries retain no bytes beyond reused scratch and
 /// cover every configured `block_size` (up to 256 KiB raw caps plus one record).
 pub(crate) const RETAINED_BUFFER_BYTES: usize = 1 << 20;
-
-/// The largest input per output run accepted when flushing or compacting. It
-/// keeps every run far enough inside the format's 32-bit index limits that
-/// building one cannot fail.
-#[cfg(test)]
-pub const MAX_TARGET_RUN_LEN: usize = 1 << 30;
 
 /// Input counted per record beyond its key and value when splitting output
 /// into runs, so that the number of records in a run is bounded as well.
@@ -221,9 +176,9 @@ pub(crate) fn input_len(key: &[u8], value: crate::block::Value<'_>) -> usize {
 }
 
 const MAGIC: u32 = u32::from_le_bytes(*b"TSRA");
-const FORMAT_VERSION: u32 = 7;
+const FORMAT_VERSION: u32 = 8;
 const TABLE_ENTRY_LEN: usize = 8;
-const FOOTER_LEN: usize = 48;
+const FOOTER_LEN: usize = 40;
 
 /// Reads a little-endian `u32` from a fixed-size structure.
 fn read_u32<const N: usize>(bytes: &[u8; N], at: usize) -> u32 {

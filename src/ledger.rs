@@ -1,14 +1,15 @@
-//! The engine's memory ledger: one total, kept per account. Each holder
-//! carries a [`Charge`] that gives its bytes back when dropped, so nothing is
-//! counted twice and nothing outlives its holder. Totals are read without a
-//! lock. Worker progress wakes writers waiting for memory.
+//! The ledger tracks memory by account. Dropping a [`Charge`] releases its
+//! bytes. Sampling the totals during a transfer may count both sides.
+//! The allowance for queued copies is separate from these totals.
 //!
-//! Pool slack is read from partitioned counters: changing used bytes shares
-//! no cache line with writers in other partitions. Memtable families carry
-//! their credit through rotation and the last snapshot's drop.
+//! Pool slack uses partitioned counters. Memtable credit follows a table
+//! through rotation until its last owner drops it.
 
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{
+    AtomicUsize,
+    Ordering::{Relaxed, SeqCst},
+};
 use std::sync::{Arc, OnceLock};
 #[cfg(test)]
 thread_local! { static THREAD_WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -47,10 +48,23 @@ impl Account {
 #[derive(Default, Debug)]
 struct Held(AtomicUsize);
 
+/// Input a caller may lend to a queue until it receives its answer.
+/// This counter publishes no data. The queues synchronize the copies.
+pub(crate) struct QueueCopy<'a>(&'a AtomicUsize, usize);
+
+impl Drop for QueueCopy<'_> {
+    fn drop(&mut self) {
+        if self.1 != 0 {
+            self.0.fetch_sub(self.1, Relaxed);
+        }
+    }
+}
+
 /// Charged bytes per account and writer admission thresholds.
 #[derive(Default, Debug)]
 pub(crate) struct Ledger {
     held: [Held; Account::COUNT],
+    queued: Held,
     /// Shares counters, not the pool itself, so chunks can outlive the pool
     /// without a cycle or losing their final-drop accounting.
     pool_slots: OnceLock<Arc<[crate::chunk::UsageSlot]>>,
@@ -86,11 +100,42 @@ impl Ledger {
         self.pool_slots.set(slots).expect("one pool per ledger");
     }
 
-    pub(crate) fn return_chunk(&self, slot: usize, used: usize, capacity: usize) {
-        self.pool_slots.get().expect("pool is registered")[slot].returned(used, capacity);
+    /// Bound the input copied for all waiting callers together. A caller
+    /// that cannot copy still writes directly from its own buffers.
+    pub(crate) fn reserve_copy(&self, limit: Option<usize>, bytes: usize) -> Option<QueueCopy<'_>> {
+        let queued = &self.queued.0;
+        let Some(limit) = limit else {
+            return Some(QueueCopy(queued, 0));
+        };
+        queued
+            .fetch_update(Relaxed, Relaxed, |n| {
+                n.checked_add(bytes).filter(|&total| total <= limit / 64)
+            })
+            .ok()?;
+        Some(QueueCopy(queued, bytes))
     }
 
-    fn pool_slack(&self) -> usize {
+    // The PoolSlack cell holds an upper bound, the entire checked-out
+    // capacity. Only checkout and return write it. Exact samples replace
+    // it with the sum of the slots, which change on every append.
+    pub(crate) fn checked_out(&self) -> usize {
+        self.held[Account::PoolSlack as usize].0.load(SeqCst)
+    }
+
+    pub(crate) fn checkout(&self, capacity: usize) {
+        self.held[Account::PoolSlack as usize]
+            .0
+            .fetch_add(capacity, SeqCst);
+    }
+
+    pub(crate) fn return_chunk(&self, slot: usize, used: usize, capacity: usize) {
+        self.pool_slots.get().expect("pool is registered")[slot].returned(used, capacity);
+        self.held[Account::PoolSlack as usize]
+            .0
+            .fetch_sub(capacity, SeqCst);
+    }
+
+    pub(crate) fn pool_slack(&self) -> usize {
         self.pool_slots.get().map_or(0, |slots| {
             slots
                 .iter()
@@ -149,14 +194,15 @@ impl Ledger {
 
     /// Whether `bytes` more fit at or below the writer ceiling `W`. Caches
     /// admit an entry only then, so they never hold memory that writers
-    /// need. Without a limit this reads one atomic; with one, every account
-    /// once.
+    /// need. Without a limit this reads only the ceiling.
     pub(crate) fn has_cache_room(&self, bytes: usize) -> bool {
         let ceiling = self.writer_ceiling.load(SeqCst);
         if ceiling == usize::MAX {
             return true;
         }
-        self.totals().used().saturating_add(bytes) <= ceiling
+        self.admission_used(ceiling.saturating_sub(bytes))
+            .saturating_add(bytes)
+            <= ceiling
     }
 
     /// Resets the highest build workspace charged at once to the current
@@ -171,22 +217,7 @@ impl Ledger {
     pub(crate) fn note_wait() {
         THREAD_WAITS.with(|w| w.set(w.get() + 1));
     }
-    #[cfg(test)]
-    pub(crate) fn thread_waits() -> usize {
-        THREAD_WAITS.with(std::cell::Cell::get)
-    }
-    /// Highest [`Ledger::within_shares`] seen after any charge grew, and
-    /// resets it to the current value.
-    #[cfg(test)]
-    pub(crate) fn take_peak(&self) -> usize {
-        self.peak.swap(self.within_shares(), SeqCst)
-    }
 
-    /// The engine-wide bound on parallel build workspace (`B`).
-    #[cfg(test)]
-    pub(crate) fn workspace_bound(&self) -> usize {
-        self.background_share.load(SeqCst)
-    }
     pub(crate) fn training_cap(&self) -> usize {
         self.training_cap.load(SeqCst)
     }
@@ -199,21 +230,28 @@ impl Ledger {
         self.held[account as usize].0.load(SeqCst)
     }
 
+    /// If counting checked-out chunks in full still leaves room, skip
+    /// reading every partition's append counter. Only a result at or
+    /// above the ceiling needs the exact slack.
+    pub(crate) fn admission_used(&self, ceiling: usize) -> usize {
+        let mut totals = self.sample(|held| held.0.load(SeqCst));
+        let bound = totals.used();
+        if bound < ceiling {
+            return bound;
+        }
+        totals.0[Account::PoolSlack as usize] = self.pool_slack();
+        totals.used()
+    }
+
     /// The bytes charged to every account, each read once.
     pub(crate) fn totals(&self) -> Totals {
-        self.sample(|held| held.0.load(SeqCst))
+        let mut totals = self.sample(|held| held.0.load(SeqCst));
+        totals.0[Account::PoolSlack as usize] = self.pool_slack();
+        totals
     }
 
     fn sample(&self, load: impl FnMut(&Held) -> usize) -> Totals {
-        let mut totals = self.held.each_ref().map(load);
-        totals[Account::PoolSlack as usize] = self.pool_slack();
-        Totals(totals)
-    }
-
-    /// The bytes charged to every account.
-    #[cfg(test)]
-    pub(crate) fn used(&self) -> usize {
-        self.totals().used()
+        Totals(self.held.each_ref().map(load))
     }
 
     fn add(&self, account: usize, bytes: usize) {
@@ -360,6 +398,28 @@ impl fmt::Debug for Charge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Ledger {
+        pub(crate) fn thread_waits() -> usize {
+            THREAD_WAITS.with(std::cell::Cell::get)
+        }
+
+        /// Highest [`Ledger::within_shares`] seen after any charge grew, and
+        /// resets it to the current value.
+        pub(crate) fn take_peak(&self) -> usize {
+            self.peak.swap(self.within_shares(), SeqCst)
+        }
+
+        /// The engine-wide bound on parallel build workspace (`B`).
+        pub(crate) fn workspace_bound(&self) -> usize {
+            self.background_share.load(SeqCst)
+        }
+
+        /// The bytes charged to every account.
+        pub(crate) fn used(&self) -> usize {
+            self.totals().used()
+        }
+    }
 
     #[test]
     fn admission_never_loses_a_live_charge_during_publication() {

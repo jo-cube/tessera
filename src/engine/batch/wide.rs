@@ -1,19 +1,16 @@
 //! Combining for multi-partition memtable writes. A caller keeps the locks
 //! and lends independent partitions to other callers, never the guards.
 use super::*;
+#[cfg(test)]
+use crate::engine::hooks::Event;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Condvar;
-use std::sync::atomic::AtomicU8;
 
 const MAX_OPS: usize = 2048;
 const MAX_BATCHES: usize = 16;
 // For small groups it costs more to wake another caller than to insert.
-pub(in crate::engine) const PARALLEL_OPS: usize = 32;
-
-const OUTCOME_PENDING: u8 = 0;
-const OUTCOME_COMMITTED: u8 = 1;
-const OUTCOME_ABORTED: u8 = 2;
+const PARALLEL_OPS: usize = 64;
 
 #[cfg(feature = "diagnostics")]
 thread_local! {
@@ -172,8 +169,8 @@ impl WaitSlot {
 }
 
 impl ReplySender {
-    // Only a split group may retry. An admission error belongs to every
-    // writer still waiting for this group to apply.
+    // A split lets each caller try alone. A pool failure or shutdown
+    // is an answer for every member of the group.
     fn unapplied(&self, error: Option<&UpdateError>, batch: Option<WriteBatch>) {
         self.send(match error {
             Some(error) => Reply::Done(Err(error.clone()), batch),
@@ -235,11 +232,18 @@ struct Ticket {
 }
 
 #[derive(Default)]
+enum Phase {
+    #[default]
+    Idle,
+    Leading,
+    // New arrivals can help until the leader starts joining jobs.
+    Helping(Arc<Group>, u64),
+}
+
+#[derive(Default)]
 struct State {
-    busy: bool,
+    phase: Phase,
     waiting: VecDeque<Ticket>,
-    // New arrivals may also help, without delaying completion if they don't.
-    current: Option<(Weak<Group>, u64)>,
 }
 
 #[repr(align(128))]
@@ -247,8 +251,6 @@ struct State {
 pub(in crate::engine) struct Queue {
     state: Mutex<State>,
     spares: Arc<Mutex<Vec<WriteBatch>>>,
-    #[cfg(test)]
-    hook: Mutex<Option<Hook>>,
 }
 
 impl Queue {
@@ -269,14 +271,6 @@ impl Queue {
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
     }
-
-    #[cfg(test)]
-    pub(in crate::engine) fn notify(&self, event: Event) {
-        let hook = self.hook.lock().unwrap().clone();
-        if let Some(hook) = hook {
-            hook(event);
-        }
-    }
 }
 
 // Hand leadership to the next waiting caller, or mark the queue idle when
@@ -291,7 +285,7 @@ impl Drop for Leader<'_> {
                 match state.waiting.pop_front() {
                     Some(ticket) => Some(ticket),
                     None => {
-                        state.busy = false;
+                        state.phase = Phase::Idle;
                         None
                     }
                 }
@@ -334,15 +328,25 @@ impl Core {
         (self.memtable_budget / 16).clamp(write_queue::GROUP_MAX_BYTES, 4 << 20)
     }
 
-    pub(super) fn write_batch_multi(&self, batch: &WriteBatch) -> Result<u64, UpdateError> {
+    pub(super) fn write_batch_multi(
+        &self,
+        batch: &WriteBatch,
+        charge: usize,
+    ) -> Result<u64, UpdateError> {
         self.check_writing()?;
         let max_bytes = self.wide_group_max_bytes();
-        if batch.len() > MAX_OPS || batch.payload_bytes() > max_bytes || self.memory_limit.is_some()
+        if batch.len() > MAX_OPS
+            || batch.payload_bytes() > max_bytes
+            || self.needs_large_turn(charge)
         {
             return self.wide_alone(batch);
         }
+        // A leader can also copy its own batch to lend work to helpers.
+        let Some(_copy) = self.chunks.ledger().reserve_copy(self.memory_limit, charge) else {
+            return self.wide_alone(batch);
+        };
         let mut state = self.wide.lock();
-        if state.busy {
+        if !matches!(state.phase, Phase::Idle) {
             drop(state);
             let (reply, slot) = wait_pair();
             let ticket = Ticket {
@@ -351,13 +355,16 @@ impl Core {
             };
             state = self.wide.lock();
             self.check_writing()?;
-            if state.busy {
+            if !matches!(state.phase, Phase::Idle) {
                 state.waiting.push_back(ticket);
-                let help = state.current.clone();
+                let help = match &state.phase {
+                    Phase::Helping(group, start) => Some((Arc::clone(group), *start)),
+                    _ => None,
+                };
                 drop(state);
                 #[cfg(test)]
-                self.wide.notify(Event::Queued);
-                if let Some((group, start)) = help.and_then(|(g, s)| Some((g.upgrade()?, s))) {
+                self.hooks.wide.run(Event::Queued);
+                if let Some((group, start)) = help {
                     group.help(
                         start,
                         #[cfg(test)]
@@ -390,7 +397,7 @@ impl Core {
                     }
                 };
             }
-            state.busy = true;
+            state.phase = Phase::Leading;
             drop(state);
             let Ticket {
                 batch: owned,
@@ -400,7 +407,7 @@ impl Core {
             recycle_slot(slot);
             return self.lead_wide(batch, Some(owned));
         }
-        state.busy = true;
+        state.phase = Phase::Leading;
         drop(state);
         self.lead_wide(batch, None)
     }
@@ -408,7 +415,7 @@ impl Core {
     fn lead_wide(&self, batch: &WriteBatch, owned: Option<WriteBatch>) -> Result<u64, UpdateError> {
         let leader = Leader(&self.wide);
         #[cfg(test)]
-        self.wide.notify(Event::Leading);
+        self.hooks.wide.run(Event::Leading);
         let max_bytes = self.wide_group_max_bytes();
         let tickets = leader.drain(
             MAX_BATCHES - 1,
@@ -469,7 +476,7 @@ impl Core {
             Arc::clone(&self.wide.spares),
         );
         #[cfg(test)]
-        self.wide.notify(Event::Grouped);
+        self.hooks.wide.run(Event::Grouped);
         if let Some(start) = self.apply_grouped(&group)? {
             return Ok(start + (batch.len() - 1) as u64);
         }
@@ -592,18 +599,11 @@ impl Order {
         &self,
         p: usize,
         part: &mut PartState,
+        applied: &mut usize,
         start: u64,
         batch: impl Fn(usize) -> &'a WriteBatch,
     ) {
-        let rows = self.rows(p);
-        // A participant that unwinds between records leaves the sequence
-        // of the last completed one in the partition.
-        let applied = if part.last_seq < start {
-            0
-        } else {
-            rows.partition_point(|row| start + row.offset as u64 <= part.last_seq)
-        };
-        for row in &rows[applied..] {
+        for row in &self.rows(p)[*applied..] {
             let (ks, key, value) = batch(usize::from(row.batch)).record(row.op);
             let seq = start + row.offset as u64;
             part.active
@@ -611,6 +611,7 @@ impl Order {
                 .expect("preflight admitted every batch operation");
             part.accept(ks, key, value);
             part.last_seq = seq;
+            *applied += 1;
         }
     }
 }
@@ -633,7 +634,8 @@ impl Core {
         } else {
             0
         };
-        let _turn = self.large_write(need);
+        // A combined charge needing the turn splits in admits_group.
+        let _turn = if wait { self.large_write(need) } else { None };
         loop {
             self.check_writing()?;
             let mut guards = self.write_partitions(parts);
@@ -643,24 +645,6 @@ impl Core {
                     return Ok(None);
                 }
                 return Err(UpdateError::KeyspaceDropped);
-            }
-            if self.memory_limit.is_some()
-                && batches.iter().any(|batch| {
-                    !self.memory_admits(
-                        &guards,
-                        resources::WriteKind::for_batch(batch),
-                        ceiling,
-                        need,
-                    )
-                })
-            {
-                if !wait {
-                    return Ok(None);
-                }
-                drop(guards);
-                ceiling =
-                    Some(self.admit_sized(resources::WriteKind::for_batch(batches[0]), need)?);
-                continue;
             }
             if parts.iter().zip(&guards).any(|(&p, part)| {
                 !part.ingest_gates.is_empty()
@@ -672,7 +656,27 @@ impl Core {
                 if !wait {
                     return Ok(None);
                 }
-                self.wait_for_ingest_gate(guards)?;
+                let gate = self.ingest_gate.generation();
+                drop(guards);
+                self.wait_for_ingest_gate_since(gate)?;
+                continue;
+            }
+            let admitted = match batches {
+                [batch] => self.memory_admits(
+                    &guards,
+                    resources::WriteKind::for_batch(batch),
+                    ceiling,
+                    need,
+                ),
+                _ => self.admits_group(need),
+            };
+            if !admitted {
+                if !wait {
+                    return Ok(None);
+                }
+                drop(guards);
+                ceiling =
+                    Some(self.admit_sized(resources::WriteKind::for_batch(batches[0]), need)?);
                 continue;
             }
             let est = self.est_active_charged_multi(&guards);
@@ -689,39 +693,31 @@ impl Core {
             }
             self.check_writing()?;
             let count = order.rows.len() as u64;
-            let Ok(previous) =
-                self.writes
-                    .last_seq
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-                        old.checked_add(count)
-                    })
-            else {
+            let Some(start) = self.try_alloc_seqs(count) else {
                 drop(guards);
-                if group.is_some() {
+                if !wait {
                     return Ok(None);
                 }
                 panic!("{SEQUENCES}");
             };
-            shared_writes::note(Scope::Global, 1);
-            let start = previous + 1;
             let mut outcome = Ok(());
             let helped = if let Some(group) = group.filter(|g| !g.jobs.is_empty()) {
-                let guard = CommitGuard(group);
+                let mut guard = CommitGuard {
+                    group,
+                    decision: Decision::Aborted,
+                };
                 outcome = group.run(self, &mut guards, start);
                 self.commit_parts(parts, &guards);
                 // `run` returns only after every job is applied, so a later
                 // unwind cannot fail helpers whose writes are in place.
-                guard.commit();
+                guard.decision = Decision::Committed;
                 true
             } else {
                 for (&p, part) in parts.iter().zip(&mut guards) {
-                    order.insert(p, part, start, |i| batches[i]);
+                    order.insert(p, part, &mut 0, start, |i| batches[i]);
                     #[cfg(test)]
                     if p == parts[0] {
-                        let hook = self.after_multi_batch_partition.lock().unwrap().clone();
-                        if let Some(hook) = hook {
-                            hook();
-                        }
+                        self.hooks.after_multi_batch_partition.run(());
                     }
                 }
                 self.commit_parts(parts, &guards);
@@ -736,7 +732,7 @@ impl Core {
             drop(guards);
             #[cfg(test)]
             if helped {
-                self.wide.notify(Event::Applied);
+                self.hooks.wide.run(Event::Applied);
             }
             if let Some(group) = group.filter(|_| !helped) {
                 let mut last = start - 1 + group.own.as_ref().map_or(0, WriteBatch::len) as u64;
@@ -753,19 +749,44 @@ impl Core {
     }
 }
 
-struct CommitGuard<'a>(&'a Group);
+#[derive(Clone, Copy)]
+enum Decision {
+    Pending(usize), // helpers asleep
+    Committed,
+    Aborted,
+}
 
-impl CommitGuard<'_> {
-    fn commit(self) {
-        self.0.signal_outcome(OUTCOME_COMMITTED);
-        std::mem::forget(self);
-    }
+struct CommitGuard<'a> {
+    group: &'a Group,
+    decision: Decision,
 }
 
 impl Drop for CommitGuard<'_> {
     fn drop(&mut self) {
-        self.0.signal_outcome(OUTCOME_ABORTED);
+        if self.group.tickets.is_empty() {
+            return;
+        }
+        let mut decision = self
+            .group
+            .decision
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Decision::Pending(wakes) = *decision else {
+            unreachable!()
+        };
+        *decision = self.decision;
+        drop(decision);
+        if wakes > 0 {
+            note_leader_wakes(wakes as u64);
+            self.group.commit_cv.notify_all();
+        }
     }
+}
+
+/// Progress stays with the lent state, even if a helper unwinds.
+struct Job {
+    part: PartState,
+    applied: usize,
 }
 
 struct Group {
@@ -774,9 +795,8 @@ struct Group {
     spares: Arc<Mutex<Vec<WriteBatch>>>,
     order: Order,
     next: AtomicUsize,
-    jobs: Vec<Mutex<Option<PartState>>>,
-    outcome: AtomicU8,
-    commit_state: Mutex<(u8, usize)>,
+    jobs: Vec<Mutex<Option<Job>>>,
+    decision: Mutex<Decision>,
     commit_cv: Condvar,
 }
 
@@ -812,55 +832,24 @@ impl Group {
             order,
             jobs,
             next: AtomicUsize::new(0),
-            outcome: AtomicU8::new(OUTCOME_PENDING),
-            commit_state: Mutex::new((OUTCOME_PENDING, 0)),
+            decision: Mutex::new(Decision::Pending(0)),
             commit_cv: Condvar::new(),
         })
     }
 
-    fn signal_outcome(&self, state: u8) {
-        if self.tickets.is_empty() {
-            return;
-        }
-        let wakes = {
-            let mut g = self
-                .commit_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if g.0 != OUTCOME_PENDING {
-                return;
-            }
-            g.0 = state;
-            self.outcome.store(state, Ordering::Release);
-            g.1
-        };
-        if wakes > 0 {
-            note_leader_wakes(wakes as u64);
-            self.commit_cv.notify_all();
-        }
-    }
-
     fn wait_committed(&self, end: u64) -> Result<u64, UpdateError> {
-        let mut outcome = self.outcome.load(Ordering::Acquire);
-        if outcome == OUTCOME_PENDING {
-            let mut g = self
-                .commit_state
-                .lock()
+        let mut decision = self.decision.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Decision::Pending(asleep) = &mut *decision {
+            *asleep += 1;
+            decision = self
+                .commit_cv
+                .wait_while(decision, |d| matches!(d, Decision::Pending(_)))
                 .unwrap_or_else(PoisonError::into_inner);
-            while g.0 == OUTCOME_PENDING {
-                g.1 += 1;
-                g = self
-                    .commit_cv
-                    .wait(g)
-                    .unwrap_or_else(PoisonError::into_inner);
-                g.1 -= 1;
-            }
-            outcome = g.0;
         }
-        if outcome == OUTCOME_COMMITTED {
-            Ok(end)
-        } else {
-            Err(UpdateError::ApplierPanicked)
+        match *decision {
+            Decision::Committed => Ok(end),
+            Decision::Aborted => Err(UpdateError::ApplierPanicked),
+            Decision::Pending(_) => unreachable!(),
         }
     }
 
@@ -879,15 +868,20 @@ impl Group {
         }
     }
 
-    fn insert(&self, i: usize, part: &mut PartState, start: u64) {
-        let p = self.order.parts[i];
-        let rows = self.order.rows(p);
-        if part.last_seq < start + rows.last().unwrap().offset as u64 {
-            self.order.insert(p, part, start, |j| self.batch(j));
-        }
+    fn insert(&self, i: usize, job: &mut Job, start: u64) {
+        self.order.insert(
+            self.order.parts[i],
+            &mut job.part,
+            &mut job.applied,
+            start,
+            |j| self.batch(j),
+        );
     }
 
     fn next_job(&self) -> Option<usize> {
+        if self.next.load(Ordering::Relaxed) >= self.jobs.len() {
+            return None;
+        }
         shared_writes::note(Scope::Global, 1);
         let i = self.next.fetch_add(1, Ordering::Relaxed);
         (i < self.jobs.len()).then_some(i)
@@ -899,12 +893,12 @@ impl Group {
         while let Some(i) = self.next_job() {
             let job = &self.jobs[i];
             let mut slot = job.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(part) = slot.as_mut() {
+            if let Some(job) = slot.as_mut() {
                 #[cfg(test)]
-                core.wide.notify(Event::Claimed);
-                self.insert(i, part, start);
+                core.hooks.wide.run(Event::Claimed);
+                self.insert(i, job, start);
                 #[cfg(test)]
-                core.wide.notify(Event::Inserted);
+                core.hooks.wide.run(Event::Inserted);
             }
         }
     }
@@ -916,10 +910,10 @@ impl Group {
         start: u64,
     ) -> std::thread::Result<()> {
         for (job, guard) in self.jobs.iter().zip(&mut *guards) {
-            *job.lock().unwrap() = guard.guard.0.take();
+            *job.lock().unwrap() = guard.guard.0.take().map(|part| Job { part, applied: 0 });
         }
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            core.wide.lock().current = Some((Arc::downgrade(self), start));
+            core.wide.lock().phase = Phase::Helping(Arc::clone(self), start);
             let mut last = start - 1 + self.own.as_ref().map_or(0, WriteBatch::len) as u64;
             for t in &self.tickets {
                 last += t.batch.len() as u64;
@@ -931,45 +925,29 @@ impl Group {
                 });
             }
             #[cfg(test)]
-            core.wide.notify(Event::Published);
+            core.hooks.wide.run(Event::Published);
             while let Some(i) = self.next_job() {
                 let mut slot = self.jobs[i].lock().unwrap();
                 self.insert(i, slot.as_mut().unwrap(), start);
                 #[cfg(test)]
                 {
                     drop(slot);
-                    core.wide.notify(Event::Between);
+                    core.hooks.wide.run(Event::Between);
                 }
             }
         }));
-        core.wide.lock().current = None;
+        core.wide.lock().phase = Phase::Leading;
         // Join only actual claims. Finish any jobs abandoned by an unwinding
         // participant before exposing the partition state again.
         for (i, (job, guard)) in self.jobs.iter().zip(guards).enumerate() {
             let mut slot = job.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut part = slot.take().unwrap();
-            self.insert(i, &mut part, start);
-            *guard.guard.0 = Some(part);
+            let mut job = slot.take().unwrap();
+            self.insert(i, &mut job, start);
+            *guard.guard.0 = Some(job.part);
         }
         outcome
     }
 }
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::engine) enum Event {
-    Between,
-    Leading,
-    Queued,
-    Published,
-    Claimed,
-    Inserted,
-    Grouped,
-    Applied,
-}
-
-#[cfg(test)]
-type Hook = Arc<dyn Fn(Event) + Send + Sync>;
 
 #[cfg(test)]
 #[path = "wide_tests.rs"]

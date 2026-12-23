@@ -1,5 +1,4 @@
-# Tessera's complete checks. CI splits these across `checks` and `long`; CI and
-# `scripts/validate.sh check` call these recipes rather than repeat them.
+# CI and scripts/validate.sh share these recipes.
 
 # The minimum supported Rust version, from `rust-version` in Cargo.toml.
 msrv := `sed -n 's/^rust-version = "\(.*\)"$/\1.0/p' Cargo.toml`
@@ -12,13 +11,24 @@ fmt:
     cargo fmt --check
 
 clippy:
+    cargo clippy --locked --all-targets -- -D warnings
+    cargo clippy --locked --lib --example counters --features diagnostics -- -D warnings
     cargo clippy --locked --all-targets --all-features -- -D warnings
 
-# Default features, then the tests that need `diagnostics`: the library tests
-# whose path contains `diagnostics` (each such test must be named so) and
-# diagnostics integration tests.
-test:
+test: test-default test-diagnostics
+
+# Test the guide separately because docs/ is outside the source package.
+test-guide:
+    cargo build --locked --lib
+    rustdoc --edition 2024 --test docs/guide.md \
+        -L "dependency=${CARGO_TARGET_DIR:-target}/debug/deps" \
+        --extern "tessera=${CARGO_TARGET_DIR:-target}/debug/libtessera.rlib"
+
+test-default: test-guide
     cargo test --locked
+
+# Include `diagnostics` in the path of every library test that needs it.
+test-diagnostics:
     cargo test --locked --features diagnostics --lib diagnostics
     cargo test --locked --features diagnostics --test lookup_allocations --test retention --test ledger --test workspace
 
@@ -36,6 +46,11 @@ examples:
 # The ignored long correctness campaigns, on two test threads.
 long:
     cargo test --locked --lib long_ -- --ignored --test-threads=2
+
+# Print catalog work counts and planner simulations, one at a time.
+work-counts:
+    cargo test --locked --lib -- --ignored --nocapture --test-threads=1 \
+        catalog::tests::counts:: catalog::tests::start:: planner::simulation::
 
 # Repeat selected library tests in fresh processes; --load adds CPU ballast.
 repeat +args:
@@ -63,7 +78,7 @@ all: fmt clippy test doc examples long package scripts-test
 validate *args:
     scripts/validate.sh {{args}}
 
-# The macOS comparison with RocksDB; see tools/bench/README.md.
+# Synthetic benchmarks on macOS and portable replay; see tools/bench/README.md.
 bench *args:
     tools/bench/run.sh {{args}}
 

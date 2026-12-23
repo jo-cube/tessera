@@ -1,6 +1,7 @@
 //! Preserve logical weights and wave boundaries. Only jobs with installed
 //! cuts survive. Reservations, worker claims and queue entries are rebuilt.
 use super::*;
+use crate::engine::catalog::Form;
 use crate::persist::{Decoder, Encoder};
 
 fn stripe(out: &mut Encoder, s: Stripe) {
@@ -15,33 +16,46 @@ fn read_stripe(input: &mut Decoder<'_>) -> Option<Stripe> {
     })
 }
 
-pub(in crate::engine) struct Resume {
-    pub id: Id,
-    pub kind: Kind,
-    pub inputs: Vec<Id>,
-    pub bottom: bool,
-    pub output: u64,
-    pub replaced: u64,
-    pub rate: u64,
+/// Stands for a merge or gather, which need no reason.
+const OTHER: u64 = 1;
+
+impl Reason {
+    fn code(self) -> u64 {
+        match self {
+            Self::Tidy => 0,
+            Self::Stripes => 1,
+            Self::Space => 3,
+        }
+    }
+
+    fn from_code(code: u64) -> Option<Self> {
+        let all = [Self::Tidy, Self::Stripes, Self::Space];
+        all.into_iter().find(|reason| reason.code() == code)
+    }
 }
 
 impl Planner {
+    pub(in crate::engine) fn limits(&self) -> Limits {
+        self.limits
+    }
+
     pub(in crate::engine) fn watermark(&self) -> Id {
         self.last_id
     }
 
-    /// A cohort can cross spaces and several cohorts can share a merged
-    /// key stream. Neither the largest part nor their sum gives the number
-    /// of cohorts accepted since the wave started.
+    /// The most tables that any part of the open wave has data from, and the
+    /// bytes of all parts. Both follow from the restored parts again.
     pub(in crate::engine) fn wave_progress(&self) -> (usize, u64) {
-        if self.wave.is_empty() {
-            (0, 0)
-        } else {
-            (self.wave_tables, self.wave_size)
-        }
+        let parts = self.wave.spaces.iter().map(|id| &self.spaces[id].open);
+        (
+            parts.map(|part| part.tables).max().unwrap_or(0),
+            self.wave.size,
+        )
     }
 
-    pub(in crate::engine) fn restore_progress(&mut self, tables: usize, bytes: u64) -> Option<()> {
+    /// Checks the restored keyspaces together, once all are there, and what
+    /// was saved of the wave against its parts.
+    pub(in crate::engine) fn check_restored(&self, tables: usize, bytes: u64) -> Option<()> {
         // Gathers that finished out of order join the packed total only
         // when their predecessors finish. Include them in the bound now.
         let mut packed = self.packed;
@@ -50,18 +64,12 @@ impl Planner {
                 packed = packed.checked_add(stripe.size)?;
             }
         }
-        if packed > i64::MAX as u64 / 4
-            || self.wave.is_empty() != (tables == 0)
-            || tables == 0 && bytes != 0
-            || tables < self.wave_tables
-            || tables > u32::MAX as usize
-            || bytes > i64::MAX as u64 / 4
-        {
-            return None;
-        }
-        self.wave_tables = tables;
-        self.wave_size = bytes;
-        Some(())
+        let (most, _) = self.wave_progress();
+        (packed <= i64::MAX as u64 / 4
+            && tables >= most
+            && (tables == 0) == (most == 0)
+            && (tables > 0 || bytes == 0))
+            .then_some(())
     }
 
     pub(in crate::engine) fn start_at(&mut self, id: Id) -> Option<()> {
@@ -109,8 +117,9 @@ impl Planner {
         let job = &self.jobs[&id];
         out.word(job.output);
         out.word(job.replaced);
-        let tidy = job.kind == Kind::Fold && !self.spaces[&job.space].writers_pay_for(id);
-        out.word(if tidy { 0 } else { job.rate });
+        let fold = self.spaces[&job.plan.space].fold.as_ref();
+        let reason = fold.filter(|fold| fold.job == id).map(|fold| fold.reason);
+        out.word(reason.map_or(OTHER, Reason::code));
     }
 
     /// Logical rows, excluding outputs whose jobs still own the inputs.
@@ -119,7 +128,7 @@ impl Planner {
         &mut self,
         id: SpaceId,
         input: &mut Decoder<'_>,
-    ) -> Option<Vec<(Id, bool, u64)>> {
+    ) -> Option<Vec<(Id, Form, u64)>> {
         let mut space = Space {
             writers: Writers::Light,
             credit: input.word()?,
@@ -129,8 +138,13 @@ impl Planner {
         let mut rows = vec![];
         for _ in 0..input.count()? {
             let s = read_stripe(input)?;
+            // An empty gather may still await promotion, but a settled
+            // stripe must have a first file when the next fold samples it.
+            if s.size == 0 {
+                return None;
+            }
             self.packed = self.packed.checked_add(s.size)?;
-            rows.push((s.id, false, s.size));
+            rows.push((s.id, Form::Stripe, s.size));
             space.stripes.push(s);
         }
         let parts = input.count()?;
@@ -144,7 +158,7 @@ impl Planner {
                 1 if !open && i != 0 => {
                     let stripe = read_stripe(input)?;
                     if stripe.size > 0 {
-                        rows.push((stripe.id, false, stripe.size));
+                        rows.push((stripe.id, Form::Gathered, stripe.size));
                     }
                     part.stage = Stage::Gathered {
                         stripe,
@@ -165,7 +179,7 @@ impl Planner {
                         if run.level > MERGE_LEVELS || run.size == 0 {
                             return None;
                         }
-                        rows.push((run.id, true, run.size));
+                        rows.push((run.id, Form::Waiting, run.size));
                         part.size = part.size.checked_add(run.size)?;
                         part.runs.push(run);
                     }
@@ -188,10 +202,10 @@ impl Planner {
             }
             if open {
                 if part.tables > 0 {
-                    self.wave.insert(id);
-                    self.wave_tables = self.wave_tables.max(part.tables);
-                    self.open_records = self.open_records.checked_add(part.records)?;
-                    self.open_cost = self.open_cost.checked_add(part.cost)?;
+                    self.wave.spaces.insert(id);
+                    self.wave.size += part.size;
+                    self.wave.cost += part.cost;
+                    self.wave.records += part.records;
                 }
                 space.open = part;
             } else {
@@ -215,65 +229,58 @@ impl Planner {
 
     pub(in crate::engine) fn resume(
         &mut self,
-        space: SpaceId,
-        r: Resume,
+        plan: Arc<Plan>,
         done: &[bool],
+        output: u64,
+        replaced: u64,
+        reason: u64,
     ) -> Option<u64> {
-        let id = r.id;
-        if id == 0 || id > self.last_id || self.jobs.contains_key(&id) || r.inputs.is_empty() {
+        let id = plan.id;
+        if id == 0 || id > self.last_id || self.jobs.contains_key(&id) || plan.inputs.is_empty() {
             return None;
         }
-        let s = self.spaces.get_mut(&space)?;
-        let size = match r.kind {
+        let s = self.spaces.get_mut(&plan.space)?;
+        let mut due = None;
+        let (lane, size) = match plan.kind {
             Kind::Flush => return None,
             Kind::Fold => {
-                let start = s.stripes.iter().position(|t| t.id == r.inputs[0])?;
-                let range = start..start + r.inputs.len();
+                let start = s.stripes.iter().position(|t| t.id == plan.inputs[0])?;
+                let range = start..start + plan.inputs.len();
                 let stripes = s.stripes.get(range.clone())?;
-                if s.fold.is_some() || !stripes.iter().map(|t| t.id).eq(r.inputs.iter().copied()) {
+                if s.fold.is_some() || !stripes.iter().map(|t| t.id).eq(plan.inputs.iter().copied())
+                {
                     return None;
                 }
-                let reason = match r.rate {
-                    0 => Reason::Tidy,
-                    1 => Reason::Stripes,
-                    RECLAIM_RATE => Reason::Space,
-                    _ => return None,
-                };
+                let reason = Reason::from_code(reason)?;
+                let size = stripes.iter().map(|t| t.size).sum();
+                due = Some(s.due(reason, size, &self.limits));
                 s.fold = Some(Fold {
                     job: id,
                     stripes: range,
                     reason,
                 });
-                let lane = if reason == Reason::Tidy {
-                    &mut self.tidy
-                } else {
-                    &mut self.folds
-                };
-                lane.queue.push_back(id);
-                stripes.iter().map(|t| t.size).sum()
+                (reason.lane(), size)
             }
             Kind::Gather => {
-                let (at, part) = s
-                    .sealed
-                    .iter_mut()
-                    .enumerate()
-                    .find(|(_, p)| p.runs.iter().map(|r| r.id).eq(r.inputs.iter().copied()))?;
-                if r.bottom && at != 0
+                let (at, part) =
+                    s.sealed.iter_mut().enumerate().find(|(_, p)| {
+                        p.runs.iter().map(|r| r.id).eq(plan.inputs.iter().copied())
+                    })?;
+                if plan.bottom && at != 0
                     || part.stage != Stage::Collecting
                     || part.runs.iter().any(|run| run.merge.is_some())
                 {
                     return None;
                 }
                 part.stage = Stage::Gathering(id);
-                self.gathers.queue.push_back(id);
-                part.size
+                (Lane::Gathers, part.size)
             }
             Kind::Merge => {
-                if r.bottom || r.inputs.len() != MERGE_WIDTH {
+                if plan.bottom || plan.inputs.len() != MERGE_WIDTH {
                     return None;
                 }
                 let runs = s.sealed.iter_mut().chain([&mut s.open]).find_map(|p| {
-                    let at = p.runs.iter().position(|t| t.id == r.inputs[0])?;
+                    let at = p.runs.iter().position(|t| t.id == plan.inputs[0])?;
                     (p.stage == Stage::Collecting).then_some(())?;
                     p.runs.get_mut(at..at + MERGE_WIDTH)
                 })?;
@@ -281,18 +288,17 @@ impl Planner {
                 if level >= MERGE_LEVELS {
                     return None;
                 }
-                for (run, &name) in runs.iter_mut().zip(&r.inputs) {
+                for (run, &name) in runs.iter_mut().zip(&plan.inputs) {
                     if run.level != level || run.id != name || run.merge.replace(id).is_some() {
                         return None;
                     }
                 }
-                self.merges.queue.push_back(id);
-                runs.iter().map(|run| run.size).sum()
+                (Lane::Merges, runs.iter().map(|run| run.size).sum())
             }
         };
         let of = u32::try_from(done.len()).ok()?;
         let returned: Vec<u32> = (0..of).rev().filter(|i| !done[*i as usize]).collect();
-        if returned.is_empty() || r.output > size || (r.kind != Kind::Fold && r.rate != 1) {
+        if returned.is_empty() || output > size || (due.is_none() && reason != OTHER) {
             return None;
         }
         let pieces = Pieces {
@@ -303,20 +309,19 @@ impl Planner {
             preparing: false,
         };
         let job = Job {
-            space,
-            kind: r.kind,
-            inputs: r.inputs,
+            plan,
             size,
-            bottom: r.bottom,
-            rate: r.rate.max(1),
+            lane,
+            due: due.unwrap_or(size),
             pieces,
-            output: r.output,
-            replaced: r.replaced,
+            output,
+            replaced,
         };
-        if r.kind == Kind::Gather {
+        if job.plan.kind == Kind::Gather {
             self.waiting -= size - job.left();
         }
         self.jobs.insert(id, job);
+        self.queues[lane as usize].jobs.push_back(id);
         Some(size)
     }
 
@@ -338,7 +343,7 @@ mod tests {
         reader.start_at(100)?;
         reader.restore_space(1, &mut Decoder(&saved.0))?;
         let (tables, bytes) = reader.wave_progress();
-        reader.restore_progress(tables, bytes)?;
+        reader.check_restored(tables, bytes)?;
         Some(reader)
     }
 
@@ -382,6 +387,17 @@ mod tests {
     }
 
     #[test]
+    fn a_settled_stripe_must_have_input_to_sample() {
+        let mut space = Space::default();
+        space.stripes.push(Stripe {
+            id: 1,
+            size: 0,
+            stale: 0,
+        });
+        assert!(restored(space).is_none());
+    }
+
+    #[test]
     fn an_empty_wave_cannot_charge_records_to_the_next_table() {
         let mut space = Space::default();
         space.open.records = 1;
@@ -401,19 +417,17 @@ mod tests {
                 ..Part::default()
             });
         }
-        let request = Resume {
+        let request = Arc::new(Plan {
+            space: 1,
             id: 3,
             kind: Kind::Gather,
             bottom: true,
             inputs: vec![2],
-            output: 0,
-            replaced: 0,
-            rate: 1,
-        };
+        });
         assert!(
             restored(space)
                 .unwrap()
-                .resume(1, request, &[false])
+                .resume(request, &[false], 0, 0, 1)
                 .is_none()
         );
     }
@@ -435,16 +449,14 @@ mod tests {
             space.open.cost = 100;
             space.open.records = space.open.tables as u64;
             let mut planner = restored(space).unwrap();
-            let request = Resume {
+            let request = Arc::new(Plan {
+                space: 1,
                 id: 20,
                 kind: Kind::Merge,
                 inputs,
                 bottom: false,
-                output: 0,
-                replaced: 0,
-                rate: 1,
-            };
-            assert_eq!(planner.resume(1, request, &[false]).is_some(), valid);
+            });
+            assert_eq!(planner.resume(request, &[false], 0, 0, 1).is_some(), valid);
         }
     }
 }

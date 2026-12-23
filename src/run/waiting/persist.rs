@@ -286,10 +286,6 @@ impl Files {
             disk,
             n: records,
             weight,
-            #[cfg(test)]
-            sequences: vec![0; records],
-            #[cfg(test)]
-            history: false,
             data: input.0.into(),
             index: index.into(),
             heads,
@@ -369,7 +365,7 @@ pub(crate) fn validate(
     let mut last = vec![None::<Meta>; stream.sources.len()];
     let mut previous = Vec::new();
     let mut weight = 0;
-    let mut changes = rule.and_then(PrefixChanges::for_validation);
+    let mut changes = rule.and_then(PrefixChanges::new);
     for row in 0..stream.n {
         let key = pos.head().0;
         if row.is_multiple_of(keys::INTERVAL) && stream.fence(row / keys::INTERVAL) != (key, weight)
@@ -460,16 +456,8 @@ mod tests {
     }
 
     fn copy(pool: &ChunkPool, value: &[u8], id: u128) -> Source {
-        let stream = values::Flush::new(Codec::None, None)
-            .flush(
-                pool,
-                std::iter::once(Record {
-                    key: b"a",
-                    seq: 0,
-                    value: Value::Bytes(value),
-                }),
-            )
-            .unwrap();
+        let row = (&b"a"[..], Value::Bytes(value));
+        let stream = values::Flush::new(Codec::None, None).file(pool, [row]);
         let source = stream.sources[0].clone();
         source.backing.disk.id.set(id).unwrap();
         source.pages.disk.set(2).unwrap();
@@ -504,6 +492,34 @@ mod tests {
     }
 
     #[test]
+    fn empty_values_and_deletes_accept_both_address_widths() {
+        let pool = ChunkPool::new(0);
+        for len in [0, DELETE] {
+            let mut keys = Encoder::new(1, crate::PrefixFilter::None);
+            keys.push(
+                b"k",
+                Meta {
+                    len,
+                    ..Meta::default()
+                },
+            )
+            .unwrap();
+            let mut stream = keys.finish(&pool, vec![]);
+            assert_eq!(stream.data.len(), 5);
+            assert!(restore(&pool, stream.clone(), 0).is_some());
+
+            // The wide form stores the same zero address in four bytes.
+            let keys = Arc::get_mut(&mut stream).unwrap();
+            let mut data = keys.data.to_vec();
+            data[1] &= 0x7f;
+            data.splice(2..2, [0, 0]);
+            keys.index[0].crc = crc32fast::hash(&data);
+            keys.data = data.into();
+            assert!(restore(&pool, stream, 0).is_some());
+        }
+    }
+
+    #[test]
     fn a_loose_page_must_begin_where_pooling_will_copy_it() {
         let pool = ChunkPool::new(0);
         for padding in [0, 1] {
@@ -529,25 +545,34 @@ mod tests {
         let pool = ChunkPool::new(0);
         let mut keys = Encoder::new(2, crate::PrefixFilter::None);
         for (addr, key) in [(0, b"a"), (1 << 16, b"b")] {
-            keys.push(
-                key,
-                Meta {
-                    addr,
-                    len: 5,
-                    ..Meta::default()
-                },
-            )
-            .unwrap();
+            keys.push(key, Meta { addr, len: 5 }).unwrap();
         }
         let sources = vec![page(&pool, b"first"), copy(&pool, b"other", 4)];
         let stream = keys.finish(&pool, sources);
         assert!(restore(&pool, stream, 0).is_none());
+
+        // The second and third copies overlap beyond the end of the first.
+        let extent = |skipped, bytes: &'static [u8]| Extent {
+            id: 1,
+            skipped,
+            bytes,
+        };
+        let mut copies = [extent(0, b"ab"), extent(1, b"bcd"), extent(3, b"de")];
+        assert!(consistent(&mut copies));
+        copies[2].bytes = b"xe";
+        assert!(!consistent(&mut copies));
     }
 
     #[test]
-    fn two_keys_cannot_claim_the_same_value_slot() {
+    fn each_key_must_name_a_distinct_slot_that_exists() {
         let pool = ChunkPool::new(0);
         let stream = stream(&pool, page(&pool, b"value"), 5, &[b"a", b"b"]);
+        assert!(restore(&pool, stream, 0).is_none());
+
+        // The page holds one value, in slot 0.
+        let mut keys = Encoder::new(1, crate::PrefixFilter::None);
+        keys.push(b"a", Meta { addr: 1, len: 5 }).unwrap();
+        let stream = keys.finish(&pool, vec![page(&pool, b"value")]);
         assert!(restore(&pool, stream, 0).is_none());
     }
 

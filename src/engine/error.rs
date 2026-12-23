@@ -4,10 +4,8 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::{
-    BackgroundError, CheckpointError, CompactionError, ConfigError, OpenError, ReadError,
-    UpdateError,
-};
+use super::checkpoint::CheckpointReport;
+use super::{BackgroundError, CompactionError, CorruptRun, UpdateError};
 
 /// `Result` with Tessera's [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -23,7 +21,8 @@ pub enum ErrorKind {
     /// limits, invalid [`KeyspaceOptions`](crate::KeyspaceOptions), or a
     /// keyspace this engine cannot create.
     InvalidInput,
-    /// Writer admission found no memory it can reclaim for this write.
+    /// Writer admission found no memory it can reclaim for this write, or a
+    /// checkpoint being opened does not fit the memory limit.
     MemoryLimit,
     /// The keyspace was dropped.
     KeyspaceDropped,
@@ -31,13 +30,16 @@ pub enum ErrorKind {
     UnknownKeyspace,
     /// Another engine or process holds the directory's `LOCK`.
     Locked,
-    /// A filesystem operation failed, or a thread could not be started.
+    /// A filesystem or thread startup failure.
     Io,
-    /// Stored data failed a check, or two copies of one update disagree.
+    /// Data failed a check, a referenced file is missing or the checkpoint
+    /// format is unsupported.
     Corruption,
     /// The engine was closed.
     Stopped,
-    /// A background worker or write-queue applier panicked.
+    /// A worker failed, a write-queue applier panicked, or a write or
+    /// checkpoint was refused because an earlier panic stopped background
+    /// work.
     Background,
 }
 
@@ -54,8 +56,9 @@ struct Inner {
     kind: ErrorKind,
     message: String,
     path: Option<PathBuf>,
-    source: Option<Box<dyn std::error::Error + Send + Sync>>,
-    committed: bool,
+    source: Option<io::Error>,
+    /// What a failed checkpoint committed, if it did.
+    committed: Option<CheckpointReport>,
     /// The positions of a batch that a failed `write_each` did not apply.
     unapplied: Vec<usize>,
 }
@@ -68,24 +71,21 @@ impl Error {
                 message: message.into(),
                 path: None,
                 source: None,
-                committed: false,
+                committed: None,
                 unapplied: Vec::new(),
             }),
         }
     }
 
-    fn at(mut self, path: impl Into<PathBuf>) -> Self {
+    pub(crate) fn at(mut self, path: impl Into<PathBuf>) -> Self {
         self.inner.path = Some(path.into());
         self
     }
 
-    fn caused_by(mut self, source: impl std::error::Error + Send + Sync + 'static) -> Self {
-        self.inner.source = Some(Box::new(source));
-        self
-    }
-
-    pub(crate) fn io(path: &Path, error: io::Error, message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::Io, message).at(path).caused_by(error)
+    pub(crate) fn io(action: &str, source: io::Error) -> Self {
+        let mut error = Self::new(ErrorKind::Io, action);
+        error.inner.source = Some(source);
+        error
     }
 
     pub(crate) fn stopped() -> Self {
@@ -97,6 +97,18 @@ impl Error {
             ErrorKind::KeyspaceDropped,
             format!("keyspace {name:?} was dropped"),
         )
+    }
+
+    /// Records that a checkpoint is committed although it failed.
+    pub(super) fn with_committed(mut self, report: CheckpointReport) -> Self {
+        self.inner.committed = Some(report);
+        self
+    }
+
+    /// Adds `note` to the end of the message.
+    pub(super) fn with_note(mut self, note: &str) -> Self {
+        self.inner.message += note;
+        self
     }
 
     /// Records which positions of a `write_each` batch were not applied.
@@ -127,16 +139,22 @@ impl Error {
     /// uncertain. If the rename reports an error and `CURRENT` cannot be read
     /// back, this returns `false` even though the rename may have succeeded.
     pub fn checkpoint_committed(&self) -> bool {
+        self.inner.committed.is_some()
+    }
+
+    pub(super) fn committed_report(&self) -> Option<CheckpointReport> {
         self.inner.committed
     }
 
     /// For an error from [`Engine::write_each`], the positions in its batch
-    /// whose operations were not applied, ascending: every position if the
-    /// call failed before applying any. Empty for errors from other calls.
+    /// whose operations were not applied, in ascending zero-based order.
+    /// If no operation was applied the slice contains every position.
+    /// Empty for errors from other calls. Use `.iter().copied()` to iterate
+    /// by value while the error is alive.
     ///
     /// [`Engine::write_each`]: crate::Engine::write_each
-    pub fn unapplied_indices(&self) -> impl Iterator<Item = usize> + use<> {
-        self.inner.unapplied.clone().into_iter()
+    pub fn unapplied_indices(&self) -> &[usize] {
+        &self.inner.unapplied
     }
 }
 
@@ -147,13 +165,24 @@ impl fmt::Debug for Error {
             .field("message", &self.inner.message)
             .field("path", &self.inner.path)
             .field("source", &self.inner.source)
+            .field("checkpoint_committed", &self.checkpoint_committed())
             .finish_non_exhaustive()
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.inner.message)
+        f.write_str(&self.inner.message)?;
+        if let Some(source) = &self.inner.source {
+            if let Some(path) = self.path() {
+                write!(f, " {}", path.display())?;
+            }
+            write!(f, ": {source}")?;
+        }
+        if self.checkpoint_committed() {
+            f.write_str(", after CURRENT was replaced")?;
+        }
+        Ok(())
     }
 }
 
@@ -161,21 +190,20 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.inner
             .source
-            .as_deref()
+            .as_ref()
             .map(|source| source as &(dyn std::error::Error + 'static))
     }
 }
 
 impl From<Error> for io::Error {
     /// Keeps the kind of an underlying [`io::Error`]; maps the other kinds to
-    /// the closest [`io::ErrorKind`]. The [`Error`] is the new error's source.
+    /// the closest [`io::ErrorKind`]. Retrieve the [`Error`] with [`io::Error::get_ref`].
     fn from(error: Error) -> Self {
         let kind = match error.kind() {
             ErrorKind::Io => error
                 .inner
                 .source
-                .as_deref()
-                .and_then(|source| source.downcast_ref::<io::Error>())
+                .as_ref()
                 .map_or(io::ErrorKind::Other, io::Error::kind),
             ErrorKind::Config | ErrorKind::InvalidInput | ErrorKind::UnknownKeyspace => {
                 io::ErrorKind::InvalidInput
@@ -190,22 +218,13 @@ impl From<Error> for io::Error {
     }
 }
 
-impl From<ConfigError> for Error {
-    fn from(error: ConfigError) -> Self {
-        Self::new(ErrorKind::Config, error.to_string())
-    }
-}
-
 impl From<UpdateError> for Error {
     fn from(error: UpdateError) -> Self {
         let kind = match &error {
-            #[cfg(test)]
-            UpdateError::Compaction(CompactionError::OutputLimit { .. }) => ErrorKind::MemoryLimit,
             UpdateError::Compaction(_) => ErrorKind::Corruption,
             UpdateError::Rejected(_) => ErrorKind::InvalidInput,
             UpdateError::MemoryLimit { .. } => ErrorKind::MemoryLimit,
             UpdateError::KeyspaceDropped => ErrorKind::KeyspaceDropped,
-            UpdateError::Keyspaces => ErrorKind::InvalidInput,
             UpdateError::Stopped => ErrorKind::Stopped,
             UpdateError::Worker | UpdateError::ApplierPanicked => ErrorKind::Background,
         };
@@ -213,20 +232,15 @@ impl From<UpdateError> for Error {
     }
 }
 
-impl From<ReadError> for Error {
-    fn from(error: ReadError) -> Self {
+impl From<CorruptRun> for Error {
+    fn from(error: CorruptRun) -> Self {
         Self::new(ErrorKind::Corruption, error.to_string())
     }
 }
 
 impl From<CompactionError> for Error {
     fn from(error: CompactionError) -> Self {
-        let kind = match error {
-            CompactionError::Read(_) | CompactionError::Stale => ErrorKind::Corruption,
-            #[cfg(test)]
-            CompactionError::OutputLimit { .. } => ErrorKind::MemoryLimit,
-        };
-        Self::new(kind, error.to_string())
+        Self::new(ErrorKind::Corruption, error.to_string())
     }
 }
 
@@ -235,40 +249,6 @@ impl From<BackgroundError> for Error {
         match error {
             BackgroundError::Panicked(_) => Self::new(ErrorKind::Background, error.to_string()),
             BackgroundError::Failed(failure) => Self::from(failure),
-        }
-    }
-}
-
-impl From<OpenError> for Error {
-    fn from(error: OpenError) -> Self {
-        let message = error.to_string();
-        match error {
-            OpenError::MemoryLimit(_) => Self::new(ErrorKind::MemoryLimit, message),
-            OpenError::Locked(path) => Self::new(ErrorKind::Locked, message).at(path),
-            OpenError::Io { path, error } => {
-                Self::new(ErrorKind::Io, message).at(path).caused_by(error)
-            }
-            OpenError::Corrupt { path, .. } => Self::new(ErrorKind::Corruption, message).at(path),
-            OpenError::Worker(error) => Self::new(ErrorKind::Io, message).caused_by(error),
-        }
-    }
-}
-
-impl From<CheckpointError> for Error {
-    fn from(error: CheckpointError) -> Self {
-        let message = error.to_string();
-        match error {
-            CheckpointError::MetadataLimit => Self::new(ErrorKind::InvalidInput, message),
-            CheckpointError::Io {
-                path,
-                error,
-                committed,
-            } => {
-                let mut error = Self::new(ErrorKind::Io, message).at(path).caused_by(error);
-                error.inner.committed = committed.is_some();
-                error
-            }
-            CheckpointError::Previous(error) => Self::from(error),
         }
     }
 }

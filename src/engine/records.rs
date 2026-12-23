@@ -1,6 +1,6 @@
-//! The record cache: what lookups that missed the memtables read from a
-//! directory, tagged with that directory's generation and used only by
-//! readers of the same directory. See `ARCHITECTURE.md`, "Record cache".
+//! Cache catalog answers, including misses, after checking the memtables.
+//! A reader can reuse an entry for the same stored key and generation.
+//! Rewriting rows without publishing new updates preserves the generation.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
@@ -100,11 +100,6 @@ impl RecordCache {
         }
     }
 
-    #[cfg(feature = "diagnostics")]
-    pub(super) fn hash(&self, key: &[u8]) -> u64 {
-        self.hasher.hash_one(key)
-    }
-
     fn shard(&self, key: &[u8]) -> (u64, &Shard) {
         let hash = self.hasher.hash_one(key);
         (hash, &self.shards[hash as usize % SHARDS])
@@ -119,14 +114,18 @@ impl RecordCache {
         let entries = &mut *entries;
         match entries.map.get_mut(&buffer[start..]) {
             Some(entry) if entry.generation == generation => {
-                entries.hits += 1;
+                if crate::COUNT_WORK {
+                    entries.hits += 1;
+                }
                 entry.marked = true;
                 buffer.truncate(start);
                 buffer.extend_from_slice(entry.value.as_deref().unwrap_or_default());
                 Some(entry.value.is_some())
             }
             _ => {
-                entries.misses += 1;
+                if crate::COUNT_WORK {
+                    entries.misses += 1;
+                }
                 None
             }
         }
@@ -241,12 +240,6 @@ impl RecordCache {
             entries.evict_to(entries.capacity);
             entries.charged_in_ledger();
         }
-    }
-
-    /// Records held, read under each shard's lock.
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.shards.iter().map(|shard| shard.lock().map.len()).sum()
     }
 
     /// Lookups that hit and missed so far.

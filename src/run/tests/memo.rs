@@ -1,12 +1,10 @@
 use super::*;
 use crate::run::RunBuilder;
 
-fn run(value: &[u8], records: u32) -> Run<Vec<u8>> {
+fn run(value: &[u8], records: u32) -> Run {
     let mut builder = RunBuilder::with_target_block_compressed(Codec::Zstd, 1024);
     for i in 0..records {
-        builder
-            .add(&i.to_be_bytes(), 0, Value::Bytes(value))
-            .unwrap();
+        builder.add(&i.to_be_bytes(), Value::Bytes(value)).unwrap();
     }
     builder.finish()
 }
@@ -17,29 +15,23 @@ fn memo_keys_distinguish_backings_blocks_and_clones() {
     let second = run(&[2; 1024], 256);
     let mut workspace = LookupWorkspace::default();
     let key = 0u32.to_be_bytes();
-    let (_, found) = workspace.get(first.view(), &key, 0, None).unwrap().unwrap();
+    let found = workspace.get(first.view(), &key, 0, None).unwrap().unwrap();
     assert_eq!(workspace.value(found), Value::Bytes(&[1; 1024]));
-    let loaded = workspace.blocks_loaded;
+    let loaded = workspace.blocks_loaded();
     let copy = first.clone();
-    assert_eq!(
-        workspace
-            .get(copy.view(), &key, 0, None)
-            .unwrap()
-            .unwrap()
-            .0,
-        0
-    );
-    assert_eq!(workspace.blocks_loaded, loaded);
+    let found = workspace.get(copy.view(), &key, 0, None).unwrap().unwrap();
+    assert_eq!(workspace.value(found), Value::Bytes(&[1; 1024]));
+    assert_eq!(workspace.blocks_loaded(), loaded);
     workspace
         .get(first.view(), &255u32.to_be_bytes(), 0, None)
         .unwrap();
-    assert_eq!(workspace.blocks_loaded, loaded + 1);
-    let (_, found) = workspace
+    assert_eq!(workspace.blocks_loaded(), loaded + 1);
+    let found = workspace
         .get(second.view(), &key, 0, None)
         .unwrap()
         .unwrap();
     assert_eq!(workspace.value(found), Value::Bytes(&[2; 1024]));
-    assert_eq!(workspace.blocks_loaded, loaded + 2);
+    assert_eq!(workspace.blocks_loaded(), loaded + 2);
     assert!(first.backing.cache_id < second.backing.cache_id);
 }
 
@@ -54,7 +46,7 @@ fn failed_decode_clears_the_previous_memo_identity() {
     assert!(workspace.get(broken.view(), &key, 0, None).is_err());
     assert!(workspace.memo[0].is_none());
     workspace.get(good.view(), &key, 0, None).unwrap();
-    assert_eq!(workspace.blocks_loaded, 3);
+    assert_eq!(workspace.blocks_loaded(), 3);
 }
 
 #[test]
@@ -65,15 +57,13 @@ fn memo_admits_blocks_from_larger_configured_block_sizes() {
         RunBuilder::with_target_block_compressed(Codec::Zstd, crate::run::MAX_BLOCK_SIZE);
     let value = [9u8; 2048];
     for i in 0..256u32 {
-        builder
-            .add(&i.to_be_bytes(), 0, Value::Bytes(&value))
-            .unwrap();
+        builder.add(&i.to_be_bytes(), Value::Bytes(&value)).unwrap();
     }
     let large_blocks = builder.finish();
     assert!(large_blocks.largest_block() > crate::run::RAW_BLOCK_CAP);
     let mut workspace = LookupWorkspace::default();
     let first_key = 0u32.to_be_bytes();
-    let (_, found) = workspace
+    let found = workspace
         .get(large_blocks.view(), &first_key, 0, None)
         .unwrap()
         .unwrap();
@@ -81,7 +71,7 @@ fn memo_admits_blocks_from_larger_configured_block_sizes() {
     assert!(workspace.decoded_bytes() > crate::run::RAW_BLOCK_CAP as u64);
     assert!(workspace.memo[0].is_some());
     let loaded = workspace.blocks_loaded();
-    let (_, found) = workspace
+    let found = workspace
         .get(large_blocks.view(), &1u32.to_be_bytes(), 0, None)
         .unwrap()
         .unwrap();
@@ -129,16 +119,13 @@ fn memo_uses_two_existing_bounded_buffers_and_trims_oversized_records() {
     assert!(workspace.capacity() <= 2 * limit);
 }
 
-fn share(workspace: &mut LookupWorkspace, buffer: usize) -> Arc<super::super::cache::CachedBlock> {
+fn share(workspace: &mut LookupWorkspace, buffer: usize) -> Arc<CachedBlock> {
     let slot = &mut workspace.buffers[buffer];
     assert!(
         slot.shared.is_none(),
         "the block was decoded into owned scratch"
     );
-    let shared = Arc::new(super::super::cache::CachedBlock::new(
-        &std::mem::take(&mut slot.owned),
-        false,
-    ));
+    let shared = Arc::new(CachedBlock::new(&std::mem::take(&mut slot.owned), false));
     slot.share(Arc::clone(&shared));
     shared
 }
@@ -147,7 +134,7 @@ fn share(workspace: &mut LookupWorkspace, buffer: usize) -> Arc<super::super::ca
 fn shared_slot_values_borrow_the_block_without_copying_or_decoding() {
     let run = run(&[7; 1024], 32);
     let mut workspace = LookupWorkspace::default();
-    let (_, found) = workspace
+    let found = workspace
         .get(run.view(), &0u32.to_be_bytes(), 0, None)
         .unwrap()
         .unwrap();
@@ -161,7 +148,7 @@ fn shared_slot_values_borrow_the_block_without_copying_or_decoding() {
     assert_eq!(workspace.capacity(), 0);
     assert_eq!(workspace.retained_bytes(), 0);
     let work = (workspace.blocks_loaded(), workspace.decoded_bytes());
-    let (_, found) = workspace
+    let found = workspace
         .get(run.view(), &1u32.to_be_bytes(), 0, None)
         .unwrap()
         .unwrap();
@@ -177,11 +164,11 @@ fn shared_slot_decodes_use_owned_scratch_and_preserve_the_other_slot() {
     let broken = second.damaged_at(9);
     let key = 0u32.to_be_bytes();
     let mut workspace = LookupWorkspace::default();
-    let (_, winner) = workspace.get(first.view(), &key, 1, None).unwrap().unwrap();
+    let winner = workspace.get(first.view(), &key, 1, None).unwrap().unwrap();
     workspace.get(first.view(), &key, 0, None).unwrap();
     let shared = share(&mut workspace, 0);
     let original = shared.to_vec();
-    let (_, found) = workspace
+    let found = workspace
         .get(second.view(), &key, 0, None)
         .unwrap()
         .unwrap();
@@ -201,7 +188,7 @@ fn shared_slot_decodes_use_owned_scratch_and_preserve_the_other_slot() {
     assert!(workspace.memo[0].is_none());
     assert!(workspace.buffers[0].shared.is_none());
     assert_eq!(Arc::strong_count(&shared), 1);
-    let (_, found) = workspace
+    let found = workspace
         .get(second.view(), &key, 0, None)
         .unwrap()
         .unwrap();
@@ -250,7 +237,7 @@ fn a_block_admitted_by_one_workspace_is_shared_with_another_without_decoding() {
         assert_eq!(workspace.blocks_loaded(), 1);
     }
     let mut workspace = LookupWorkspace::default();
-    let (_, found) = workspace
+    let found = workspace
         .get(run.view(), &key(1), 0, Some(&cache))
         .unwrap()
         .unwrap();
@@ -277,16 +264,42 @@ fn a_block_admitted_by_one_workspace_is_shared_with_another_without_decoding() {
     assert!(workspace.buffers[0].shared.is_none() && workspace.memo[0].is_none());
 }
 
-fn distinct_fixed_run(seed: u8, records: u32) -> Run<Vec<u8>> {
+#[cfg(feature = "diagnostics")]
+#[test]
+fn diagnostics_tell_shared_hits_from_local_memo_hits() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let run = run(&[5; 1024], 32);
+    let cache = BlockCache::new(1 << 20, 64 << 10, &crate::ledger::Ledger::new());
+    let hits = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&hits);
+    crate::run::with_lookup_observer(
+        Box::new(move |block| sink.borrow_mut().push(block.memo_hit)),
+        || {
+            for _ in 0..3 {
+                let mut reader = LookupWorkspace::default();
+                for i in 0..2u32 {
+                    reader
+                        .get(run.view(), &i.to_be_bytes(), 0, Some(&cache))
+                        .unwrap()
+                        .unwrap();
+                }
+            }
+        },
+    );
+    assert_eq!(cache.stats().hits, 1);
+    assert_eq!(*hits.borrow(), [false, true, false, true, false, true]);
+}
+
+fn distinct_fixed_run(seed: u8, records: u32) -> Run {
     let mut builder = RunBuilder::with_target_block_compressed(Codec::Zstd, 1024);
     for i in 0..records {
         let val: [u8; 16] = std::array::from_fn(|b| {
             seed.wrapping_add((i as u8).wrapping_mul(19))
                 .wrapping_add((b as u8).wrapping_mul(11))
         });
-        builder
-            .add(&i.to_be_bytes(), 0, Value::Bytes(&val))
-            .unwrap();
+        builder.add(&i.to_be_bytes(), Value::Bytes(&val)).unwrap();
     }
     builder.finish()
 }
@@ -304,11 +317,11 @@ fn byte_planed_blocks_memoize_and_share_without_redecoding() {
 
     // Both lookup slots hold independent gathered plane values concurrently.
     let mut workspace = LookupWorkspace::default();
-    let (_, found0) = workspace
+    let found0 = workspace
         .get(first.view(), &3u32.to_be_bytes(), 0, None)
         .unwrap()
         .unwrap();
-    let (_, found1) = workspace
+    let found1 = workspace
         .get(second.view(), &7u32.to_be_bytes(), 1, None)
         .unwrap()
         .unwrap();
@@ -319,7 +332,7 @@ fn byte_planed_blocks_memoize_and_share_without_redecoding() {
 
     // Memo hit on slot 0 returns another record from the same block without decoding.
     let loaded = workspace.blocks_loaded();
-    let (_, found0_next) = workspace
+    let found0_next = workspace
         .get(first.view(), &19u32.to_be_bytes(), 0, None)
         .unwrap()
         .unwrap();
@@ -337,7 +350,7 @@ fn byte_planed_blocks_memoize_and_share_without_redecoding() {
         assert_eq!(ws.blocks_loaded(), 1);
     }
     let mut ws = LookupWorkspace::default();
-    let (_, hit) = ws
+    let hit = ws
         .get(first.view(), &42u32.to_be_bytes(), 0, Some(&cache))
         .unwrap()
         .unwrap();
@@ -345,4 +358,17 @@ fn byte_planed_blocks_memoize_and_share_without_redecoding() {
     assert_eq!(ws.capacity(), 0);
     assert_eq!(ws.retained_bytes(), 0);
     assert_eq!(ws.value(hit), Value::Bytes(&expected(1, 42)));
+}
+
+#[cfg(feature = "diagnostics")]
+#[test]
+fn diagnostics_count_only_bytes_covered_by_the_frame_checksum() {
+    let run = run(&[7; 128], 32);
+    let frame = run.view().frame(0).unwrap();
+    let covered = 4 + frame.stored.len() as u64;
+    let mut point = LookupWorkspace::default();
+    point.get(run.view(), &0u32.to_be_bytes(), 0, None).unwrap();
+    let mut scan = ReadWorkspace::new();
+    run.cursor(&mut scan).next_record().unwrap();
+    assert_eq!((point.crc_bytes(), scan.crc_bytes()), (covered, covered));
 }

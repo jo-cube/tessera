@@ -1,4 +1,4 @@
-use super::tests::{manifest, state};
+use super::tests::{CRASHES, committed, crash_at, manifest, refused, state};
 use super::*;
 use crate::engine::{CompactionError, Engine, planner::Kind};
 use crate::test_support::Scratch;
@@ -11,12 +11,12 @@ fn waiting_store(dir: &Path) -> Engine {
     let e = Engine::start(core, &options, None, None).unwrap();
     e.checkpoint_to_with(dir, Some(b"empty")).unwrap();
     let pool = e.core.waves.as_ref();
-    *pool.before.lock().unwrap() = Some(Arc::new(|piece| {
+    pool.hooks.before.set(|piece| {
         if piece.kind == Kind::Gather {
             return Err(CompactionError::Stale);
         }
         Ok(())
-    }));
+    });
     let ks = e.ks();
     for i in (0..256u32).rev() {
         ks.put(&i.to_be_bytes(), &[i as u8; 512]).unwrap();
@@ -29,19 +29,13 @@ fn waiting_store(dir: &Path) -> Engine {
 
 #[test]
 fn a_crash_while_saving_a_waiting_wave_never_mixes_generations() {
-    for (crash, committed) in [
-        (Crash::PartialRun, false),
-        (Crash::AfterFirstRun, false),
-        (Crash::BeforeManifestSync, false),
-        (Crash::BeforeRename, false),
-        (Crash::AfterRename, true),
-        (Crash::BeforeReclaim, true),
-    ] {
+    for (crash, committed) in CRASHES {
         let dir = Scratch::new(&format!("waiting-{crash:?}"));
         let e = waiting_store(&dir.0);
-        CRASH_AT.with(|at| at.set(Some(crash)));
-        let failure = e.checkpoint_to_with(&dir.0, Some(b"full")).unwrap_err();
-        CRASH_AT.with(|at| at.set(None));
+        let failure = crash_at(&dir.0, crash, || {
+            e.checkpoint_to_with(&dir.0, Some(b"full"))
+        })
+        .unwrap_err();
         assert_eq!(failure.checkpoint_committed(), committed);
         let (core, offset) = recover(&dir.0, &Options::default()).unwrap().unwrap();
         let expected = if committed {
@@ -76,7 +70,7 @@ fn waiting_keys_and_values_are_checked_reused_and_reclaimed() {
     assert!(current.waiting.iter().any(|w| w.records != 0));
     let mut files = vec![];
     for w in &current.waiting {
-        let file = dir.0.join(RUNS).join(run_name(w.id));
+        let file = FileId::Data(w.id).path(&dir.0);
         let bytes = fs::read(&file).unwrap();
         let mut changed = bytes.clone();
         let end = changed.len() - 1;
@@ -86,10 +80,9 @@ fn waiting_keys_and_values_are_checked_reused_and_reclaimed() {
                 Some(data) => fs::write(&file, data).unwrap(),
                 None => fs::remove_file(&file).unwrap(),
             }
-            assert!(matches!(
-                recover(&dir.0, &Options::default()),
-                Err(OpenError::Corrupt { path, .. }) if path == file
-            ));
+            let error = refused(&dir.0, &Options::default());
+            assert_eq!(error.kind(), ErrorKind::Corruption);
+            assert_eq!(error.path(), Some(file.as_path()));
         }
         fs::write(&file, bytes).unwrap();
         files.push(file);
@@ -119,13 +112,11 @@ fn a_resealed_catalog_cannot_claim_a_future_publication() {
     let dir = Scratch::new("catalog-future");
     let e = waiting_store(&dir.0);
     e.checkpoint_to(&dir.0).unwrap();
-    let (_, path, mut image) = committed_manifest(&dir.0).unwrap();
+    let (path, mut image) = committed(&dir.0);
     image.catalog[..8].copy_from_slice(&(image.last_seq + 1).to_le_bytes());
     fs::write(&path, image.encode().unwrap()).unwrap();
-    assert!(matches!(
-        recover(&dir.0, &Options::default()),
-        Err(OpenError::Corrupt { .. })
-    ));
+    let error = refused(&dir.0, &Options::default());
+    assert_eq!(error.kind(), ErrorKind::Corruption);
 }
 
 #[test]
@@ -152,10 +143,7 @@ fn reopening_with_too_little_room_for_a_table_or_stripe_leaves_the_commit_intact
             memory_limit: Some(2 << 20),
             ..options
         };
-        assert!(matches!(
-            recover(&dir.0, &tight),
-            Err(OpenError::MemoryLimit(_))
-        ));
+        assert_eq!(refused(&dir.0, &tight).kind(), ErrorKind::MemoryLimit);
         let (core, _) = recover(&dir.0, &options).unwrap().unwrap();
         let loaded = Engine::start(core, &options, None, None).unwrap();
         assert_eq!(state(&loaded), state(&e));
@@ -179,10 +167,7 @@ fn a_small_file_cannot_exceed_the_recovery_budget_when_decoded() {
         memory_limit: Some(2 << 20),
         ..options
     };
-    assert!(matches!(
-        recover(&dir.0, &tight),
-        Err(OpenError::MemoryLimit(_))
-    ));
+    assert_eq!(refused(&dir.0, &tight).kind(), ErrorKind::MemoryLimit);
 }
 
 #[test]
@@ -190,7 +175,7 @@ fn a_catalog_must_reference_every_waiting_key_file() {
     let dir = Scratch::new("waiting-orphan");
     let e = waiting_store(&dir.0);
     e.checkpoint_to(&dir.0).unwrap();
-    let (_, path, mut image) = committed_manifest(&dir.0).unwrap();
+    let (path, mut image) = committed(&dir.0);
     assert_eq!(image.keyspaces.len(), 1);
     assert!(image.waiting.iter().any(|w| w.records > 0));
     // Keep the publication and watermark, but describe an empty wave and
@@ -198,8 +183,7 @@ fn a_catalog_must_reference_every_waiting_key_file() {
     image.catalog.truncate(16);
     image.catalog.extend_from_slice(&[0; 24]);
     fs::write(&path, image.encode().unwrap()).unwrap();
-    assert!(matches!(
-        recover(&dir.0, &Options::default()),
-        Err(OpenError::Corrupt { path: found, damage: Damage::Order }) if found == path
-    ));
+    let error = refused(&dir.0, &Options::default());
+    assert_eq!(error.path(), Some(path.as_path()));
+    assert!(error.to_string().contains(&Damage::ORDER.to_string()));
 }

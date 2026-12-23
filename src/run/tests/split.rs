@@ -1,11 +1,9 @@
 //! Split blocks: lengths and keys decode alone, and values only when wanted.
 use super::*;
 use crate::run::codec::{Compressor, Layout};
-use crate::run::tests::dictionary::trained;
-use crate::run::{
-    LogicalCursor, LogicalWorkspace, MergeCursor, MergeWorkspace, RunBuilder, SharedDictionary,
-    frame,
-};
+use crate::run::tests::{Runs, dictionary::trained};
+use crate::run::{MergeWorkspace, RunBuilder, SharedDictionary, frame};
+use std::ops::Bound;
 
 fn dictionary() -> Arc<SharedDictionary> {
     trained(3, Arc::default())
@@ -43,19 +41,24 @@ fn planed(i: u32) -> Vec<u8> {
 fn build(
     dictionary: &Arc<SharedDictionary>,
     keys: impl IntoIterator<Item = u32>,
-    seq: u64,
     value: fn(u32) -> Vec<u8>,
-) -> Run<Vec<u8>> {
-    let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 16 << 10);
-    builder.set_dictionary(Some(dictionary));
+) -> Run {
+    let mut builder = split_builder(dictionary);
     for i in keys {
-        builder.add(&key(i), seq, Value::Bytes(&value(i))).unwrap();
+        builder.add(&key(i), Value::Bytes(&value(i))).unwrap();
     }
     builder.finish()
 }
 
+/// A builder whose blocks are split where keys are few beside the values.
+fn split_builder(dictionary: &Arc<SharedDictionary>) -> RunBuilder<'_> {
+    let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 16 << 10);
+    builder.set_dictionary(Some(dictionary));
+    builder
+}
+
 /// Asserts that every block but the last, which may be short, is split.
-fn assert_split(run: &Run<Vec<u8>>) {
+fn assert_split(run: &Run) {
     let blocks = run.block_count();
     assert!(blocks > 1);
     assert!((0..blocks - 1).all(|block| run.view().frame(block).unwrap().layout.is_split()));
@@ -65,7 +68,7 @@ fn assert_split(run: &Run<Vec<u8>>) {
 fn the_first_part_of_a_split_block_holds_its_lengths_and_keys_alone() {
     let dictionary = dictionary();
     for value in [value as fn(u32) -> Vec<u8>, planed, common_ending] {
-        let run = build(&dictionary, 0..3000, 0, value);
+        let run = build(&dictionary, 0..3000, value);
         assert_split(&run);
         for block in 0..run.block_count() - 1 {
             let frame = run.view().frame(block).unwrap();
@@ -85,14 +88,14 @@ fn the_first_part_of_a_split_block_holds_its_lengths_and_keys_alone() {
 #[test]
 fn blocks_are_split_only_where_the_keys_are_a_small_part() {
     let dictionary = dictionary();
-    let split = |run: Run<Vec<u8>>| {
+    let split = |run: Run| {
         (0..run.block_count()).any(|block| run.view().frame(block).unwrap().layout.is_split())
     };
-    assert!(split(build(&dictionary, 0..500, 0, value)));
+    assert!(split(build(&dictionary, 0..500, value)));
     // Values shorter than their keys.
-    assert!(!split(build(&dictionary, 0..9000, 0, |i| vec![i as u8; 5])));
+    assert!(!split(build(&dictionary, 0..9000, |i| vec![i as u8; 5])));
     // One record longer than the encoder copies.
-    assert!(!split(build(&dictionary, 0..1, 0, |_| vec![7; 200 << 10])));
+    assert!(!split(build(&dictionary, 0..1, |_| vec![7; 200 << 10])));
     // Keys that are short beside the values, but not once both are compressed.
     let with_keys = |key: &dyn Fn(u32) -> Vec<u8>, allow_large_keys| {
         let mut builder = RunBuilder::with_target_block_compressed(Codec::Zstd, 1 << 10);
@@ -102,9 +105,7 @@ fn blocks_are_split_only_where_the_keys_are_a_small_part() {
         builder.set_dictionary(Some(&dictionary));
         let text = "dictionary vocabulary and reusable metadata ".repeat(12);
         for i in 0..500 {
-            builder
-                .add(&key(i), 0, Value::Bytes(text.as_bytes()))
-                .unwrap();
+            builder.add(&key(i), Value::Bytes(text.as_bytes())).unwrap();
         }
         builder.finish()
     };
@@ -126,7 +127,7 @@ fn blocks_are_split_only_where_the_keys_are_a_small_part() {
         }
         builder.set_dictionary(Some(&dictionary));
         let key: Vec<_> = (0..chunks).flat_map(noise).collect();
-        builder.add(&key, 0, Value::Bytes(&[7; 12 << 10])).unwrap();
+        builder.add(&key, Value::Bytes(&[7; 12 << 10])).unwrap();
         builder.finish()
     };
     assert!(!split(dense(9, false)));
@@ -141,28 +142,21 @@ fn blocks_are_split_only_where_the_keys_are_a_small_part() {
     for i in 0..1500 {
         let bytes = [i as u8; 250];
         builder
-            .add(
-                &irregular(i),
-                0,
-                Value::Bytes(&bytes[..249 + i as usize % 2]),
-            )
+            .add(&irregular(i), Value::Bytes(&bytes[..249 + i as usize % 2]))
             .unwrap();
     }
     let run = builder.finish();
-    let mut reader = ReadWorkspace::new();
+    let mut reader = LookupWorkspace::default();
     for i in 0..1500 {
         let before = reader.decoded_bytes();
         let found = run.get(&irregular(i), &mut reader).unwrap().unwrap();
-        assert_eq!(
-            found.value,
-            Value::Bytes(&[i as u8; 250][..249 + i as usize % 2])
-        );
+        assert_eq!(found, Value::Bytes(&[i as u8; 250][..249 + i as usize % 2]));
         assert!(reader.decoded_bytes() - before <= 3 * 1024);
     }
     // No dictionary.
     let mut builder = RunBuilder::with_raw_block_target(Codec::Zstd, 32 << 10);
     for i in 0..500 {
-        builder.add(&key(i), 0, Value::Bytes(&value(i))).unwrap();
+        builder.add(&key(i), Value::Bytes(&value(i))).unwrap();
     }
     assert!(!split(builder.finish()));
 }
@@ -171,92 +165,70 @@ fn blocks_are_split_only_where_the_keys_are_a_small_part() {
 fn a_merge_decodes_values_only_in_blocks_that_give_a_record() {
     const RUNS: u32 = 16;
     let dictionary = dictionary();
-    let runs: Vec<_> = (0..RUNS)
-        .map(|r| build(&dictionary, (0..400).map(|i| i * RUNS + r), 0, value))
-        .collect();
-    runs.iter().for_each(assert_split);
+    let run = |r| build(&dictionary, (0..400).map(|i| i * RUNS + r), value);
+    let mut runs = Runs((0..RUNS).map(run).collect());
+    runs.0.iter().for_each(assert_split);
+    let groups = || (0..RUNS as usize).map(|r| r..r + 1);
     let mut workspace = MergeWorkspace::new();
-    let mut merge = MergeCursor::new(runs.iter().map(Run::view), &mut workspace);
-    merge.seek(&key(100 * RUNS)).unwrap();
+    let mut merge = runs.merge(groups(), &mut workspace);
+    merge
+        .seek_range(&key(100 * RUNS), Bound::Unbounded, None)
+        .unwrap();
     for i in 0..4 {
-        let record = merge.next_record().unwrap().unwrap();
+        assert!(merge.advance().unwrap());
+        let record = merge.current().unwrap().unwrap();
         assert_eq!(record.key, key(100 * RUNS + i));
         assert_eq!(record.value, Value::Bytes(&value(100 * RUNS + i)));
     }
-    drop(merge);
     assert_eq!(workspace.blocks_loaded(), u64::from(RUNS));
     assert_eq!(workspace.values_loaded(), 4);
 
     // One run gives every record, so its blocks are decoded whole at once.
     let mut workspace = MergeWorkspace::new();
-    let mut merge = MergeCursor::new([runs[0].view()], &mut workspace);
-    merge.seek(&key(0)).unwrap();
-    let mut records = 0;
-    while merge.next_record().unwrap().is_some() {
-        records += 1;
+    let mut merge = runs.merge(std::iter::once(0..1), &mut workspace);
+    merge.seek_range(&key(0), Bound::Unbounded, None).unwrap();
+    for i in 0..400 {
+        assert!(merge.advance().unwrap());
+        assert_eq!(merge.current().unwrap().unwrap().key, key(i * RUNS));
     }
-    drop(merge);
-    assert_eq!(records, 400);
-    let raw: usize = (0..runs[0].block_count())
-        .map(|block| runs[0].view().frame(block).unwrap().decoded_len)
+    assert!(!merge.advance().unwrap());
+    let raw: usize = (0..runs.0[0].block_count())
+        .map(|block| runs.0[0].view().frame(block).unwrap().decoded_len)
         .sum();
     assert_eq!(workspace.decoded_bytes(), raw as u64);
 
     // An unfiltered bottom run decodes whole from its first block instead of
     // decoding its keys twice when it yields a record, while filtered upper
     // runs still decode only their keys.
-    let mut views: Vec<_> = runs.iter().map(Run::view).collect();
-    views[0].filtered = false;
-    let bottom = views[0];
+    let mut builder = split_builder(&dictionary);
+    builder.limit_filter_build_bytes(0);
+    for i in 0..400 {
+        let i = i * RUNS;
+        builder.add(&key(i), Value::Bytes(&value(i))).unwrap();
+    }
+    runs.0[0] = builder.finish();
     let mut workspace = MergeWorkspace::new();
-    let mut merge = MergeCursor::new(views, &mut workspace);
-    merge.seek(&key(100 * RUNS)).unwrap();
-    let record = merge.next_record().unwrap().unwrap();
+    let mut merge = runs.merge(groups(), &mut workspace);
+    merge
+        .seek_range(&key(100 * RUNS), Bound::Unbounded, None)
+        .unwrap();
+    assert!(merge.advance().unwrap());
+    let record = merge.current().unwrap().unwrap();
     assert_eq!(record.key, key(100 * RUNS));
     assert_eq!(record.value, Value::Bytes(&value(100 * RUNS)));
-    drop(merge);
     assert_eq!(workspace.blocks_loaded(), u64::from(RUNS));
     assert_eq!(workspace.values_loaded(), 1);
-    let mut expected = bottom
-        .frame(bottom.locate(&key(100 * RUNS)).unwrap().unwrap())
-        .unwrap()
-        .decoded_len as u64;
-    for run in &runs[1..] {
-        let view = run.view();
-        let frame = view
-            .frame(view.locate(&key(100 * RUNS)).unwrap().unwrap())
-            .unwrap();
+    let frame = |run: usize| {
+        let view = runs.0[run].view();
+        let block = view.locate(&key(100 * RUNS)).unwrap().unwrap();
+        view.frame(block).unwrap()
+    };
+    let keys = |run| {
         let mut probe = ReadWorkspace::new();
-        expected += probe.open(&frame, true).unwrap().values_start() as u64;
-    }
-    assert_eq!(workspace.decoded_bytes(), expected);
-}
-
-#[test]
-fn a_scan_decodes_no_value_of_a_replaced_version() {
-    let dictionary = dictionary();
-    let old = build(&dictionary, 0..300, 1, value);
-    let new = build(&dictionary, 0..300, 2, |i| value(i + 1000));
-    let mut workspace = LogicalWorkspace::default();
-    let mut scan = LogicalCursor::over([old.view(), new.view()], &mut workspace);
-    scan.seek(&key(0)).unwrap();
-    for i in 0..300 {
-        let record = scan.next_record().unwrap().unwrap();
-        assert_eq!((record.seq, record.value), (2, &value(i + 1000)[..]));
-    }
-    assert!(scan.next_record().unwrap().is_none());
-    drop(scan);
-    let last_is_whole = u64::from(
-        !old.view()
-            .frame(old.block_count() - 1)
-            .unwrap()
-            .layout
-            .is_split(),
-    );
-    assert_eq!(
-        workspace.values_loaded(),
-        new.block_count() as u64 + last_is_whole
-    );
+        probe.open(&frame(run), true).unwrap().values_start()
+    };
+    let expected = frame(0).decoded_len + (1..RUNS as usize).map(keys).sum::<usize>();
+    assert_eq!(workspace.decoded_bytes(), expected as u64);
 }
 
 #[test]
@@ -270,7 +242,7 @@ fn lookups_after_an_absent_key_decode_values_only_once_a_key_is_there() {
         (planed, true),
     ] {
         let loads = u64::from(!literal);
-        let run = build(&dictionary, (0..3000).map(|i| i * 2), 0, value);
+        let run = build(&dictionary, (0..3000).map(|i| i * 2), value);
         assert_split(&run);
         // As a bottom run, which carries no key filter.
         let view = RunView {
@@ -282,7 +254,7 @@ fn lookups_after_an_absent_key_decode_values_only_once_a_key_is_there() {
             assert!(workspace.get(view, &key(i), 0, None).unwrap().is_none());
         };
         let present = |workspace: &mut LookupWorkspace, i| {
-            let (_, found) = workspace.get(view, &key(i), 0, None).unwrap().unwrap();
+            let found = workspace.get(view, &key(i), 0, None).unwrap().unwrap();
             assert_eq!(workspace.value(found), Value::Bytes(&value(i)));
         };
         let work =
@@ -359,7 +331,7 @@ fn lookups_after_an_absent_key_decode_values_only_once_a_key_is_there() {
             view.get_many(&keys, probes, &mut workspace, |at, version| {
                 let wanted = value(at as u32 + 1);
                 let wanted = (at < 4 && at % 2 == 1).then_some(Value::Bytes(&wanted));
-                assert_eq!(version.map(|version| version.value), wanted);
+                assert_eq!(version, wanted);
                 seen.push(at);
             })
             .unwrap();
@@ -377,11 +349,11 @@ fn literal_planes_are_checked_and_read_in_place() {
     let mut builder = RunBuilder::new(Codec::Zstd);
     for i in 0..512u32 {
         builder
-            .add(&i.to_be_bytes(), 0, Value::Bytes(&noise(i)))
+            .add(&i.to_be_bytes(), Value::Bytes(&noise(i)))
             .unwrap();
     }
     let built = builder.finish();
-    let run = Run::new(built.as_bytes().into_owned()).unwrap();
+    let run = Run::recover(built.as_bytes()).unwrap();
     let view = run.view();
     let frame = view.frame(0).unwrap();
     let raw = frame.layout.raw_values(frame.stored).unwrap();
@@ -389,7 +361,7 @@ fn literal_planes_are_checked_and_read_in_place() {
     let mut lookup = LookupWorkspace::default();
     let probes = [0u32.to_be_bytes(), 2u32.to_be_bytes(), 2u32.to_be_bytes()];
     for key in probes {
-        let (_, found) = lookup.get(view, &key, 0, None).unwrap().unwrap();
+        let found = lookup.get(view, &key, 0, None).unwrap().unwrap();
         assert_eq!(
             lookup.value(found),
             Value::Bytes(&noise(u32::from_be_bytes(key)))
@@ -399,7 +371,7 @@ fn literal_planes_are_checked_and_read_in_place() {
     let mut workspace = ReadWorkspace::new();
     view.get_many(&probes, &[0, 1, 2], &mut workspace, |i, v| {
         assert_eq!(
-            v.unwrap().value,
+            v.unwrap(),
             Value::Bytes(&noise(u32::from_be_bytes(probes[i])))
         );
     })
@@ -426,7 +398,7 @@ fn literal_planes_are_checked_and_read_in_place() {
 
 /// The bytes of one-block `run` with its payload replaced, under a valid
 /// checksum.
-fn with_payload(run: &Run<Vec<u8>>, edit: impl FnOnce(&Frame<'_>) -> (Layout, Vec<u8>)) -> Vec<u8> {
+fn with_payload(run: &Run, edit: impl FnOnce(&Frame<'_>) -> (Layout, Vec<u8>)) -> Vec<u8> {
     assert_eq!(run.block_count(), 1);
     let frame = run.view().frame(0).unwrap();
     let (layout, stored) = edit(&frame);
@@ -435,15 +407,15 @@ fn with_payload(run: &Run<Vec<u8>>, edit: impl FnOnce(&Frame<'_>) -> (Layout, Ve
     let header = frame::header(Codec::Zstd, layout, frame.decoded_len, &stored);
     let mut out = [&header[..], &stored, tail].concat();
     let footer = out.len() - FOOTER_LEN;
-    let index = (header.len() + stored.len()) as u64;
-    out[footer..footer + 8].copy_from_slice(&index.to_le_bytes());
+    let index = (header.len() + stored.len()) as u32;
+    out[footer..footer + 4].copy_from_slice(&index.to_le_bytes());
     out
 }
 
 #[test]
 fn damage_is_reported_before_anything_derived_from_it() {
     let dictionary = dictionary();
-    let run = build(&dictionary, (0..28).map(|i| i * 2), 0, value);
+    let run = build(&dictionary, (0..28).map(|i| i * 2), value);
 
     // Changed bytes fail the checksum wherever they lie, so even a reader
     // that wants keys alone reports damage to the values.
@@ -499,23 +471,21 @@ fn damage_is_reported_before_anything_derived_from_it() {
             let error = workspace.get(view, &key(2), 0, None).unwrap_err();
             assert_eq!(error.kind, RunCorruption::CorruptPayload);
         }
-        // A merge reports it once the record is wanted, and from then on.
-        let other = build(&dictionary, [1], 0, value);
+        // A cursor that wants keys alone reports it once a value is wanted.
         let filtered = RunView {
             filtered: true,
             ..view
         };
-        let mut workspace = MergeWorkspace::new();
-        let mut merge = MergeCursor::new([filtered, other.view()], &mut workspace);
-        assert_eq!(merge.seek(&key(1)).is_ok(), keys_read);
-        assert_eq!(merge.next_record().is_ok(), keys_read);
-        for _ in 0..2 {
-            let error = merge.next_record().unwrap_err();
-            assert_eq!(error.kind, RunCorruption::CorruptPayload);
-        }
+        let mut workspace = ReadWorkspace::new();
+        let mut cursor = filtered.cursor(&mut workspace);
+        cursor.expect_values(false);
+        let head = cursor.seek(&key(2)).and_then(|()| cursor.fill_head());
+        assert_eq!(head.is_ok(), keys_read);
+        let error = head.and_then(|()| cursor.load_value()).unwrap_err();
+        assert_eq!(error.kind, RunCorruption::CorruptPayload);
         assert!(
-            Run::recover_with_dictionary(
-                bytes.clone(),
+            Run::recover_with(
+                &bytes,
                 &[],
                 &ChunkPool::new(0),
                 Some(Arc::clone(&dictionary)),
@@ -523,4 +493,24 @@ fn damage_is_reported_before_anything_derived_from_it() {
             .is_err()
         );
     }
+}
+
+#[test]
+fn skipping_heads_does_not_assemble_shared_value_suffixes() {
+    let dictionary = dictionary();
+    let run = build(&dictionary, 0..100, common_ending);
+    let mut ws = ReadWorkspace::new();
+    let mut cursor = run.cursor(&mut ws);
+    cursor.fill_head().unwrap();
+    for _ in 0..20 {
+        cursor.advance_head().unwrap();
+    }
+    assert!(ws.position.retained_bytes() < common_ending(0).len());
+
+    let mut cursor = run.cursor(&mut ws);
+    assert_eq!(
+        cursor.next_record().unwrap().unwrap().value,
+        Value::Bytes(&common_ending(0))
+    );
+    assert!(ws.position.retained_bytes() >= common_ending(0).len());
 }

@@ -66,8 +66,8 @@ fn measure(name: &str, pic: &Picture) -> (u64, u64) {
     for k in probes() {
         let key = k.to_be_bytes();
         let mut point = Point::default();
-        let found = point.get(pic, &key).unwrap().unwrap();
-        assert!(matches!(found.value, Value::Bytes(_)));
+        let found = point.lookup(pic, &key, None).unwrap().unwrap();
+        assert!(matches!(found, Value::Bytes(_)));
         rows += point.rows;
         filters += point.filters;
         let (b, p) = point.loads();
@@ -115,17 +115,7 @@ fn publication_copies_only_paths_at_both_scales() {
         let mut c = Catalog::new(&pool, 1);
         let mut f = Flush::new(Codec::None, None);
         let files = (0..n)
-            .map(|i| {
-                f.flush(
-                    &pool,
-                    std::iter::once(Record {
-                        key: &i.to_be_bytes(),
-                        seq: 0,
-                        value: Value::Tombstone,
-                    }),
-                )
-                .unwrap()
-            })
+            .map(|i| f.file(&pool, [(&i.to_be_bytes()[..], Value::Tombstone)]))
             .collect();
         let batch = Batch::waiting(&pool, files);
         let before = page_count();
@@ -133,7 +123,7 @@ fn publication_copies_only_paths_at_both_scales() {
         let flush = page_count() - before;
         let p = piece(2, Kind::Merge, n);
         let before = page_count();
-        let prep = c.current.prepare(&pool, p, &[1], false).unwrap();
+        let prep = c.current.prepare_rows(&pool, p, &[1], false).unwrap();
         let prepared = page_count() - before;
         let before = page_count();
         c.begin(prep).unwrap();

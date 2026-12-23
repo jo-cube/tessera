@@ -3,13 +3,13 @@
 #
 #   scripts/validate.sh image              build the toolchain image (online)
 #   scripts/validate.sh deps               resolve and fetch crates (online)
-#   scripts/validate.sh [check]            `just all`, one recipe per step, then a
-#                                          release build (default)
+#   scripts/validate.sh [check]            clean checks, including long tests (default)
+#   scripts/validate.sh quick              cached fmt, Clippy and default tests
 #   scripts/validate.sh repeat N FILTER... [--load]  repeat library tests
 #   scripts/validate.sh limits             the large-allocation boundary tests
 #   scripts/validate.sh coverage [DIR]     line coverage of the default tests,
 #                                          written to DIR/coverage.txt
-#   scripts/validate.sh full               check, then limits
+#   scripts/validate.sh full               check, package, release build and limits
 #   scripts/validate.sh msrv-image         add the minimum Rust toolchain (online)
 #   scripts/validate.sh msrv               check and Clippy on that toolchain
 #   scripts/validate.sh verify             prove the limits are enforced
@@ -63,7 +63,7 @@ fi
 crates_mount=tessera-crates:/crates:ro
 network=none
 offline=true
-extra_mounts=()
+extra_args=()
 
 memory=3g
 # The /tmp tmpfs, charged to the container's memory.
@@ -158,7 +158,7 @@ bounded() {
     --ulimit core=0 --cap-drop ALL --security-opt no-new-privileges \
     --tmpfs "/tmp:rw,exec,size=$tmpfs_size,mode=1777" \
     --volume "$source_dir:/work:ro" --volume "$cache:/cache" --volume "$crates_mount" \
-    ${extra_mounts[@]+"${extra_mounts[@]}"} --workdir /work \
+    ${extra_args[@]+"${extra_args[@]}"} --workdir /work \
     --env STEP="$label" --env CARGO_HOME=/crates --env CARGO_TARGET_DIR=/cache/target \
     --env CARGO_BUILD_JOBS=2 --env RUST_TEST_THREADS=2 --env CARGO_NET_OFFLINE="$offline" \
     --env TESSERA_TEST_SEED \
@@ -176,26 +176,27 @@ fetch_crates() {
   network=bridge
   offline=false
   crates_mount=tessera-crates:/crates
-  extra_mounts=(--volume "$repo/Cargo.lock:/work/Cargo.lock")
+  extra_args=(--volume "$repo/Cargo.lock:/work/Cargo.lock")
   bounded deps 300 cargo fetch
 }
 
-# One justfile recipe per step, so each keeps its own bound. `build-tests`
-# compiles the test binaries first, so `test`'s bound covers running them. The
-# steps share a cache that starts empty, so the verdict never rests on older
-# artifacts and a kept cache cannot grow for ever. Fails if the cache is in use.
-check() {
-  "${docker[@]}" volume rm --force "$cache" >/dev/null
+quick() {
   bounded fmt 60 just fmt
   bounded clippy 300 just clippy
-  bounded build-tests 300 cargo test --locked --no-run
-  bounded test 300 just test
+  bounded test-default 300 just test-default
+}
+
+# Start clean so the verdict never rests on older artifacts. Fail if the
+# cache is in use. Steps reuse binaries but need no incremental build data.
+check() {
+  "${docker[@]}" volume rm --force "$cache" >/dev/null
+  extra_args=(--env CARGO_INCREMENTAL=0)
+  quick
+  bounded test-diagnostics 300 just test-diagnostics
   bounded doc 120 just doc
   bounded examples 300 just examples
   bounded long 300 just long
-  bounded package 300 just package
   bounded scripts-test 60 just scripts-test
-  bounded release 300 just build
 }
 
 # The minimum Rust version is a compile contract: every target type-checks and
@@ -213,7 +214,7 @@ msrv_check() {
 coverage() {
   local out="${1:-$source_dir/target/coverage}"
   mkdir -p "$out"
-  extra_mounts=(--volume "$(cd "$out" && pwd):/out")
+  extra_args=(--volume "$(cd "$out" && pwd):/out")
   bounded coverage 1500 python3 scripts/coverage.py /out
 }
 
@@ -224,9 +225,7 @@ limits() {
 # Write budgets: tests and fixtures stay on the 512 MiB /tmp tmpfs (charged
 # to the container's 3 GiB), a few MiB per database and never more than a
 # few hundred MiB at once; each test removes its directory. Builds write the
-# cache volume (tens of MiB for an incremental test build, a few hundred MiB
-# when every test binary relinks or the cache is empty). `check` starts from an
-# empty cache, so prefer focused runs, then one final `full`.
+# cache volume. Use focused runs or `quick` between clean checks.
 # Each probe is bounded on its own, so a failed limit cannot run away.
 verify() {
   local failures=0 status output
@@ -283,6 +282,7 @@ case "$command" in
     ;;
   msrv) msrv_check ;;
   deps) fetch_crates ;;
+  quick) quick ;;
   check) check ;;
   repeat)
     count="${1:-}"
@@ -291,7 +291,12 @@ case "$command" in
     ;;
   limits) limits ;;
   coverage) coverage "$@" ;;
-  full) check; limits ;;
+  full)
+    check
+    bounded package 300 just package
+    bounded release 300 just build
+    limits
+    ;;
   verify) verify ;;
   exec) seconds="$1"; shift; bounded exec "$seconds" "$@" ;;
   *) sed -n '2,17p' "$0"; exit 2 ;;

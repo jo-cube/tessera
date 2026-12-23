@@ -61,16 +61,9 @@ impl Load {
                     (key.to_be_bytes(), value)
                 })
                 .collect();
-            Flush::new(Codec::None, None)
-                .flush(
-                    &self.pool,
-                    rows.iter().map(|(key, value)| Record {
-                        key,
-                        seq: 0,
-                        value: Value::Bytes(&value[..100]),
-                    }),
-                )
-                .unwrap()
+            let rows = rows.iter();
+            let rows = rows.map(|(key, value)| (&key[..], Value::Bytes(&value[..100])));
+            Flush::new(Codec::None, None).file(&self.pool, rows)
         });
         let files = files.collect();
         let batch = Batch::waiting(&self.pool, files);
@@ -121,7 +114,13 @@ impl Load {
     }
 
     fn watch(&self, p: Piece) -> Started {
-        let job = &self.c.jobs.iter().find(|a| a.job.id == p.job).unwrap().job;
+        let job = &self
+            .c
+            .jobs
+            .iter()
+            .find(|a| a.job.plan.id == p.job)
+            .unwrap()
+            .job;
         let mut values = BTreeMap::new();
         let mut keys = vec![];
         let mut key_bytes = 0;
@@ -130,7 +129,7 @@ impl Load {
             .current
             .rows
             .iter()
-            .filter(|r| job.ids.contains(&r.id))
+            .filter(|r| job.plan.inputs.contains(&r.id))
         {
             for file in row.files.iter() {
                 let file = file.keys();
@@ -310,7 +309,7 @@ fn fold_start_work_counts() {
             keys.sort_unstable();
             for key in keys {
                 let value = std::array::from_fn::<_, 13, _>(|_| load.rng.next().to_le_bytes());
-                b.add(&key.to_be_bytes(), 0, Value::Bytes(value.as_flattened()))
+                b.add(&key.to_be_bytes(), Value::Bytes(value.as_flattened()))
                     .unwrap();
             }
             b.finish()

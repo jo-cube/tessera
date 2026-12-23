@@ -39,6 +39,8 @@ mod drop_tests;
 #[cfg(test)]
 mod flush_ticket_tests;
 #[cfg(test)]
+mod hooks;
+#[cfg(test)]
 mod partition_tests;
 #[cfg(test)]
 mod pins_tests;
@@ -53,17 +55,17 @@ mod stress_tests;
 pub use batch::WriteBatch;
 #[cfg(feature = "diagnostics")]
 use checkpoint::CheckpointReport;
-use checkpoint::{CheckpointError, OpenError};
 use compaction::CompactionError;
 pub use error::{Error, ErrorKind, Result};
 use errors::{UpdateError, WriteError};
 pub use handle::{Engine, Keyspace, KeyspaceStats, MAX_KEYSPACE_NAME_LEN, MAX_METADATA_LEN, Stats};
-use options::ConfigError;
 pub use options::{Compression, Options};
 use read::View;
 pub use read::{KeyRange, MultiGet, Reader, Scan, Snapshot};
 use shared_writes::Scope;
-pub(crate) use stats::{EngineStats, FlushReport, KeyspaceDetail};
+#[cfg(test)]
+pub(crate) use stats::EngineStats;
+pub(crate) use stats::{FlushReport, KeyspaceDetail};
 use worker::BackgroundError;
 #[cfg(test)]
 use worker::BackgroundStatus;
@@ -71,7 +73,7 @@ use worker::BackgroundStatus;
 pub use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN};
 pub(crate) use crate::chunk::BuildCounters;
 pub(crate) use crate::memtable::{ENTRY_OVERHEAD, MemoryUsage};
-use crate::run::{LiveRecord, LiveValue, ReadError, Run};
+use crate::run::{CorruptRun, Run};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -80,11 +82,12 @@ use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
 };
 
-use crate::block::{Record, Value, Version};
+use crate::block::Value;
 use crate::chunk::{ChunkPool, free_reserve};
 use crate::memtable::{FrozenMemtable, Key, Memtable, TableView};
+use crate::memtable::{Record, Version};
 use crate::run::{
-    BlockCache, Codec, Encoding, LogicalWorkspace, MAX_BLOCK_SIZE, TARGET_BLOCK_COMPRESSED,
+    BlockCache, Codec, Encoding, MAX_BLOCK_SIZE, MergeWorkspace, TARGET_BLOCK_COMPRESSED,
 };
 
 #[cfg(test)]
@@ -206,7 +209,7 @@ struct PartState {
     reported_active: usize,
     accepted: BTreeMap<u32, usize>,
     /// Keys of bulk ingests that hold their writers in this partition back
-    /// until they publish; see [`Core::wait_for_ingest_gate`]. Nearly always
+    /// until they publish; see [`Core::wait_for_ingest_gate_since`]. Nearly always
     /// empty.
     ingest_gates: Vec<Arc<ingest::BatchKeys>>,
 }
@@ -370,16 +373,6 @@ pub(super) struct ReaderCache {
     reading: Mutex<()>,
 }
 
-impl ReaderCache {
-    #[cfg(test)]
-    pub(super) fn is_populated(&self) -> bool {
-        self.pins
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
-    }
-}
-
 /// The engine-wide counters every write changes. 128 bytes covers the
 /// 64-byte cache lines of most cores and the 128-byte lines (or adjacent-line
 /// prefetch) of others. Each write moves this line
@@ -403,8 +396,6 @@ struct Gates {
 struct Core {
     /// Cancels writer admission and waits before close drains open stripes.
     closing: AtomicBool,
-    #[cfg(test)]
-    before_dictionary: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     chunks: ChunkPool,
     /// Per-partition memtable state, lock, writer-priority gate and write queue.
     partitions: Box<[Partition]>,
@@ -451,57 +442,9 @@ struct Core {
     /// option is 0.
     blocks: Option<Arc<BlockCache>>,
     #[cfg(any(test, feature = "diagnostics"))]
-    resources: resources::Progress,
-    /// Writers that have waited at an ingest's gate.
+    resources: stats::Progress,
     #[cfg(test)]
-    ingest_gate_waits: std::sync::atomic::AtomicUsize,
-    /// Runs between building a compaction and returning it.
-    #[cfg(test)]
-    after_build: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Runs before a get records what it read in the record cache.
-    #[cfg(test)]
-    before_record: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    #[cfg(test)]
-    before_flush_build: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    #[cfg(test)]
-    before_flush_select: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Runs once after a flush releases the state lock, while its job
-    /// still holds the flushed tables.
-    #[cfg(test)]
-    after_flush_publish: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Runs at each step of pinning the latest state, holding no lock.
-    #[cfg(test)]
-    during_pin: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    #[cfg(test)]
-    after_ingest_build: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Runs after each wait of an ingest's drain, holding no lock.
-    #[cfg(test)]
-    after_ingest_drain: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    #[cfg(test)]
-    before_queue_drain: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    #[cfg(test)]
-    before_queue_apply: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Runs before each write-queue request is written, under its partition's
-    /// lock.
-    #[cfg(test)]
-    before_queue_write: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    #[cfg(test)]
-    after_queue_enqueue: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    #[cfg(test)]
-    before_queue_handoff: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Runs when a writer over its ceiling has sampled usage.
-    #[cfg(test)]
-    after_admit_sample: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    #[cfg(test)]
-    after_multi_batch_partition: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    #[cfg(test)]
-    shared_waiters: std::sync::atomic::AtomicUsize,
-    /// Leaves dictionary training to the test, which trains on its own
-    /// thread when it chooses.
-    /// The fewest bytes encoded between a keyspace's dictionary attempts,
-    /// lowered by tests that need several attempts.
-    #[cfg(test)]
-    dictionary_window_min: std::sync::atomic::AtomicU64,
+    hooks: hooks::Hooks,
 }
 
 impl Core {
@@ -556,8 +499,6 @@ impl Core {
         let core = Self {
             chunks,
             closing: AtomicBool::new(false),
-            #[cfg(test)]
-            before_dictionary: Mutex::new(None),
             partitions,
             wide: wide::Queue::default(),
             writes: WriteCounters {
@@ -605,43 +546,9 @@ impl Core {
                 Arc::new(BlockCache::new(bytes, max_block, &ledger))
             }),
             #[cfg(any(test, feature = "diagnostics"))]
-            resources: resources::Progress::default(),
+            resources: stats::Progress::default(),
             #[cfg(test)]
-            ingest_gate_waits: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            after_build: Mutex::new(None),
-            #[cfg(test)]
-            before_record: Mutex::new(None),
-            #[cfg(test)]
-            before_flush_build: Mutex::new(None),
-            #[cfg(test)]
-            before_flush_select: Mutex::new(None),
-            #[cfg(test)]
-            after_flush_publish: Mutex::new(None),
-            #[cfg(test)]
-            during_pin: Mutex::new(None),
-            #[cfg(test)]
-            after_ingest_build: Mutex::new(None),
-            #[cfg(test)]
-            after_ingest_drain: Mutex::new(None),
-            #[cfg(test)]
-            before_queue_drain: Mutex::new(None),
-            #[cfg(test)]
-            before_queue_apply: Mutex::new(None),
-            #[cfg(test)]
-            before_queue_write: Mutex::new(None),
-            #[cfg(test)]
-            after_queue_enqueue: Mutex::new(None),
-            #[cfg(test)]
-            before_queue_handoff: Mutex::new(None),
-            #[cfg(test)]
-            after_admit_sample: Mutex::new(None),
-            #[cfg(test)]
-            after_multi_batch_partition: Mutex::new(None),
-            #[cfg(test)]
-            shared_waiters: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            dictionary_window_min: std::sync::atomic::AtomicU64::new(dictionaries::WINDOW_MIN),
+            hooks: Default::default(),
         };
         core.show_actives(&core.write_all_partitions());
         core
@@ -660,26 +567,6 @@ impl Core {
     fn scan_partition(&self, prefix: Option<&[u8]>) -> Option<usize> {
         self.partition_key
             .scan_partition(prefix, self.partitions.len())
-    }
-
-    #[cfg(test)]
-    fn partition(&self) -> &Partition {
-        &self.partitions[0]
-    }
-
-    fn alloc_seqs(&self, count: u64) -> u64 {
-        debug_assert!(count > 0);
-        if self.writes.last_seq.load(Ordering::Relaxed) > u64::MAX - count {
-            panic!("{SEQUENCES}");
-        }
-        shared_writes::note(Scope::Global, 1);
-        let prev = self.writes.last_seq.fetch_add(count, Ordering::AcqRel);
-        assert!(prev <= u64::MAX - count, "{SEQUENCES}");
-        prev + 1
-    }
-
-    fn current_seq(&self) -> u64 {
-        self.writes.last_seq.load(Ordering::Acquire)
     }
 
     fn add_unreported(base: usize, part: &PartState) -> usize {
@@ -778,59 +665,6 @@ impl Core {
         self.gates.dir_version.load(Ordering::Acquire)
     }
 
-    pub(super) fn reader_cache<'c>(
-        &self,
-        slot: &'c mut Option<Arc<ReaderCache>>,
-    ) -> &'c Arc<ReaderCache> {
-        slot.get_or_insert_with(|| {
-            let cache = Arc::new(ReaderCache {
-                pins: Mutex::new(None),
-                reading: Mutex::new(()),
-            });
-            shared_writes::note(Scope::Global, 1);
-            let mut caches = self
-                .reader_caches
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            caches.retain(|weak| weak.strong_count() > 0);
-            caches.push(Arc::downgrade(&cache));
-            cache
-        })
-    }
-
-    /// Clears stale directory caches on live readers so retired runs are freed
-    /// promptly without waiting for idle readers to make another call. Must be
-    /// called outside engine state locks.
-    pub(super) fn evict_reader_caches(&self) {
-        let current = self.dir_version();
-        for cache in self.live_readers() {
-            let mut slot = cache.pins.lock().unwrap_or_else(PoisonError::into_inner);
-            // A slower publisher can reach this cache after a newer
-            // one. Leave newer pins in place.
-            if slot.as_ref().is_some_and(|p| p.version < current) {
-                let retired = slot.take();
-                drop(slot);
-                drop(retired);
-            }
-        }
-    }
-
-    fn live_readers(&self) -> Vec<Arc<ReaderCache>> {
-        let mut caches = self
-            .reader_caches
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut live = Vec::with_capacity(caches.len());
-        caches.retain(|weak| match weak.upgrade() {
-            Some(cache) => {
-                live.push(cache);
-                true
-            }
-            None => false,
-        });
-        live
-    }
-
     fn lock<G>(&self, level: u16, acquire: impl FnOnce() -> G) -> LockGuard<G> {
         let per_partition = (LOCK_PARTITION_BASE..LOCK_SHARED).contains(&level);
         shared_writes::note(
@@ -848,27 +682,6 @@ impl Core {
             #[cfg(any(test, debug_assertions))]
             _order,
         }
-    }
-
-    /// Writes to keyspace "test", creating it if needed: for tests of the
-    /// core alone.
-    #[cfg(test)]
-    fn put(&self, key: &[u8], value: &[u8]) -> Result<u64, UpdateError> {
-        let (id, live) = self.test_keyspace();
-        self.update(self.partition_of(key), id, &live, key, Value::Bytes(value))
-    }
-
-    /// Keyspace "test"'s ID and live flag, creating it if needed.
-    #[cfg(test)]
-    fn test_keyspace(&self) -> (u32, Arc<AtomicBool>) {
-        let mut shared = self.write_shared();
-        let id = match shared.names.get("test") {
-            Some(&id) => id,
-            None => shared
-                .create_keyspace("test", PrefixFilter::None, &self.gates.dir_version)
-                .unwrap(),
-        };
-        (id, Arc::clone(&shared.keyspaces[&id].live))
     }
 
     /// Applies one update to keyspace `keyspace` in partition `p` and returns
@@ -902,7 +715,7 @@ impl Core {
             }
             // Leave the failure for the caller's next admission or cohort
             // wait. Restarting here would discard the writer's error.
-            if self.is_closing() || self.waves.failed() {
+            if self.is_closing() || self.cohorts.failed() {
                 return;
             }
             let mut parts = self.write_all_partitions();
@@ -955,32 +768,6 @@ impl Core {
             self.freeze_cohort(&mut parts, true);
         }
         Some(room)
-    }
-
-    /// Releases `guards`, among them a partition whose ingest gate holds one
-    /// of the caller's keys, and waits until an ingest opens its gate or a
-    /// keyspace is dropped, returning `Stopped` on shutdown. The caller checks
-    /// the gate again before it takes a sequence number.
-    fn wait_for_ingest_gate<G>(&self, guards: G) -> Result<(), UpdateError> {
-        // Taken before the partition locks are released so that the ingest's
-        // release cannot slip in before the wait.
-        let gate = self.ingest_gate.lock();
-        drop(guards);
-        #[cfg(test)]
-        self.ingest_gate_waits.fetch_add(1, Ordering::SeqCst);
-        self.ingest_gate.wait(gate, &self.closing);
-        self.check_writing()
-    }
-
-    /// Waits until an ingest opens its gate or a keyspace is dropped after
-    /// `seen`, the gate generation observed while holding the partition lock,
-    /// or returns `Stopped` on shutdown.
-    fn wait_for_ingest_gate_since(&self, seen: u64) -> Result<(), UpdateError> {
-        self.ingest_gate.wait_since(seen, &self.closing, || {
-            #[cfg(test)]
-            self.ingest_gate_waits.fetch_add(1, Ordering::SeqCst);
-        });
-        self.check_writing()
     }
 
     pub(super) fn wait_for_cohort(&self, target: u64) -> Result<(), UpdateError> {
@@ -1044,141 +831,11 @@ impl Core {
         self.gates.dir_version.fetch_add(1, Ordering::Release);
     }
 
-    /// Makes what was written to `parts`, up to the sequence number given for
-    /// each, visible at once. The caller holds their write locks and has not
-    /// yet answered for any of the writes.
-    fn commit(&self, parts: impl Iterator<Item = (usize, u64)> + Clone) {
-        shared_writes::note(Scope::Global, 1);
-        self.commits
-            .commit(parts.map(|(p, seq)| (&self.partitions[p].commits, seq)));
-    }
-
-    /// [`commit`](Self::commit) for all that was written to `parts`.
-    fn commit_parts(&self, parts: &[usize], guards: &[PartWriteGuard<'_>]) {
-        self.commit(
-            parts
-                .iter()
-                .zip(guards)
-                .map(|(&p, part)| (p, part.last_seq)),
-        );
-    }
-
-    /// The latest value of `key` in keyspace `keyspace`, copied into `value`.
-    fn get<'w>(
-        &self,
-        shared: &handle::Shared,
-        partition: usize,
-        space: &Keyspace,
-        key: &[u8],
-        buffers: &'w mut read::Buffers,
-    ) -> Result<Option<&'w [u8]>> {
-        let keyspace = space.id();
-        let live = space.live();
-        let read::Buffers {
-            value,
-            dir_cache: cache_slot,
-            point,
-            ..
-        } = buffers;
-        let stored = KeyPrefix::new(keyspace);
-        let stored = stored.key(key);
-        let mut copy = |v: Version<'_>| match v.value {
-            Value::Bytes(bytes) => {
-                value.clear();
-                value.extend_from_slice(bytes);
-                true
-            }
-            Value::Tombstone => false,
-        };
-        let pool = &self.waves;
-        let cache = self.reader_cache(cache_slot);
-        let _open = cache.enter(shared)?;
-        let pins = pins::Pins::take(self, pool, cache, keyspace, partition..partition + 1);
-        if !live.load(Ordering::Acquire) {
-            return Err(UpdateError::KeyspaceDropped.into());
-        }
-        let in_memory =
-            (pins.tables(Some(partition)).iter()).find_map(|table| table.read(stored, &mut copy));
-        let result = match (in_memory, pins.picture(keyspace)) {
-            (Some(present), _) => Ok(present),
-            (None, Some(picture)) => {
-                if let Some(records) = &self.records {
-                    value.clear();
-                    value.extend_from_slice(KeyPrefix::new(keyspace).as_bytes());
-                    value.extend_from_slice(key);
-                    if let Some(present) = records.get(value, 0, picture.generation) {
-                        pins.put(self, cache);
-                        return Ok(present.then_some(&value[..]));
-                    }
-                }
-                point
-                    .get_or_insert_default()
-                    .lookup(picture, key, self.blocks.as_deref())
-                    .map(|found| {
-                        let bytes = found.and_then(|v| match v.value {
-                            Value::Bytes(bytes) => Some(bytes),
-                            Value::Tombstone => None,
-                        });
-                        if let Some(records) = &self.records {
-                            #[cfg(test)]
-                            self.run_before_record();
-                            records.insert(value, picture.generation, bytes);
-                        }
-                        if let Some(bytes) = bytes {
-                            value.clear();
-                            value.extend_from_slice(bytes);
-                        }
-                        bytes.is_some()
-                    })
-            }
-            (None, None) => Ok(false),
-        };
-        pins.put(self, cache);
-        Ok(result.map_err(ReadError::from)?.then_some(&value[..]))
-    }
-
-    fn snapshot(&self) -> View {
-        pins::Pins::snapshot(self, &self.waves)
-    }
-
-    /// Drops keyspace `name` and retires its runs, and returns whether it
-    /// was live. Snapshots keep what they hold. Its memtable records stay
-    /// charged until the next flush leaves them out.
-    ///
-    /// Holding every partition lock and the state lock keeps any in-flight
-    /// write from reading or publishing after this; a batch built outside the
-    /// lock checks its keyspaces when it publishes. It does not wait for a
-    /// flush or compaction in progress: each checks the keyspace under the
-    /// state lock when it publishes, and publishes no runs for it if gone.
-    fn drop_keyspace(&self, name: &str) -> bool {
-        if !self.read_shared().names.contains_key(name) {
-            return false;
-        }
-        let _parts = self.write_all_partitions();
-        let mut shared = self.write_shared();
-        let Some(&id) = shared.names.get(name) else {
-            return false;
-        };
-        if !shared.remove_keyspace(name, &self.gates.dir_version) {
-            return false;
-        }
-        let retired = self.waves.remove(id);
-        drop(shared);
-        drop(_parts);
-        drop(retired);
-        if let Some(records) = &self.records {
-            records.forget_prefix(KeyPrefix::new(id).as_bytes());
-        }
-        self.evict_reader_caches();
-        self.ingest_gate.notify();
-        true
-    }
-
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     fn flush(&self) -> Result<FlushReport, BackgroundError> {
         let before = self.read_shared().flush_totals;
         let target = loop {
-            if let Some(error) = self.cohorts.failure() {
+            if let Some(error) = self.waves.failure() {
                 return Err(error);
             }
             let mut parts = self.write_all_partitions();
@@ -1197,11 +854,11 @@ impl Core {
             };
         };
         while !self.cohorts.wait_released(target) {
-            if let Some(error) = self.cohorts.failure() {
+            if let Some(error) = self.waves.failure() {
                 return Err(error);
             }
         }
-        if let Some(error) = self.cohorts.failure() {
+        if let Some(error) = self.waves.failure() {
             return Err(error);
         }
         Ok(self.read_shared().flush_totals.since(before))
@@ -1237,133 +894,6 @@ impl Core {
     #[cfg(any(test, feature = "diagnostics"))]
     fn complete_compaction(&self) -> Result<(), BackgroundError> {
         self.waves.settle(self)
-    }
-
-    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
-    fn stats(&self) -> EngineStats {
-        let parts = self.read_all_partitions();
-        let shared = self.read_shared();
-        let mut retained = shared.retained();
-        // Catalog backings remain charged in Runs until final drop.
-        // Classify pins for reporting without charging the ledger twice.
-        let pins = self.waves.retained();
-        retained.sources += pins.sources;
-        retained.run_bytes += pins.run_bytes;
-        retained.held_bytes += pins.held_bytes;
-        let usage = self.usage_stats(&shared);
-        let (spaces, dictionaries) = self.keyspace_stats_in(&shared);
-        let sum = |field: fn(&KeyspaceDetail) -> usize| spaces.iter().map(field).sum::<usize>();
-        let most =
-            |field: fn(&KeyspaceDetail) -> usize| spaces.iter().map(field).max().unwrap_or(0);
-        let sum_usage = |a: MemoryUsage, b: MemoryUsage| MemoryUsage {
-            payload: a.payload + b.payload,
-            arena_bytes: a.arena_bytes + b.arena_bytes,
-            charged: a.charged + b.charged,
-            budget: a.budget + b.budget,
-        };
-        let active = parts.iter().fold(
-            MemoryUsage {
-                budget: self.memtable_budget,
-                ..MemoryUsage::default()
-            },
-            |acc, part| MemoryUsage {
-                budget: acc.budget,
-                ..sum_usage(acc, part.active.memory())
-            },
-        );
-        let visible = self.cohorts.visible();
-        let mut frozen_tables = 0usize;
-        let frozen = visible
-            .iter()
-            .flat_map(|c| c.tables())
-            .map(|t| {
-                frozen_tables += 1;
-                t.memory()
-            })
-            .reduce(sum_usage);
-
-        EngineStats {
-            build: self.chunks.counters(),
-            filter_bytes: sum(|space| space.filter_bytes),
-            index_bytes: sum(|space| space.index_bytes),
-            chunk_bytes_held: sum(|space| space.chunk_bytes_held),
-            block_bytes_live: sum(|space| space.block_bytes_live),
-            used: usage.used,
-            memory_limit: self.memory_limit,
-            memtable_bytes: usage.memtables,
-            snapshot_bytes: usage.snapshots + pins.bytes,
-            pool_unaccounted_bytes: usage.pool_unaccounted,
-            build_output_bytes: usage.build_output,
-            build_workspace_bytes: usage.build_workspace,
-            directory_bytes: usage.directory,
-            reader_bytes: usage.readers,
-            pool_reserve_bytes: usage.pool_reserve,
-            pool_in_use_bytes: usage.pool_in_use,
-            pool_reserve_limit: usage.pool_cap,
-            last_seq: self.current_seq(),
-            active,
-            frozen,
-            frozen_tables,
-            runs: sum(|space| space.runs),
-            run_bytes: sum(|s| s.run_bytes),
-            held_bytes: sum(|s| s.held_bytes) + usage.dictionaries.saturating_sub(dictionaries),
-            max_overlap: most(|space| space.max_overlap),
-            snapshots: Arc::strong_count(&self.snapshots) - 1,
-            retained_sources: retained.sources,
-            retained_bytes: usage.snapshots + pins.bytes,
-            retained_run_bytes: retained.run_bytes,
-            retained_held_bytes: retained.held_bytes,
-            max_waiting_rows: most(|s| s.waiting_rows),
-            waiting_files: sum(|space| space.waiting_files),
-            max_stripes: most(|space| space.stripes),
-            partitions: self.partitions.len(),
-            flushes: shared.flushes,
-            flushed_bytes: shared.flushed_bytes,
-            keyspaces: spaces.len(),
-        }
-    }
-
-    /// Stored bytes for each live keyspace, in name order.
-    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
-    fn keyspace_stats(&self) -> Vec<KeyspaceDetail> {
-        self.keyspace_stats_in(&self.read_shared()).0
-    }
-
-    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
-    fn keyspace_stats_in(&self, state: &SharedState) -> (Vec<KeyspaceDetail>, usize) {
-        // Stored dictionary bytes already occur in run_bytes. Subtract the
-        // same set from the ledger, including older dictionaries retained
-        // by a published file after training replaces the active one.
-        let mut dictionaries = 0;
-        let spaces = state
-            .names
-            .values()
-            .map(|id| {
-                let space = &state.keyspaces[id];
-                if let Some(pic) = self.waves.picture(*id) {
-                    let bytes = pic.dictionary_storage(space);
-                    dictionaries += bytes;
-                    return pic.detail(space, bytes);
-                }
-                let bytes = space.dictionary_storage();
-                dictionaries += bytes;
-                KeyspaceDetail {
-                    name: space.name.to_string(),
-                    run_bytes: bytes,
-                    stripes: 1,
-                    ..Default::default()
-                }
-            })
-            .collect();
-        (spaces, dictionaries)
-    }
-
-    fn storage(&self, id: u32, space: &KeyspaceState) -> (usize, usize, usize) {
-        if let Some(pic) = self.waves.picture(id) {
-            let (runs, bytes, logical) = pic.storage();
-            return (runs, bytes + pic.dictionary_storage(space), logical);
-        }
-        (0, space.dictionary_storage(), 0)
     }
 
     fn read_partition_at(&self, slot: usize) -> PartReadGuard<'_> {
@@ -1438,13 +968,8 @@ impl Core {
             .collect()
     }
 
-    #[cfg(test)]
-    fn read_partition(&self) -> PartReadGuard<'_> {
-        self.read_partition_at(0)
-    }
-
     fn read_shared(&self) -> SharedReadGuard<'_> {
-        #[cfg(any(test, feature = "diagnostics"))]
+        #[cfg(test)]
         self.resources
             .catalog_read_locks
             .fetch_add(1, Ordering::Relaxed);
@@ -1452,32 +977,7 @@ impl Core {
     }
 
     fn write_shared(&self) -> SharedWriteGuard<'_> {
-        self.lock(LOCK_SHARED, || {
-            #[cfg(test)]
-            struct SharedWaiter<'a>(&'a AtomicUsize);
-            #[cfg(test)]
-            impl Drop for SharedWaiter<'_> {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, Ordering::Release);
-                }
-            }
-            #[cfg(test)]
-            let _waiter = {
-                self.shared_waiters.fetch_add(1, Ordering::AcqRel);
-                SharedWaiter(&self.shared_waiters)
-            };
-            self.shared.write().expect(LOCK)
-        })
-    }
-
-    #[cfg(test)]
-    fn read_state(&self) -> SharedReadGuard<'_> {
-        self.read_shared()
-    }
-
-    #[cfg(test)]
-    fn write_state(&self) -> SharedWriteGuard<'_> {
-        self.write_shared()
+        self.lock(LOCK_SHARED, || self.shared.write().expect(LOCK))
     }
 }
 
@@ -1501,553 +1001,7 @@ const LOCK: &str = "a write section holding the state lock panicked";
 const SEQUENCES: &str = "sequence numbers are exhausted";
 
 #[cfg(test)]
-impl Engine {
-    pub(crate) fn damage_largest_run(&self, keyspace: &Keyspace) {
-        let pool = &self.core.waves;
-        self.wait_for_compaction().unwrap();
-        pool.damage_largest_run(keyspace.id());
-        self.core.gates.dir_version.fetch_add(1, Ordering::Release);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Barrier;
-
-    /// A panic while holding the state lock poisons it. Closing takes no
-    /// state lock, so it still stops the worker, reports the worker's own
-    /// panic if the poison reached it, and releases the core.
-    #[test]
-    fn closing_with_a_poisoned_state_lock_still_releases_the_core() {
-        for options in [one_partition(), Options::default()] {
-            let engine = Engine::in_memory(options).unwrap();
-            engine.ks().put(b"k", b"v").unwrap();
-            std::thread::scope(|scope| {
-                let poisoned = scope.spawn(|| {
-                    let _state = engine.core.write_shared();
-                    panic!("poison the state lock");
-                });
-                assert!(poisoned.join().is_err());
-            });
-            assert!(engine.core.shared.is_poisoned());
-            let core = Arc::clone(&engine.core);
-            engine.close().unwrap();
-            assert_eq!(Arc::strong_count(&core), 1);
-            drop(core);
-        }
-    }
-
-    /// One partition, so every key meets the partition these tests lock.
-    fn one_partition() -> Options {
-        Options {
-            partitions: Some(1),
-            ..Options::default()
-        }
-    }
-
-    #[test]
-    fn scans_reuse_reader_cursor_capacity_after_early_drop_and_source_release() {
-        let engine = Engine::in_memory(one_partition()).unwrap();
-        let ks = engine.ks();
-        ks.put(b"a", b"old").unwrap();
-        ks.put(b"b", b"deleted").unwrap();
-        let pause = engine.core.cohorts.pause_worker();
-        assert_eq!(engine.core.freeze_if(|_| true), Some(true));
-        ks.put(b"a", b"new").unwrap();
-        ks.delete(b"b").unwrap();
-        ks.put(b"c", b"live").unwrap();
-        let snapshot = engine.snapshot();
-        let mut reader = snapshot.reader();
-        let mut scan = reader.range(&ks, ..);
-        assert_eq!(scan.tables.len(), 2);
-        assert_eq!(scan.next().unwrap().unwrap().1, b"new");
-        drop(scan); // Leave another live key unread.
-        let allocation = reader.buffers.scan_tables.allocation();
-        for _ in 0..3 {
-            let mut scan = reader.prefix(&ks, b"c");
-            assert_eq!(scan.tables.len(), 1);
-            assert_eq!(scan.next().unwrap().unwrap().1, b"live");
-            assert!(scan.next().unwrap().is_none());
-            assert_eq!(scan.tables.len(), 0);
-        }
-        let mut empty = reader.prefix(&ks, b"z");
-        assert_eq!(empty.tables.len(), 0);
-        assert!(empty.next().unwrap().is_none());
-        drop(empty);
-        drop(reader);
-        drop(snapshot);
-        drop(pause);
-        engine.flush().unwrap();
-        // No cursor or borrowed source survives in the pooled buffers.
-        let mut reader = engine.reader();
-        let mut scan = reader.range(&ks, ..);
-        assert!(scan.next().unwrap().is_some());
-        drop(scan);
-        assert_eq!(reader.buffers.scan_tables.allocation(), allocation);
-    }
-
-    #[test]
-    fn snapshots_take_no_exclusive_lock_and_share_an_unchanged_table() {
-        let engine = Engine::in_memory(one_partition()).unwrap();
-        let ks = engine.ks();
-        let extra = engine.keyspace("extra").unwrap();
-        let write_locks = || engine.core.resources.write_locks.load(Ordering::Relaxed);
-        let active = |snapshot: &Snapshot| snapshot.view.tables[0].clone();
-
-        let before = write_locks();
-        let empty = engine.snapshot();
-        assert_eq!(write_locks(), before);
-        drop(empty);
-
-        ks.put(b"k1", b"v1").unwrap();
-        extra.put(b"e1", b"ev1").unwrap();
-
-        // Snapshots after a write take only the shared lock, also while
-        // another shared holder is present, and share the unchanged table.
-        let before = write_locks();
-        let snap1 = engine.snapshot();
-        let snap2 = engine.snapshot();
-        let held_read = engine.core.partition().state.read().unwrap();
-        let snap3 = engine.snapshot();
-        drop(held_read);
-        assert_eq!(write_locks(), before);
-        assert!(active(&snap1).same(&active(&snap2)));
-        assert!(active(&snap1).same(&active(&snap3)));
-        assert_eq!(snap2.reader().get(&ks, b"k1").unwrap(), Some(&b"v1"[..]));
-        assert_eq!(
-            snap3.reader().get(&extra, b"e1").unwrap(),
-            Some(&b"ev1"[..])
-        );
-
-        // Dropping a keyspace leaves the active table unchanged, so a shared
-        // view of it still observes the updated directory.
-        assert!(engine.drop_keyspace("extra").unwrap());
-        let snap_after_drop = engine.snapshot();
-        assert!(active(&snap1).same(&active(&snap_after_drop)));
-        assert_eq!(
-            snap1.reader().get(&extra, b"e1").unwrap(),
-            Some(&b"ev1"[..])
-        );
-        assert_eq!(
-            snap_after_drop
-                .reader()
-                .get(&extra, b"e1")
-                .unwrap_err()
-                .kind(),
-            ErrorKind::KeyspaceDropped
-        );
-        assert_eq!(
-            snap_after_drop.reader().get(&ks, b"k1").unwrap(),
-            Some(&b"v1"[..])
-        );
-
-        let snap4 = engine.snapshot();
-
-        // A write makes the next snapshot a new view, shared until the next.
-        ks.put(b"k2", b"v2").unwrap();
-        let before = write_locks();
-        let snap5 = engine.snapshot();
-        let snap6 = engine.snapshot();
-        assert_eq!(write_locks(), before);
-        assert!(!active(&snap4).same(&active(&snap5)));
-        assert!(active(&snap5).same(&active(&snap6)));
-        assert_eq!(snap4.reader().get(&ks, b"k2").unwrap(), None);
-        assert_eq!(snap5.reader().get(&ks, b"k2").unwrap(), Some(&b"v2"[..]));
-        assert_eq!(snap6.reader().get(&ks, b"k2").unwrap(), Some(&b"v2"[..]));
-    }
-
-    fn overlapping_runs(engine: &Engine) {
-        for value in [&b"1"[..], b"2", b"3"] {
-            engine.ks().put(b"a", value).unwrap();
-            engine.ks().put(b"z", value).unwrap();
-            engine.flush().unwrap();
-        }
-    }
-
-    #[test]
-    fn dropping_an_idle_engine_joins_the_worker_and_frees_the_core() {
-        let engine = Engine::in_memory(one_partition()).unwrap();
-        overlapping_runs(&engine);
-        engine.wait_for_compaction().unwrap();
-        // Engine, shared state, workers and this test.
-        let core = Arc::clone(&engine.core);
-        let workers = core.background_threads;
-        assert_eq!(Arc::strong_count(&core), 3 + workers);
-        drop(engine);
-        assert_eq!(Arc::strong_count(&core), 1);
-        let status = core.waves.status();
-        assert!(!status.running && status.panic.is_none());
-    }
-
-    #[test]
-    fn a_worker_that_cannot_start_fails_construction() {
-        worker::tests::FAIL_SPAWN.with(|fail| fail.set(true));
-        let refused = Engine::in_memory(Options {
-            background_threads: 2,
-            ..Options::default()
-        })
-        .map(drop);
-        let Err(error) = refused else {
-            panic!("{refused:?}");
-        };
-        assert_eq!(error.kind(), ErrorKind::Io);
-        let source = std::error::Error::source(&error).unwrap();
-        assert!(
-            source.to_string().contains("injected spawn failure"),
-            "{error}: {source}"
-        );
-        // The failure was injected once; the next engine starts its worker.
-        let engine = Engine::in_memory(Options::default()).unwrap();
-        assert!(engine.background_status().running);
-        engine.close().unwrap();
-    }
-
-    #[test]
-    fn pooled_readers_trim_large_decoding_and_result_buffers() {
-        let engine = Engine::in_memory(Options {
-            memtable_size: 4 << 20,
-            compression: Compression::Zstd,
-            ..one_partition()
-        })
-        .unwrap();
-        let ks = engine.ks();
-        // A >1 MiB compressible value produces a >1 MiB decoded block.
-        let big = vec![b'x'; (1 << 20) + 4096];
-        ks.put(b"big", &big).unwrap();
-        ks.put(b"small", b"tiny").unwrap();
-        engine.flush().unwrap();
-
-        {
-            let mut reader = engine.reader();
-            assert_eq!(reader.get(&ks, b"big").unwrap(), Some(big.as_slice()));
-            assert!(reader.counters().capacity > (1 << 20));
-            assert!(reader.value_buffer().1 > (1 << 20));
-
-            let got = reader.multi_get(&ks, &[b"big"]).unwrap();
-            assert_eq!(got[0], Some(big.as_slice()));
-            drop(got);
-            assert!(reader.buffers.multi.capacity() > (1 << 20));
-
-            let mut scan = reader.range(&ks, ..);
-            assert_eq!(scan.next().unwrap(), Some((&b"big"[..], big.as_slice())));
-            drop(scan);
-        }
-
-        // The returned buffers must have trimmed every >1 MiB allocation.
-        let mut reused = engine.reader();
-        assert_eq!(reused.counters().capacity, 0);
-        assert_eq!(reused.buffers.multi.capacity(), 0);
-        assert_eq!(reused.value_buffer().1, 0);
-
-        // Normal-sized buffers stay pooled across readers.
-        assert_eq!(reused.get(&ks, b"small").unwrap(), Some(&b"tiny"[..]));
-        let warm_cap = reused.counters().capacity;
-        assert!(warm_cap > 0);
-        drop(reused);
-        let reused_again = engine.reader();
-        assert_eq!(reused_again.counters().capacity, warm_cap);
-    }
-
-    #[test]
-    fn debug_format_engine_does_not_block_or_double_panic() {
-        let engine = Engine::in_memory(one_partition()).unwrap();
-        let _ks = engine.ks();
-        assert!(format!("{engine:?}").contains("test"));
-
-        let guard = engine.core.write_state();
-        assert!(format!("{engine:?}").contains("<locked>"));
-        drop(guard);
-
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = engine.core.write_state();
-            panic!("poison state lock");
-        }));
-        assert!(format!("{engine:?}").contains("<poisoned>"));
-    }
-
-    #[test]
-    fn concurrent_operations_obey_global_lock_order() {
-        let dir = std::env::temp_dir().join(format!(
-            "tessera-lock-order-{}-{:032x}",
-            std::process::id(),
-            checkpoint::new_run_id()
-        ));
-        let engine = Engine::open(
-            &dir,
-            Options {
-                background_threads: 2,
-                memtable_size: 4 << 10,
-                target_run_len: 4 << 10,
-                ..Options::default()
-            },
-        )
-        .unwrap();
-        let ks = engine.keyspace("main").unwrap();
-        for round in 0..4u32 {
-            let scratch = engine.keyspace(&format!("tmp-{round}")).unwrap();
-            scratch.put(b"s", b"v").unwrap();
-            for i in 0..3u32 {
-                ks.put(format!("r{round}-{i}").as_bytes(), &[round as u8; 128])
-                    .unwrap();
-                ks.put(b"hot", format!("v{round}-{i}").as_bytes()).unwrap();
-                engine.flush().unwrap();
-            }
-            ks.put(b"mem", format!("m{round}").as_bytes()).unwrap();
-
-            let flush_paused = Arc::new(Barrier::new(2));
-            let flush_release = Arc::new(Barrier::new(2));
-            let (fp, fr) = (Arc::clone(&flush_paused), Arc::clone(&flush_release));
-            *engine.core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
-                fp.wait();
-                fr.wait();
-            }));
-
-            let comp_paused = Arc::new(Barrier::new(2));
-            let comp_release = Arc::new(Barrier::new(2));
-            let (cp, cr) = (Arc::clone(&comp_paused), Arc::clone(&comp_release));
-            let comp_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            *engine.core.after_build.lock().unwrap() = Some(Arc::new(move || {
-                if !comp_fired.swap(true, Ordering::SeqCst) {
-                    cp.wait();
-                    cr.wait();
-                }
-            }));
-
-            // Hold both `flushing` and `compacting` before releasing writers,
-            // readers, scanners, snapshots, checkpoint and drop_keyspace together.
-            let go = Arc::new(Barrier::new(7));
-            std::thread::scope(|scope| {
-                let e = &engine;
-                let k = &ks;
-                let flusher = scope.spawn(move || {
-                    e.flush().unwrap();
-                });
-                let compactor = scope.spawn(move || {
-                    e.wait_for_compaction().unwrap();
-                });
-                flush_paused.wait();
-                comp_paused.wait();
-
-                let g = Arc::clone(&go);
-                let checkpointer = scope.spawn(move || {
-                    g.wait();
-                    e.checkpoint().unwrap();
-                });
-                let g = Arc::clone(&go);
-                let writer = scope.spawn(move || {
-                    g.wait();
-                    for i in 0..16u32 {
-                        let key = format!("w{round}-{i}");
-                        k.put(key.as_bytes(), b"written").unwrap();
-                    }
-                });
-                let g = Arc::clone(&go);
-                let getter = scope.spawn(move || {
-                    g.wait();
-                    let mut reader = e.reader();
-                    for i in 0..16u32 {
-                        let _ = reader.get(k, b"mem").unwrap();
-                        let _ = reader.get(k, b"hot").unwrap();
-                        let _ = reader
-                            .get(k, format!("r{round}-{}", i % 3).as_bytes())
-                            .unwrap();
-                    }
-                });
-                let g = Arc::clone(&go);
-                let scanner = scope.spawn(move || {
-                    g.wait();
-                    let mut reader = e.reader();
-                    for _ in 0..4 {
-                        let mut scan = reader.range(k, ..);
-                        while scan.next().unwrap().is_some() {}
-                    }
-                });
-                let g = Arc::clone(&go);
-                let snapshotter = scope.spawn(move || {
-                    g.wait();
-                    for _ in 0..4 {
-                        let snap = e.snapshot();
-                        let mut reader = snap.reader();
-                        assert!(reader.get(k, b"hot").unwrap().is_some());
-                    }
-                });
-                let g = Arc::clone(&go);
-                let dropper = scope.spawn(move || {
-                    g.wait();
-                    assert!(e.drop_keyspace(&format!("tmp-{round}")).unwrap());
-                });
-
-                go.wait();
-                flush_release.wait();
-                comp_release.wait();
-
-                flusher.join().unwrap();
-                compactor.join().unwrap();
-                checkpointer.join().unwrap();
-                writer.join().unwrap();
-                getter.join().unwrap();
-                scanner.join().unwrap();
-                snapshotter.join().unwrap();
-                dropper.join().unwrap();
-            });
-            *engine.core.after_build.lock().unwrap() = None;
-            assert_eq!(ks.get(b"w0-0").unwrap().as_deref(), Some(&b"written"[..]));
-        }
-        drop(ks);
-        engine.close().unwrap();
-        let reopened = Engine::open(&dir, one_partition()).unwrap();
-        assert!(
-            reopened
-                .keyspace("main")
-                .unwrap()
-                .get(b"hot")
-                .unwrap()
-                .is_some()
-        );
-        reopened.close().unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn reader_created_before_flush_sees_flushed_data_after_frozen_is_gone() {
-        let engine = Engine::in_memory(one_partition()).unwrap();
-        let ks = engine.keyspace("ks").unwrap();
-        ks.put(b"old", b"v0").unwrap();
-        engine.flush().unwrap();
-
-        // Warm the reader's directory cache before the second flush.
-        let mut reader = engine.reader();
-        assert_eq!(reader.get(&ks, b"old").unwrap(), Some(&b"v0"[..]));
-
-        ks.put(b"new", b"v1").unwrap();
-        let published = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let (p, r) = (Arc::clone(&published), Arc::clone(&release));
-        *engine.core.after_flush_publish.lock().unwrap() = Some(Arc::new(move || {
-            p.wait();
-            r.wait();
-        }));
-        std::thread::scope(|scope| {
-            let flusher = scope.spawn(|| engine.flush().unwrap());
-            published.wait();
-            // Frozen tables are already removed, and the flusher has released
-            // both locks; the pre-existing reader must refresh and see "new".
-            assert!(!engine.core.cohorts.has_frozen());
-            assert_eq!(reader.get(&ks, b"new").unwrap(), Some(&b"v1"[..]));
-            assert_eq!(reader.get(&ks, b"old").unwrap(), Some(&b"v0"[..]));
-            release.wait();
-            flusher.join().unwrap();
-        });
-    }
-
-    #[test]
-    fn concurrent_gets_across_flush_compaction_and_drop_keyspace() {
-        let engine = Engine::in_memory(one_partition()).unwrap();
-        let ks = engine.keyspace("live").unwrap();
-        let temp = engine.keyspace("dropme").unwrap();
-        for i in 0..32u32 {
-            let key = format!("k{i:02}");
-            ks.put(key.as_bytes(), b"v1").unwrap();
-            temp.put(key.as_bytes(), b"t1").unwrap();
-        }
-        engine.flush().unwrap();
-        for i in 0..32u32 {
-            let key = format!("k{i:02}");
-            ks.put(key.as_bytes(), b"v2").unwrap();
-        }
-
-        // Pre-warm readers so each holds a cached pre-flush directory.
-        let mut r1 = engine.reader();
-        let mut r2 = engine.reader();
-        assert_eq!(r1.get(&temp, b"k00").unwrap(), Some(&b"t1"[..]));
-        assert_eq!(r2.get(&temp, b"k00").unwrap(), Some(&b"t1"[..]));
-
-        // 1) Concurrent gets across flush publish.
-        let paused = Arc::new(Barrier::new(2));
-        let go = Arc::new(Barrier::new(3));
-        let (p, g) = (Arc::clone(&paused), Arc::clone(&go));
-        *engine.core.before_flush_build.lock().unwrap() = Some(Arc::new(move || {
-            p.wait();
-            g.wait();
-        }));
-        std::thread::scope(|scope| {
-            let flusher = scope.spawn(|| engine.flush().unwrap());
-            paused.wait();
-            let reader_thread = scope.spawn(|| {
-                go.wait();
-                for _ in 0..8 {
-                    for i in 0..32u32 {
-                        let key = format!("k{i:02}");
-                        assert_eq!(r1.get(&ks, key.as_bytes()).unwrap(), Some(&b"v2"[..]));
-                    }
-                }
-            });
-            go.wait();
-            flusher.join().unwrap();
-            reader_thread.join().unwrap();
-        });
-
-        // 2) Concurrent gets across compaction publish.
-        let paused = Arc::new(Barrier::new(2));
-        let go = Arc::new(Barrier::new(3));
-        let (p, g) = (Arc::clone(&paused), Arc::clone(&go));
-        let fired = Arc::new(AtomicBool::new(false));
-        *engine.core.after_build.lock().unwrap() = Some(Arc::new(move || {
-            if !fired.swap(true, Ordering::SeqCst) {
-                p.wait();
-                g.wait();
-            }
-        }));
-        std::thread::scope(|scope| {
-            let compactor = scope.spawn(|| {
-                ks.put(b"k00", b"v2").unwrap();
-                engine.flush().unwrap();
-                engine.wait_for_compaction().unwrap();
-            });
-            paused.wait();
-            let reader_thread = scope.spawn(|| {
-                go.wait();
-                for _ in 0..8 {
-                    for i in 0..32u32 {
-                        let key = format!("k{i:02}");
-                        assert_eq!(r1.get(&ks, key.as_bytes()).unwrap(), Some(&b"v2"[..]));
-                    }
-                }
-            });
-            go.wait();
-            compactor.join().unwrap();
-            reader_thread.join().unwrap();
-        });
-        *engine.core.after_build.lock().unwrap() = None;
-
-        // 3) Concurrent gets across drop_keyspace and immediate KeyspaceDropped.
-        let start = Arc::new(Barrier::new(2));
-        std::thread::scope(|scope| {
-            let reader_thread = scope.spawn(|| {
-                start.wait();
-                loop {
-                    match r2.get(&temp, b"k00") {
-                        Ok(Some(v)) => assert_eq!(v, b"t1"),
-                        Ok(None) => panic!("live key must not vanish before KeyspaceDropped"),
-                        Err(err) => {
-                            assert_eq!(err.kind(), ErrorKind::KeyspaceDropped);
-                            break;
-                        }
-                    }
-                }
-            });
-            start.wait();
-            assert!(engine.drop_keyspace("dropme").unwrap());
-            reader_thread.join().unwrap();
-        });
-        // A reader holding the pre-drop cache sees KeyspaceDropped immediately.
-        assert_eq!(
-            r1.get(&temp, b"k00").unwrap_err().kind(),
-            ErrorKind::KeyspaceDropped
-        );
-    }
-}
+mod tests;
 
 #[cfg(test)]
 #[path = "../tests/batch.rs"]
@@ -2055,9 +1009,6 @@ mod api_batch_tests;
 #[cfg(test)]
 #[path = "../tests/checkpoint.rs"]
 mod api_checkpoint_tests;
-#[cfg(test)]
-#[path = "../tests/compaction.rs"]
-mod api_compaction_tests;
 #[cfg(test)]
 #[path = "../tests/engine.rs"]
 mod api_engine_tests;
@@ -2067,6 +1018,9 @@ mod api_keyspaces_tests;
 #[cfg(test)]
 #[path = "../tests/memory.rs"]
 mod api_memory_tests;
+#[cfg(test)]
+#[path = "../tests/model.rs"]
+mod api_model_tests;
 #[cfg(test)]
 #[path = "../tests/snapshot.rs"]
 mod api_snapshot_tests;

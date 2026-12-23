@@ -14,11 +14,11 @@ use super::reader::{ReadWorkspace, Run, RunCursor};
 /// have records and strictly disjoint key ranges, in ascending key order: each
 /// run's smallest key sorts above the previous run's largest key.
 pub(crate) trait RunList: fmt::Debug + Sync {
-    fn run(&self, position: usize) -> &Run<Vec<u8>>;
+    fn run(&self, position: usize) -> &Run;
 }
 
 /// A lending cursor over a group of key-disjoint runs: the records of each run
-/// in turn, which is the group's internal order because no key appears in two
+/// in turn, which is the group's key order because no key appears in two
 /// of its runs.
 ///
 /// It holds one [`RunCursor`] and so one decoded block and one decompression
@@ -30,9 +30,8 @@ pub(crate) trait RunList: fmt::Debug + Sync {
 #[derive(Debug)]
 pub(super) struct GroupCursor<'a> {
     cursor: RunCursor<'a>,
-    /// The list holding the group's runs; `None` for a run given alone, as a
-    /// view.
-    runs: Option<&'a dyn RunList>,
+    /// The list holding the group's runs.
+    runs: &'a dyn RunList,
     /// The positions of the group's runs.
     members: Range<usize>,
     /// The position of the run being read.
@@ -44,18 +43,6 @@ pub(super) struct GroupCursor<'a> {
 }
 
 impl<'a> GroupCursor<'a> {
-    /// A group of the one run `cursor` reads, at `position`.
-    #[cfg(test)]
-    pub(super) fn one(cursor: RunCursor<'a>, position: usize) -> Self {
-        Self {
-            cursor,
-            runs: None,
-            members: position..position + 1,
-            current: position,
-            closed: false,
-        }
-    }
-
     /// A group of the runs of `runs` at `members`, which must not be empty,
     /// before its first record.
     pub(super) fn many(
@@ -63,10 +50,10 @@ impl<'a> GroupCursor<'a> {
         members: Range<usize>,
         workspace: &'a mut ReadWorkspace,
     ) -> Self {
-        let cursor = runs.run(members.start).view().cursor(workspace);
+        let cursor = runs.run(members.start).cursor(workspace);
         Self {
             cursor,
-            runs: Some(runs),
+            runs,
             current: members.start,
             members,
             closed: false,
@@ -76,14 +63,6 @@ impl<'a> GroupCursor<'a> {
     /// The position of the run being read.
     pub(super) fn position(&self) -> usize {
         self.current
-    }
-
-    /// Positions at the first record at or above `target`, without a bound.
-    #[cfg(test)]
-    pub(super) fn seek(&mut self, target: &[u8]) -> Result<(), CorruptRun> {
-        self.enter(target);
-        self.closed = false;
-        self.cursor.seek(target)
     }
 
     /// Positions at the first record at or above `target` and reads only
@@ -132,13 +111,10 @@ impl<'a> GroupCursor<'a> {
     /// one being read: the first whose largest key is at or above it, or the
     /// last if none is, which the seek then finishes.
     fn enter(&mut self, target: &[u8]) {
-        let Some(runs) = self.runs else {
-            return;
-        };
         let (mut low, mut high) = (self.members.start, self.members.end - 1);
         while low < high {
             let middle = low + (high - low) / 2;
-            if largest_key(runs.run(middle)) < target {
+            if largest_key(self.runs.run(middle)) < target {
                 low = middle + 1;
             } else {
                 high = middle;
@@ -146,7 +122,7 @@ impl<'a> GroupCursor<'a> {
         }
         if low != self.current {
             self.current = low;
-            self.cursor.continue_into(runs.run(low).view());
+            self.cursor.continue_into(self.runs.run(low).view());
         }
     }
 
@@ -155,22 +131,17 @@ impl<'a> GroupCursor<'a> {
     /// key is at or above the seek's target, so it lies above every key in
     /// bounds, as later runs do.
     fn excluded(&self, probe: Option<&PrefixProbe>) -> bool {
-        probe
-            .zip(self.runs)
-            .is_some_and(|(probe, runs)| runs.run(self.current).excludes_prefix(probe))
+        probe.is_some_and(|probe| self.runs.run(self.current).excludes_prefix(probe))
     }
 
     /// Opens the next run if it can hold a key in bounds. Returns whether it
     /// did.
     fn advance_run(&mut self) -> bool {
-        let Some(runs) = self.runs.filter(|_| !self.closed) else {
-            return false;
-        };
         let next = self.current + 1;
-        if next >= self.members.end {
+        if self.closed || next >= self.members.end {
             return false;
         }
-        let run = runs.run(next);
+        let run = self.runs.run(next);
         if !self.cursor.admits(smallest_key(run)) {
             return false;
         }
@@ -202,7 +173,7 @@ impl<'a> GroupCursor<'a> {
         self.fill_head()
     }
 
-    pub(super) fn head_key(&self) -> Option<(&[u8], u64)> {
+    pub(super) fn head_key(&self) -> Option<&[u8]> {
         self.cursor.head_key()
     }
 
@@ -230,11 +201,11 @@ impl<'a> GroupCursor<'a> {
 }
 
 /// Members of a list of several have records.
-fn largest_key<B: AsRef<[u8]>>(run: &Run<B>) -> &[u8] {
+fn largest_key(run: &Run) -> &[u8] {
     run.key_range().expect(GROUPED).max
 }
 
-fn smallest_key<B: AsRef<[u8]>>(run: &Run<B>) -> &[u8] {
+fn smallest_key(run: &Run) -> &[u8] {
     run.key_range().expect(GROUPED).min
 }
 
