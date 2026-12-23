@@ -178,28 +178,29 @@ the entire range and reports the same with a `full_` prefix.
 
 ## A/B comparisons
 
-`tools/bench/ab.py` runs two sides of a comparison as interleaved replicates
-and judges each metric by fixed rules. It never tunes or reruns on its own.
+Run six interleaved rounds on macOS. Pass two or three checkouts or
+revisions. Use `--control` in place of a third version to repeat the base
+in every round. A difference must then clear both base samples, and the
+two base samples must agree. Comparing a checkout to itself with identical
+settings reports the noise floor. For example
 
 ```sh
-TESSERA_BENCH_SCALE=32 tools/bench/ab.py dev my-branch -- --case load,reads --dataset C --engine tessera
-tools/bench/ab.py dev dev --variant-env TESSERA_BENCH_COMPRESSION=fast-decode -- --dataset C --engine tessera
-tools/bench/ab.py --report target/ab/<timestamp>
+TESSERA_BENCH_SCALE=128 tools/bench/ab.py dev . --control -- --case load,reads --dataset C
+tools/bench/ab.py dev dev --variant-env TESSERA_BENCH_COMPRESSION=fast-decode -- --dataset C
+tools/bench/ab.py --report "$RESULTS"
 ```
 
-A side is a commit-ish, checked out as a detached worktree under `target/ab/`
-and removed at the end, or the path of an existing checkout. Equal commits
-share one worktree, so `BASE` may equal `VARIANT`: that gives a noise floor,
-or with `--base-env` and `--variant-env` a comparison of settings on one
-commit. A worktree whose `run.sh` lacks `TESSERA_BENCH_OUT` gets this
-checkout's `run.sh`. Arguments after `--` go to every `run.sh` call, and
-variables already set, such as `TESSERA_BENCH_SCALE`, reach both sides.
+Revisions get temporary detached worktrees. Each side must support
+`TESSERA_BENCH_OUT`. All sides inherit the environment and arguments
+after `--`. Use `--base-env`, `--variant-env` or `--third-env` to vary settings.
+Set `--reps N` before `--` for N rounds. Pairs alternate order. Triples
+use all six orders in turn. Each run uses `caffeinate -i`. Failures, sleep
+or wake events exclude a whole round, and a change of power source or
+low-power mode invalidates the session. Check the exit status and exclusions.
 
-`--reps N` (default 3) runs N pairs, alternating which side goes first
-(ABBA...), each under `caffeinate -i` in its own `TESSERA_BENCH_OUT`. A run
-that fails, or that overlaps a sleep or wake entry in `pmset -g log`, is
-excluded. Each numeric `(dataset, engine, case, metric)` row gets a class
-from its name (the `CLASSES` table at the top of the script) and a verdict:
+Each metric contributes one median per side per complete round. For a
+timing verdict insist on six such rounds. Work and size need at least two.
+Always inspect the ranges, generation time and any noisy rows.
 
 | class | difference that counts |
 |---|---|
@@ -208,14 +209,13 @@ from its name (the `CLASSES` table at the top of the script) and a verdict:
 | settled heap / stored bytes / peak heap | the same, ≥ 2% / ≥ 1% / ≥ 10% |
 
 Rates are higher-is-better; everything else is lower-is-better. A verdict is
-`better`, `worse` or `same`, marked `noisy` when either side's CoV exceeds
-5%. Metrics outside every class, such as counts, RSS and footprint, are
-listed with their medians and no verdict. A side left with fewer than two
-runs gets `too few runs`.
+`better`, `worse`, `no signal` or `too few runs`. A CoV above 5% is
+marked noisy. Maxima, longest stalls and setup times are shown without
+a verdict. Investigate suspected tail changes in a separate longer run.
 
 Results go to `target/ab/<timestamp>/`: each run's directory and log,
 `meta.json` (command, commits, env sets, run windows and exclusions),
-`ab.csv` (one row per metric: medians, ranges, CoVs, delta, class, verdict)
+`ab.csv` (one row per metric and pair with medians, ranges, CoVs, delta, class, verdict)
 and `ab.md`, the table with differences first. `--report DIR` rebuilds
 `ab.csv` and `ab.md` from a copied directory.
 

@@ -180,19 +180,12 @@ Use two complementary tools before merging performance-sensitive changes:
      --features diagnostics --example counters -- --scale 4 A B
    ```
    See [tools/README.md](../tools/README.md) for all scenarios and audit flags.
-2. **Interleaved A/B comparison (macOS host):** `tools/bench/ab.py` compares
-   two commits (or one commit with different env settings) in alternating
-   `ABBA...` replicates under `caffeinate -i`, excluding runs overlapped by
-   system sleep, and reports changes using the [metric thresholds](../tools/bench/README.md). Smoke-test new paths first with
-   `TESSERA_BENCH_SCALE=32`:
-   ```sh
-   TESSERA_BENCH_SCALE=32 tools/bench/ab.py dev my-branch -- --case load,reads --dataset C --engine tessera
-   tools/bench/ab.py dev dev --variant-env TESSERA_BENCH_COMPRESSION=fast-decode -- --dataset C --engine tessera
-   ```
-   Results (`ab.csv`, `ab.md`, `meta.json`) write to `target/ab/<timestamp>/`.
-   For RocksDB comparisons (`just bench`) and Homebrew/RocksDB prerequisites,
-   see [tools/bench/README.md](../tools/bench/README.md). Keep `environment.txt`
-   and raw bench outputs out of commits.
+2. **Timings on macOS**. Run
+   `TESSERA_BENCH_SCALE=128 tools/bench/ab.py dev . --control -- --case load,reads --dataset C`.
+   See the [comparison guide](../tools/bench/README.md#ab-comparisons)
+   for six-round ordering, exclusions and how to interpret the ranges.
+   Keep environment files and raw output out of commits. For the command
+   above both sides use Tessera. [RocksDB](../tools/bench/README.md) is optional.
 
 ## Commits
 

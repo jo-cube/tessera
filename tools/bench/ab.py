@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Interleaved A/B runs of tools/bench/run.sh, judged by fixed rules.
 
-  ab.py BASE VARIANT [--reps N] [--base-env K=V ...] [--variant-env K=V ...] -- ARGS
+  ab.py BASE VARIANT [THIRD | --control] [--reps N] [--base-env K=V ...] [--variant-env K=V ...] -- ARGS
   ab.py --report DIR
 
 A side is a commit-ish, checked out as a detached worktree under target/ab/
@@ -11,6 +11,7 @@ only (3.9+). See tools/bench/README.md.
 import argparse
 import csv
 import datetime
+import itertools
 import json
 import math
 import os
@@ -42,6 +43,10 @@ SLEEP_EVENTS = {'Sleep', 'Wake', 'DarkWake'}
 
 def classify(metric):
     """Returns (class, threshold %) for a metric name, or (None, None)."""
+    if (re.search(r'(^|_)(max|longest)(_|$)', metric)
+            or metric.startswith(('generate_', 'prepare_', 'baseline_'))
+            or metric in ('cache_probes', 'steady_target_ops_s')):
+        return None, None
     for name, pattern, threshold in CLASSES:
         if re.search(pattern, metric):
             return name, threshold
@@ -81,28 +86,45 @@ def judge(metric, base, variant):
     if cls is None:
         row['verdict'] = ''
         return row
-    if len(base) < 2 or len(variant) < 2:
+    if min(len(base), len(variant)) < (6 if cls in COV_RULE else 2):
         row['verdict'] = 'too few runs'
         return row
     mb, mv, delta = row['base_median'], row['variant_median'], abs(row['delta_pct'])
     apart = not min(base) <= mv <= max(base) and not min(variant) <= mb <= max(variant)
     large = delta >= threshold and delta > COV_RULE.get(cls, 0.0) * largest_cov
     if not (apart and large):
-        row['verdict'] = 'same'
+        row['verdict'] = 'no signal'
     else:
         row['verdict'] = 'better' if (mv > mb) == higher_is_better(cls) else 'worse'
     return row
 
 
-def collect(runs):
-    """Groups numeric values by (dataset, engine, case, metric) and side,
-    skipping flagged or failed runs."""
+def orders(sides, rounds):
+    a, b, *third = sides
+    cycle = [(a, b), (b, a)]
+    if third:
+        c, = third
+        cycle = [(a, b, c), (c, b, a), (b, c, a), (a, c, b), (c, a, b), (b, a, c)]
+    for i in range(rounds):
+        yield cycle[i % len(cycle)]
+
+
+def collect(runs, sides=('base', 'variant')):
+    """Each complete round contributes at most one observation per side."""
     values = {}
-    for run in runs:
-        if run['excluded']:
+    for i in range(0, len(runs), len(sides)):
+        group = runs[i:i + len(sides)]
+        if {run['side'] for run in group} != set(sides) or any(r['excluded'] for r in group):
             continue
-        for key, value in run['rows']:
-            values.setdefault(key, {'base': [], 'variant': []})[run['side']].append(value)
+        samples = {}
+        for run in group:
+            for key, value in run['rows']:
+                samples.setdefault(key, {}).setdefault(run['side'], []).append(value)
+        for key, cells in samples.items():
+            if len(cells) == len(sides):
+                pairs = values.setdefault(key, {side: [] for side in sides})
+                for side, sample in cells.items():
+                    pairs[side].append(statistics.median(sample))
     return values
 
 
@@ -111,8 +133,8 @@ def read_results(path):
     with open(path, newline='') as f:
         for r in csv.DictReader(f):
             try:
-                value = float(r['value'])
-            except (TypeError, ValueError):
+                value = int(r['value']) if r['value'].isdecimal() else float(r['value'])
+            except (AttributeError, ValueError):
                 continue
             if math.isfinite(value):
                 rows.append(((r['dataset'], r['engine'], r['case'], r['metric']), value))
@@ -157,35 +179,42 @@ def fmt(x):
 
 def results_table(meta, runs):
     """Judges every metric and returns (rows, markdown)."""
+    sides = [s for s in ('base', 'variant', 'third') if s in meta]
     rows = []
-    for key, sides in sorted(collect(runs).items()):
-        if sides['base'] and sides['variant']:
+    for key, samples in sorted(collect(runs, sides).items()):
+        for a, b in itertools.combinations(sides, 2):
+            if meta.get('control') and a == 'variant':
+                continue
+            row = judge(key[3], samples[a], samples[b])
+            if row['class'] and all(meta[a].get(k) == meta[b].get(k) for k in ('root', 'commit', 'env')):
+                row['verdict'] = 'control'
+            if meta.get('control') and b == 'variant' and row['verdict'] in ('better', 'worse'):
+                repeat = judge(key[3], samples['third'], samples[b])
+                noise = judge(key[3], samples[a], samples['third'])
+                if repeat['verdict'] != row['verdict'] or noise['verdict'] != 'no signal':
+                    row['verdict'] = 'no signal'
             rows.append(dict(zip(('dataset', 'engine', 'case', 'metric'), key),
-                             **judge(key[3], sides['base'], sides['variant'])))
-    order = {'worse': 0, 'better': 1, 'too few runs': 2, 'same': 3, '': 4}
-    rows.sort(key=lambda r: (order[r['verdict']], -abs(r['delta_pct']) if r['verdict'] != 'same'
-                             else 0))
-    counts = {v: sum(r['verdict'] == v for r in rows) for v in ('better', 'worse', 'same')}
-    unclassified = sum(not r['class'] for r in rows)
+                             comparison=f'{a}/{b}', **row))
+    rows.sort(key=lambda r: (r['verdict'] not in ('better', 'worse'), -abs(r['delta_pct'])))
+    counts = {v: sum(r['verdict'] == v for r in rows)
+              for v in ('better', 'worse', 'no signal', 'too few runs', 'control')}
     noisy = sum(r['noisy'] and bool(r['class']) for r in rows)
-    lines = [f"# A/B: {meta['base']['label']} vs {meta['variant']['label']}", '',
-             f"Command: `{meta['command']}`", '']
-    for side in ('base', 'variant'):
+    lines = ['# Benchmark comparison', '', f"`{meta['command']}`", '']
+    for side in sides:
         m = meta[side]
         env = ' '.join(f'{k}={v}' for k, v in sorted(m['env'].items())) or '(none)'
         lines.append(f"- {side}: `{m['label']}` = `{m['commit']}`, env {env}")
     lines += ['', '| # | side | dir | excluded |', '|---|---|---|---|']
     for i, run in enumerate(runs, 1):
         lines.append(f"| {i} | {run['side']} | {run['dir']} | {run['excluded'] or ''} |")
-    lines += ['', f"Verdicts: {counts['better']} better, {counts['worse']} worse, "
-              f"{counts['same']} same; {noisy} noisy; {unclassified} unclassified.", '',
-              '| dataset | engine | case | metric | class | base median [range] | '
-              'variant median [range] | delta % | max CoV % | verdict |',
-              '|---|---|---|---|---|---|---|---|---|---|']
+    lines += ['', ', '.join(f'{n} {v}' for v, n in counts.items()) + f', {noisy} noisy.', '',
+              '| comparison | dataset | engine | case | metric | class | first median [range] | '
+              'second median [range] | delta % | max CoV % | verdict |',
+              '|---|---|---|---|---|---|---|---|---|---|---|']
     for r in rows:
         verdict = r['verdict'] + (' (noisy)' if r['noisy'] and r['class'] else '')
         lines.append(
-            f"| {r['dataset']} | {r['engine']} | {r['case']} | {r['metric']} | {r['class']} "
+            f"| {r['comparison']} | {r['dataset']} | {r['engine']} | {r['case']} | {r['metric']} | {r['class']} "
             f"| {fmt(r['base_median'])} [{fmt(min(r['base']))}–{fmt(max(r['base']))}] "
             f"| {fmt(r['variant_median'])} [{fmt(min(r['variant']))}–{fmt(max(r['variant']))}] "
             f"| {r['delta_pct']:+.1f} | {max(r['base_cov'], r['variant_cov']):.1f} | {verdict} |")
@@ -196,8 +225,10 @@ def write_outputs(out, meta, runs):
     for run in runs:
         results = out / run['dir'] / 'results.csv'
         run['rows'] = read_results(results) if results.exists() else []
+        if not run['rows'] and not run['excluded']:
+            run['excluded'] = 'missing results'
     rows, markdown = results_table(meta, runs)
-    fields = ['dataset', 'engine', 'case', 'metric', 'class', 'base_n', 'base_median',
+    fields = ['comparison', 'dataset', 'engine', 'case', 'metric', 'class', 'base_n', 'base_median',
               'base_min', 'base_max', 'base_cov', 'variant_n', 'variant_median', 'variant_min',
               'variant_max', 'variant_cov', 'delta_pct', 'verdict', 'noisy']
     with open(out / 'ab.csv', 'w', newline='') as f:
@@ -229,9 +260,15 @@ def prepare(spec, out, name, made):
     made.append((root, commit))
     script = root / 'tools/bench/run.sh'
     if 'TESSERA_BENCH_OUT' not in script.read_text():
-        # Older commits name their output by date; use this checkout's script.
-        script.write_text((ROOT / 'tools/bench/run.sh').read_text())
+        sys.exit(f'{spec} lacks TESSERA_BENCH_OUT support')
     return root, commit
+
+
+def power():
+    source = subprocess.check_output(['pmset', '-g', 'ps'], text=True).splitlines()[0]
+    settings = subprocess.check_output(['pmset', '-g'], text=True)
+    low = next((v.split()[-1] for v in settings.splitlines() if 'lowpowermode' in v), None)
+    return source, low
 
 
 def run_all(args):
@@ -244,15 +281,21 @@ def run_all(args):
     command = ' '.join([*inherited, command])
     made = []
     meta = {'command': command, 'run_args': args.run_args, 'runs': []}
+    sides = ['base', 'variant']
+    meta['control'] = args.control
+    if args.third or args.control:
+        sides.append('third')
     try:
-        for side, spec, env in (('base', args.base, args.base_env),
-                                ('variant', args.variant, args.variant_env)):
+        for side in sides:
+            if side == 'third' and args.control:
+                meta[side] = meta['base']
+                continue
+            spec = getattr(args, side)
             root, commit = prepare(spec, out, side, made)
             meta[side] = {'label': spec, 'commit': commit, 'root': str(root),
-                          'env': parse_env(env)}
-        order = []
-        for pair in range(args.reps):
-            order += ['base', 'variant'] if pair % 2 == 0 else ['variant', 'base']
+                          'env': parse_env(getattr(args, side + '_env'))}
+        order = list(itertools.chain.from_iterable(orders(sides, args.reps)))
+        meta['power'] = [power()]
         for i, side in enumerate(order, 1):
             name = f'run{i:02d}-{side}'
             env = dict(os.environ, **meta[side]['env'], TESSERA_BENCH_OUT=str(out / name))
@@ -263,19 +306,29 @@ def run_all(args):
                 status = subprocess.run(['caffeinate', '-i', str(script), *args.run_args],
                                         env=env, stdout=log, stderr=subprocess.STDOUT).returncode
             end = datetime.datetime.now().astimezone()
-            pm = subprocess.run(['pmset', '-g', 'log'], capture_output=True, text=True).stdout
-            events = sleep_events(pm, start, end)
-            excluded = f'exit {status}' if status else '; '.join(events)
-            if excluded:
-                print(f'[ab] run {i} excluded: {excluded}', file=sys.stderr)
             meta['runs'].append({'side': side, 'dir': name, 'start': start.isoformat(),
-                                 'end': end.isoformat(), 'excluded': excluded})
+                                 'end': end.isoformat(), 'excluded': f'exit {status}' if status else ''})
+            meta['power'].append(power())
+            if status or meta['power'][-1] != meta['power'][0]:
+                break
+        log = subprocess.check_output(['pmset', '-g', 'log'], text=True)
+        for run in meta['runs']:
+            events = sleep_events(log, datetime.datetime.fromisoformat(run['start']),
+                                  datetime.datetime.fromisoformat(run['end']))
+            if meta['power'][-1] != meta['power'][0]:
+                run['excluded'] = 'power state changed'
+            elif events:
+                run['excluded'] = '; '.join(events)
     finally:
+        (out / 'meta.json').write_text(json.dumps(meta, indent=1) + '\n')
         for root, _ in made:
             git('worktree', 'remove', '--force', str(root))
-        (out / 'meta.json').write_text(json.dumps(meta, indent=1) + '\n')
     print(write_outputs(out, meta, meta['runs']))
+    if not collect(meta['runs'], sides):
+        sys.exit(f'no comparable measurements, see {out}/ab.md')
     print(f'[ab] results in {out}', file=sys.stderr)
+    if any(run['excluded'] for run in meta['runs']):
+        sys.exit('incomplete comparison, see ab.md')
 
 
 def main():
@@ -291,11 +344,16 @@ def main():
     p = argparse.ArgumentParser(usage=__doc__)
     p.add_argument('base')
     p.add_argument('variant')
-    p.add_argument('--reps', type=int, default=3)
+    p.add_argument('third', nargs='?')
+    p.add_argument('--control', action='store_true', help='repeat the base in every round')
+    p.add_argument('--third-env', action='append', default=[])
+    p.add_argument('--reps', type=int, default=6)
     p.add_argument('--base-env', action='append', default=[])
     p.add_argument('--variant-env', action='append', default=[])
     args = p.parse_args(argv[:split])
     args.run_args = argv[split + 1:]
+    if args.control and args.third or args.third_env and not args.third:
+        p.error('choose a third version with optional --third-env, or --control')
     if args.reps < 1:
         sys.exit('--reps must be at least 1')
     run_all(args)
