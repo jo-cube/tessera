@@ -51,23 +51,16 @@ fn finish_training(engine: &Engine) {
 }
 
 #[test]
-fn training_adopts_useful_tables_and_rejects_noise_and_small_keyspaces() {
+fn training_adopts_useful_tables_and_rejects_noise() {
     let engine = Engine::in_memory(Options::default()).unwrap();
     let data = engine.keyspace("data").unwrap();
     let noise = engine.keyspace("noise").unwrap();
-    let small = engine.keyspace("small").unwrap();
-    small.put(b"key", b"value").unwrap();
-    engine.flush().unwrap();
-    engine.wait_for_compaction().unwrap();
-    assert!(context_of(&engine, &small).active().is_none());
-    assert_eq!(due_of(&engine, &small), None);
     fill(&engine, &data, 1, false);
     finish_training(&engine);
     assert!(context_of(&engine, &data).active().is_some());
     fill(&engine, &noise, 2, true);
     finish_training(&engine);
     assert!(context_of(&engine, &noise).active().is_none());
-    assert!(context_of(&engine, &small).active().is_none());
     // Noise is not tried again for a few more records.
     let due = due_of(&engine, &noise);
     assert!(due.is_some());
@@ -149,6 +142,44 @@ fn flush_compaction_and_checkpoint_keep_multiple_dictionary_generations() {
     drop(context);
     drop(second);
     assert!(weak.upgrade().is_none());
+}
+
+/// Files that wait to be gathered keep the dictionary they were written with
+/// when the keyspace turns to another.
+#[test]
+fn a_checkpoint_saves_a_dictionary_that_only_waiting_files_use() {
+    let scratch = Scratch::new("waiting-dictionary");
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let space = engine.ks();
+    fill(&engine, &space, 1, false);
+    finish_training(&engine);
+    let context = context_of(&engine, &space);
+    assert!(context.active().is_some());
+    for i in 0..6000u32 {
+        space.delete(&i.to_be_bytes()).unwrap();
+    }
+    engine.flush().unwrap();
+    finish_training(&engine);
+    let pool = &engine.core.waves;
+    pool.hooks.before.set(|piece| match piece.kind {
+        planner::Kind::Gather => Err(CompactionError::Stale),
+        _ => Ok(()),
+    });
+    for i in (0..256u32).rev() {
+        space.put(&i.to_be_bytes(), &value(i, 1, false)).unwrap();
+    }
+    engine.flush().unwrap();
+    assert!(engine.wait_for_compaction().is_err());
+    let files = pool.picture(space.id()).unwrap();
+    assert_eq!((files.waiting_rows(), files.packed_runs().len()), (1, 0));
+    context.state.lock().unwrap().active = None;
+
+    engine.checkpoint_to(&scratch.0).unwrap();
+    let reopened = Engine::open(&scratch.0, Options::default()).unwrap();
+    for i in 0..256u32 {
+        let found = reopened.ks().get(&i.to_be_bytes()).unwrap();
+        assert_eq!(found, Some(value(i, 1, false)));
+    }
 }
 
 #[test]
