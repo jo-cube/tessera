@@ -485,7 +485,12 @@ impl State {
         .min()
     }
 
-    fn refresh_stale(&mut self, id: u32) {
+    fn refresh_stale(&mut self, core: &Core, id: u32) {
+        // Recovered files keep their decoders. A raw builder can never
+        // bring them into agreement with an active dictionary.
+        if core.encoding.codec != Codec::Zstd {
+            return;
+        }
         let Some(space) = self.spaces.get(&id) else {
             return;
         };
@@ -1130,7 +1135,7 @@ impl Pool {
         }
         s.planner.set_hold_gather(id, again);
         if changed {
-            s.refresh_stale(id);
+            s.refresh_stale(core, id);
         }
         s.schedule_tidy(id);
         self.changed(&mut s);
@@ -1234,7 +1239,7 @@ impl Pool {
                 // Only the last piece exposes the stripe. An earlier piece
                 // may have used a different dictionary even if this one did not.
                 if dict_raced || piece.of > 1 {
-                    s.refresh_stale(id);
+                    s.refresh_stale(core, id);
                 }
             }
             s.schedule_tidy(id);

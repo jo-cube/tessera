@@ -526,3 +526,29 @@ fn dictionary_retrains_on_drift_in_waves() {
     assert_ne!(first.id, context.active().unwrap().id);
     engine.close().unwrap();
 }
+
+#[test]
+fn uncompressed_writes_do_not_schedule_dictionary_refreshes() {
+    let scratch = Scratch::new("uncompressed-dictionary");
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    fill(&engine, &engine.ks(), 1, false);
+    finish_training(&engine);
+    assert!(context_of(&engine, &engine.ks()).active().is_some());
+    engine.checkpoint_to(&scratch.0).unwrap();
+    drop(engine);
+
+    let options = Options {
+        compression: Compression::Uncompressed,
+        ..Options::default()
+    };
+    let reopened = Engine::open(&scratch.0, options).unwrap();
+    reopened.ks().put(b"z", b"raw").unwrap();
+    reopened.flush().unwrap();
+    finish_training(&reopened);
+    assert_eq!(reopened.core.waves.status().compactions, 0);
+    assert_eq!(
+        reopened.ks().get(&0u32.to_be_bytes()).unwrap().unwrap(),
+        value(0, 1, false)
+    );
+    assert_eq!(reopened.ks().get(b"z").unwrap().unwrap(), b"raw");
+}

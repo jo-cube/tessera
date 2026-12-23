@@ -193,7 +193,7 @@ impl Pool {
             s.planner.set_hold_gather(id, true);
         }
         for id in refresh {
-            s.refresh_stale(id);
+            s.refresh_stale(core, id);
             s.schedule_tidy(id);
         }
         self.changed(&mut s);

@@ -129,7 +129,7 @@ impl Pool {
         }
         for id in state.spaces.keys().copied().collect::<Vec<_>>() {
             state.planner.restart(id);
-            state.refresh_stale(id);
+            state.refresh_stale(core, id);
         }
         drop(state);
         drop(shared);
