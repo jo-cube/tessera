@@ -327,6 +327,7 @@ impl<'d> Flush<'d> {
         let mut tail = count % AHEAD;
 
         self.raw.clear();
+        self.compressed_raw = 0;
         self.short_pages = self.encoder.codec() == Codec::Zstd;
         // Limit the bytes pinned by a reference to one surviving page.
         let backing = if pool.ledger().writer_limits().0 == usize::MAX {
@@ -435,6 +436,10 @@ impl<'d> Flush<'d> {
         }
         if !ends.is_empty() {
             sources.push(self.source(pool, data, ends));
+        }
+        // The allowance for a large frame ends with this slice.
+        if self.compressed.capacity() > 2 * TARGET {
+            self.compressed = Vec::new();
         }
         if !keys.is_empty() {
             out.push(keys.finish(pool, sources));
@@ -817,4 +822,28 @@ impl Decoder {
         }
         Ok(&self.raw[..self.raw_len])
     }
+}
+
+#[cfg(test)]
+#[test]
+fn flush_releases_large_frame_scratch_with_the_charge() {
+    let pool = ChunkPool::new(0);
+    let mut flush = Flush::new(Codec::Zstd, None);
+    let value = vec![42; 16 * TARGET];
+    let row = Record {
+        key: b"k",
+        seq: 1,
+        value: Value::Bytes(&value),
+    };
+    let mut files = Vec::new();
+    flush
+        .flush_streams(
+            &pool,
+            crate::PrefixFilter::None,
+            std::iter::once(row),
+            &mut files,
+        )
+        .unwrap();
+    assert_eq!(pool.ledger().held(Account::BuildWorkspace), 0);
+    assert!(flush.compressed.capacity() <= 2 * TARGET);
 }
