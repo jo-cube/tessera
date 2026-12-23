@@ -255,7 +255,7 @@ impl Encoder {
             n if n >= u32::from(INLINE_HIGH) => WIDE,
             n => n as u16,
         };
-        let short = m.addr <= u16::MAX as u32 && m.bytes() != 0;
+        let short = m.addr <= u16::MAX as u32;
         let tag = (shared.min(31) as u16)
             | ((suffix.len().min(31) as u16) << 5)
             | (len << 10)

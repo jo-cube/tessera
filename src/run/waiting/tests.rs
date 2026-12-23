@@ -1001,20 +1001,18 @@ fn fresh_waiting_cost_matches_run_charges_even_without_value_pages() {
         cost
     };
     let n = keys.len() as u64;
+    let wide = reserve(Codec::None, Value::Bytes(b"word"));
+    assert!((7 * n..16 * n).contains(&wide));
+    // Empty values and deletions use the same short address as a low word.
     let empty = reserve(Codec::None, Value::Bytes(&[]));
-    assert!((7 * n..16 * n).contains(&empty));
     assert_eq!(reserve(Codec::None, Value::Tombstone), empty);
-    assert_eq!(reserve(Codec::None, Value::Bytes(b"word")), empty);
-    // Short inline addresses retain exactly two fewer bytes per key.
-    assert_eq!(
-        reserve(Codec::None, Value::Bytes(&[1, 2, 0, 0])) + 2 * n,
-        empty
-    );
+    assert_eq!(reserve(Codec::None, Value::Bytes(&[1, 2, 0, 0])), empty);
+    assert_eq!(empty + 2 * n, wide);
     let value = Value::Bytes(&[7; 1024]);
     let raw = reserve(Codec::None, value);
-    assert!(raw >= 1024 * n + empty);
+    assert!(raw >= 1024 * n + wide);
     let compressed = reserve(Codec::Zstd, value);
-    assert!(compressed > empty && compressed < raw);
+    assert!(compressed > wide && compressed < raw);
 }
 
 #[test]

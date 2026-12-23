@@ -504,6 +504,34 @@ mod tests {
     }
 
     #[test]
+    fn empty_values_and_deletes_accept_both_address_widths() {
+        let pool = ChunkPool::new(0);
+        for len in [0, DELETE] {
+            let mut keys = Encoder::new(1, crate::PrefixFilter::None);
+            keys.push(
+                b"k",
+                Meta {
+                    len,
+                    ..Meta::default()
+                },
+            )
+            .unwrap();
+            let mut stream = keys.finish(&pool, vec![]);
+            assert_eq!(stream.data.len(), 5);
+            assert!(restore(&pool, stream.clone(), 0).is_some());
+
+            // The wide form stores the same zero address in four bytes.
+            let keys = Arc::get_mut(&mut stream).unwrap();
+            let mut data = keys.data.to_vec();
+            data[1] &= 0x7f;
+            data.splice(2..2, [0, 0]);
+            keys.index[0].crc = crc32fast::hash(&data);
+            keys.data = data.into();
+            assert!(restore(&pool, stream, 0).is_some());
+        }
+    }
+
+    #[test]
     fn a_loose_page_must_begin_where_pooling_will_copy_it() {
         let pool = ChunkPool::new(0);
         for padding in [0, 1] {
