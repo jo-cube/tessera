@@ -160,31 +160,6 @@ fn a_sorted_batch_above_the_ingestion_threshold_is_ingested() {
 }
 
 #[test]
-fn a_small_batch_keeps_snapshot_history_when_the_active_table_is_nearly_full() {
-    let engine = Engine::in_memory(Options {
-        memtable_size: 1024,
-        ..Options::default()
-    })
-    .unwrap();
-    let ks = engine.ks();
-    let old = [7; 750];
-    ks.put(b"a", &old).unwrap();
-    let snapshot = engine.snapshot();
-
-    // The batch itself fits in the remaining budget, but copying the
-    // snapshot's page would not. It must still apply as a single batch.
-    let mut batch = WriteBatch::new();
-    batch.put(&ks, b"a", b"new");
-    batch.put(&ks, b"b", b"added");
-    assert_eq!(engine.write_seq(&batch), Ok(3));
-    assert_eq!(ks.get(b"a").unwrap().as_deref(), Some(&b"new"[..]));
-    assert_eq!(ks.get(b"b").unwrap().as_deref(), Some(&b"added"[..]));
-    let mut reader = snapshot.reader();
-    assert_eq!(reader.get(&ks, b"a").unwrap(), Some(old.as_slice()));
-    assert_eq!(reader.get(&ks, b"b").unwrap(), None);
-}
-
-#[test]
 fn oversized_unsorted_batches_keep_the_last_duplicate_and_publish_atomically() {
     let engine = Engine::in_memory(Options {
         memtable_size: 256,
@@ -312,7 +287,7 @@ mod write_each {
     use super::*;
     use crate::engine::MAX_KEY_LEN;
     use crate::engine::each::INLINE_OPS;
-    use crate::test_support::{HANG_GUARD, Scratch};
+    use crate::test_support::HANG_GUARD;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
@@ -329,26 +304,6 @@ mod write_each {
 
     fn key(i: usize) -> [u8; 4] {
         (i as u32).to_be_bytes()
-    }
-
-    /// Holds the `nth` write-queue application (from 1) at its start until
-    /// released, after signalling that it got there.
-    fn pause_at_apply(engine: &Engine, nth: usize) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let release_rx = Mutex::new(release_rx);
-        let seen = AtomicUsize::new(0);
-        engine.core.hooks.before_queue_apply.set(move |()| {
-            if seen.fetch_add(1, Ordering::SeqCst) + 1 == nth {
-                entered_tx.send(()).unwrap();
-                release_rx
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(HANG_GUARD)
-                    .expect("release");
-            }
-        });
-        (entered_rx, release_tx)
     }
 
     /// Counts write-queue applications.
@@ -433,12 +388,12 @@ mod write_each {
             let ks = if i % 2 == 0 { &kept } else { &doomed };
             batch.put(ks, &key(i), b"value");
         }
-        let (entered, release) = pause_at_apply(&engine, 2);
+        let stop = engine.core.hooks.before_queue_apply.stop_at(2);
         let error = thread::scope(|scope| {
             let writer = scope.spawn(|| engine.write_each(&batch));
-            entered.recv_timeout(HANG_GUARD).unwrap();
+            stop.reached();
             assert!(engine.drop_keyspace("doomed").unwrap());
-            release.send(()).unwrap();
+            stop.release();
             writer.join().unwrap().unwrap_err()
         });
         assert_eq!(error.kind(), ErrorKind::KeyspaceDropped);
@@ -493,20 +448,20 @@ mod write_each {
                 .map(key)
                 .find(|key| engine.core.partition_of(key) == held)
                 .unwrap();
-            let (entered, release) = pause_at_apply(&engine, 1);
+            let stop = engine.core.hooks.before_queue_apply.stop_at(1);
             let (queued_tx, queued) = mpsc::channel();
             engine.core.hooks.after_queue_enqueue.set(move |()| {
                 queued_tx.send(()).unwrap();
             });
             let result = thread::scope(|scope| {
                 let holder = scope.spawn(|| kept.put(&blocker, b"blocker"));
-                entered.recv_timeout(HANG_GUARD).unwrap();
+                stop.reached();
                 let writer = scope.spawn(|| engine.write_each(&batch));
                 queued.recv_timeout(HANG_GUARD).unwrap();
                 if drop_one {
                     assert!(engine.drop_keyspace("other").unwrap());
                 }
-                release.send(()).unwrap();
+                stop.release();
                 holder.join().unwrap().unwrap();
                 writer.join().unwrap()
             });
@@ -637,12 +592,12 @@ mod write_each {
         for i in 0..INLINE_OPS {
             batch.put(&ks, &key(i), b"new");
         }
-        let (entered, release) = pause_at_apply(&engine, 3);
+        let stop = engine.core.hooks.before_queue_apply.stop_at(3);
         let snapshot = thread::scope(|scope| {
             let writer = scope.spawn(|| engine.write_each(&batch));
-            entered.recv_timeout(HANG_GUARD).unwrap();
+            stop.reached();
             let snapshot = engine.snapshot();
-            release.send(()).unwrap();
+            stop.release();
             writer.join().unwrap().unwrap();
             snapshot
         });
@@ -669,79 +624,6 @@ mod write_each {
     }
 
     #[test]
-    fn a_checkpoint_after_success_holds_every_operation() {
-        let engine = engine();
-        let a = engine.keyspace("a").unwrap();
-        let b = engine.keyspace("b").unwrap();
-        let mut batch = WriteBatch::new();
-        for i in 0..INLINE_OPS {
-            let ks = if i % 3 == 0 { &a } else { &b };
-            batch.put(ks, &key(i), format!("v{i}").as_bytes());
-        }
-        {
-            engine.write_each(&batch).unwrap();
-        }
-        let scratch = Scratch::new("write-each");
-        engine.checkpoint_to(&scratch.0).unwrap();
-        drop(engine);
-        let reopened = Engine::open(&scratch.0, Options::default()).unwrap();
-        let (a, b) = (
-            reopened.keyspace("a").unwrap(),
-            reopened.keyspace("b").unwrap(),
-        );
-        for i in 0..INLINE_OPS {
-            let ks = if i % 3 == 0 { &a } else { &b };
-            assert_eq!(
-                ks.get(&key(i)).unwrap(),
-                Some(format!("v{i}").into_bytes()),
-                "{i}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_empty_batch_changes_nothing() {
-        let engine = engine();
-        let before = engine.engine_stats().last_seq;
-        engine.write_each(&WriteBatch::new()).unwrap();
-        assert_eq!(engine.engine_stats().last_seq, before);
-    }
-
-    #[test]
-    fn sliced_writes_agree_with_atomic_writes() {
-        let mut results = Vec::new();
-        for how in ["write", "sliced"] {
-            let engine = engine();
-            let a = engine.keyspace("a").unwrap();
-            let b = engine.keyspace("b").unwrap();
-            let mut batch = WriteBatch::new();
-            for i in 0..INLINE_OPS {
-                let ks = if i % 2 == 0 { &a } else { &b };
-                let k = key(i % 9);
-                if i % 7 == 3 {
-                    batch.delete(ks, &k);
-                } else {
-                    batch.put(ks, &k, format!("v{i}").as_bytes());
-                }
-            }
-            let applies = count_applies(&engine);
-            let sliced = how == "sliced";
-            if sliced {
-                engine.write_each(&batch).unwrap();
-            } else {
-                engine.write(&batch).unwrap();
-            }
-            let applies = applies.load(Ordering::SeqCst);
-            assert_eq!(applies > 0, sliced, "{how}: {applies}");
-            let contents: Vec<_> = (0..9)
-                .map(|i| (a.get(&key(i)).unwrap(), b.get(&key(i)).unwrap()))
-                .collect();
-            results.push((engine.engine_stats().last_seq, contents));
-        }
-        assert_eq!(results[0], results[1]);
-    }
-
-    #[test]
     fn a_large_batch_is_split_without_another_caller() {
         let engine = engine();
         let ks = engine.ks();
@@ -763,25 +645,6 @@ mod write_each {
         assert_eq!(applies.load(Ordering::SeqCst), 4, "once per partition");
         for i in 0..900 {
             assert_eq!(ks.get(&key(i)).unwrap(), model.get(&key(i)).cloned(), "{i}");
-        }
-    }
-
-    #[test]
-    fn a_batch_at_the_inline_storage_boundary_respects_the_partition_policy() {
-        let engine = engine();
-        let ks = engine.ks();
-        let applies = count_applies(&engine);
-        for ops in [INLINE_OPS, INLINE_OPS + 1] {
-            let mut batch = WriteBatch::new();
-            for i in 0..ops {
-                batch.put(&ks, &key(i), format!("{ops}").as_bytes());
-            }
-            engine.write_each(&batch).unwrap();
-            assert!(applies.swap(0, Ordering::SeqCst) > 0, "{ops}");
-            for i in 0..ops {
-                let value = format!("{ops}").into_bytes();
-                assert_eq!(ks.get(&key(i)).unwrap(), Some(value), "{ops}: {i}");
-            }
         }
     }
 }

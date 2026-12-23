@@ -4,8 +4,9 @@
 use super::batch::wide::Event;
 use super::planner::Piece;
 use super::{Arc, CompactionError, Mutex};
-use std::sync::Condvar;
-use std::sync::atomic::AtomicUsize;
+use crate::test_support::HANG_GUARD;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, mpsc};
 
 enum Set<A, R> {
     Each(Arc<dyn Fn(A) -> R + Send + Sync>),
@@ -49,6 +50,50 @@ impl<A, R> Hook<A, R> {
             Set::Each(hook) => hook(argument),
             Set::Once(hook) => hook(argument),
         })
+    }
+}
+
+/// Holds one thread at a point until this is released or dropped.
+pub(super) struct Stop {
+    came: mpsc::Receiver<()>,
+    _go: mpsc::Sender<()>,
+}
+
+impl Stop {
+    /// Waits for the thread to come to the point.
+    pub(super) fn reached(&self) {
+        let came = self.came.recv_timeout(HANG_GUARD);
+        came.expect("no thread came to the point");
+    }
+
+    pub(super) fn release(self) {}
+}
+
+impl<A: 'static> Hook<A> {
+    /// Stops the next thread that comes to this point.
+    pub(super) fn stop(&self) -> Stop {
+        self.stop_at(1)
+    }
+
+    /// Stops the `nth` thread from now, counted from 1.
+    pub(super) fn stop_at(&self, nth: usize) -> Stop {
+        self.stop_then(nth, || {})
+    }
+
+    /// Stops the `nth` thread from now, which runs `then` once released.
+    pub(super) fn stop_then(&self, nth: usize, then: impl Fn() + Send + Sync + 'static) -> Stop {
+        let (come, came) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let threads = AtomicUsize::new(0);
+        self.set(move |_| {
+            if threads.fetch_add(1, Ordering::SeqCst) + 1 == nth {
+                let _ = come.send(());
+                let _ = wait.lock().unwrap().recv_timeout(HANG_GUARD);
+                then();
+            }
+        });
+        Stop { came, _go: go }
     }
 }
 
