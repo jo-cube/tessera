@@ -26,6 +26,24 @@ over the data, keyspace settings and resume position.
 
 ### Highlights
 
+- Settled stores can take less space than with 0.7.0. Of 15 test data
+  sets, four shrank by about 10–30%: two of large JSON documents, one of
+  company facts and one of synthetic 1 KB records. The others ended
+  between about 5% smaller and 0.3% larger. We loaded each set once with
+  one writer and no memory limit, when this change was made.
+  Dictionaries can now reach 512 KiB. Training samples both packed and
+  waiting data and can run again after a pause in writes. Block sizes
+  follow the compression ratio of several recent blocks. Reopening with
+  `Compression::Uncompressed` skips training.
+- Fixed: loads with pauses could rewrite more than needed, because the
+  next records were packed too early. A writer on a very large store
+  could wait for a whole rewrite that had started too late. We saw these
+  two costs only in simulated loads. A quiet keyspace could stay untidied
+  until another keyspace's long job ended.
+- Fixed: after a panic in a background worker, waiting writers could wait
+  for ever and `close` could panic. In these cases writers now carry on
+  or get an error, and `close` reports the panic. A snapshot taken during
+  a keyspace drop could keep files in memory that it cannot read.
 - Recovery handles checkpoints taken partway through a merge of a few
   frequently replaced keys. Creating a nested store directory now syncs
   each new directory's parent. An error opening damaged data can name an
@@ -38,9 +56,6 @@ over the data, keyspace settings and resume position.
   request that cannot fit even in an empty store can be refused without
   flushing unrelated data. The table threshold for gathering waiting
   values now counts contributions per keyspace.
-- Dictionary training samples both packed and waiting data and can
-  reconsider the choice after a pause in writes. Dictionaries can reach
-  512 KiB. Reopening with `Compression::Uncompressed` skips training.
 - Packed files have a shorter footer and trailer. The manifest lists
   each file once even when several ranges remain visible.
 
@@ -50,9 +65,12 @@ These measurements compare individual changes during development.
 The effect on a full upgrade depends on the workload.
 
 - Dictionary training can extend background work after writes stop.
-  In two paired page-view loads, packing used about 5–6% more CPU.
   Letting a gather proceed without waiting for training roughly doubled
   rewriting in two of three runs with randomly ordered records.
+  In paired loads with one writer, the packing change used about 9% more
+  CPU per write for synthetic 1 KB records and wiki page records, and
+  5–6% more for page views. It used about half as much for company facts
+  and for one set of large JSON documents.
 - A writer leading a group can serve up to 64 requests before returning.
   In a four-writer test with room under the limit, the 99th percentile
   put took about 40% longer. In a separate small load the longest batch
