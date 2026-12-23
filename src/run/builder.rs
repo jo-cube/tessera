@@ -795,7 +795,7 @@ impl<'d> RunBuilder<'d> {
         self.storage.metadata(
             self.table.capacity()
                 + self.keys.capacity()
-                + self.settled.capacity() * size_of::<u32>(),
+                + self.settled.capacity() * size_of::<(u32, usize)>(),
         );
     }
 
@@ -1049,4 +1049,22 @@ mod tests {
         (116, 4179795577),
         (34119, 181164706),
     ];
+
+    #[test]
+    fn open_run_charges_the_entire_settled_buffer() {
+        let pool = ChunkPool::new(0);
+        let mut builder = RunBuilder::in_pool(Codec::None, TARGET_BLOCK_COMPRESSED, &pool);
+        for key in 0..256u32 {
+            builder
+                .add(&key.to_be_bytes(), 0, Value::Bytes(&[1; 8192]))
+                .unwrap();
+        }
+        let metadata = builder.table.capacity()
+            + builder.keys.capacity()
+            + builder.settled.capacity() * size_of::<(u32, usize)>();
+        let charged = pool.ledger().held(Account::BuildOutput);
+        assert!(charged >= builder.storage.frames_len + metadata);
+        drop(builder);
+        assert_eq!(pool.ledger().used(), 0);
+    }
 }
