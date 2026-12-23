@@ -507,9 +507,9 @@ Each keyspace records its high key, row order and visible ranges. A
 partial job saves its cuts, completed intervals, remaining inputs and
 output row. Recovery rebuilds scheduler counts from open and sealed waves
 and queues only unfinished intervals. Worker claims, reservations and
-quiet deadlines start fresh. Saved jobs can have repeated cuts. An
-interval between equal cuts contains no key, so even after it finishes an
-input file may still cross it.
+quiet deadlines start fresh. Cuts rise strictly, so an input file never
+reaches into a finished interval, nor an output file into an unfinished
+one.
 
 After releasing the writer locks, the checkpoint writer decodes the saved
 schedule and checks it against the pinned rows. Recovery applies the same
