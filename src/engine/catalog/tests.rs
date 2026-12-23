@@ -664,7 +664,7 @@ fn damaged_values_fail_at_the_first_use_and_poison_the_scan() {
     let pool = ChunkPool::new(0);
     let mut c = Catalog::new(&pool, 1);
     let mut file = waiting(&pool, &data(0..80, 1));
-    Arc::get_mut(&mut file).unwrap().damage_value();
+    assert!(Arc::get_mut(&mut file).unwrap().damage_value());
     c.flush(1, 1, None, Batch::waiting(&pool, vec![file]))
         .unwrap();
     assert!(
@@ -728,6 +728,7 @@ fn a_fold_releases_files_when_the_last_view_leaves() {
 }
 
 mod counts;
+mod pictures;
 mod start;
 
 #[test]

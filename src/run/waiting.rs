@@ -750,7 +750,11 @@ impl Keys {
     pub(crate) fn held(&self) -> usize {
         self.charge.bytes()
     }
-    pub(crate) fn damage_value(&mut self) {
-        self.sources[0].damage();
+    /// Damages the first page of values and returns whether there is one.
+    pub(crate) fn damage_value(&mut self) -> bool {
+        self.sources
+            .first_mut()
+            .map(values::Source::damage)
+            .is_some()
     }
 }
