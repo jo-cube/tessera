@@ -197,6 +197,10 @@ impl Store {
                 .checked_mul(1 << 20)
                 .expect("memtable size fits usize");
         }
+        if let Ok(mib) = std::env::var("TESSERA_BENCH_MEMORY_MIB") {
+            options.memory_limit =
+                Some(mib.parse::<usize>().unwrap().checked_mul(1 << 20).unwrap());
+        }
         if let Ok(threads) = std::env::var("TESSERA_BENCH_BACKGROUND_THREADS") {
             options.background_threads = threads.parse().expect("integer builder count");
         }
@@ -236,7 +240,7 @@ impl Store {
         let ks = engine.keyspace("bench").unwrap();
         Self::T(engine, ks)
     }
-    fn pair(&self) -> Option<(&Engine, &Keyspace)> {
+    pub fn pair(&self) -> Option<(&Engine, &Keyspace)> {
         match self {
             Self::T(e, ks) => Some((e, ks)),
             #[cfg(rocksdb)]
@@ -286,17 +290,6 @@ impl Store {
         match self {
             Self::T(e, _) => {
                 e.write(&b.t).unwrap();
-            }
-            #[cfg(rocksdb)]
-            Self::R(p) => unsafe { tb_write(*p, b.r.as_ptr(), b.r.len()) },
-        }
-        b.clear();
-    }
-    /// Writes and clears `b`, on Tessera through `Engine::write_each`.
-    pub fn write_each(&self, b: &mut Batch) {
-        match self {
-            Self::T(e, _) => {
-                e.write_each(&b.t).unwrap();
             }
             #[cfg(rocksdb)]
             Self::R(p) => unsafe { tb_write(*p, b.r.as_ptr(), b.r.len()) },

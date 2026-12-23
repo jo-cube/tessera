@@ -253,14 +253,12 @@ Additional selectable cases:
   `Snapshot` readers over uniform and scrambled Zipfian (θ = 0.99) lookups,
   both read-only and with one background writer offering 20k records/s in
   256-record batches. Every read is checked against the oracle.
-- `writer_scale`: 1, 2, 4, 8 writer threads across batch sizes 1, 16 and 256
-  records, on both disjoint per-thread key ranges and an overlapping 4,096-key
-  pool, with post-drain oracle checks. On Tessera it also reports the flush
-  and compaction workers' busy time (`flush_busy_s`, `merge_busy_s`).
-  `TESSERA_BENCH_WRITE_EACH` writes through `Engine::write_each` instead of
-  `Engine::write`; `TESSERA_BENCH_WRITER_THREADS` (such as `1,2,3,4`) sets the
-  writer counts; `TESSERA_BENCH_WRITER_RECORDS` (one count, or `case=count`
-  entries) stops each case at a fixed record count instead of after 1.5 s.
+- `writer_scale` visits every key once on a fresh Tessera store at one,
+  two and four writers. Compare direct puts, atomic batches of 1, 16 or
+  256 records and `write_each` batches of 16. Each thread takes every
+  Nth key. `write_cpu_s` and `write_wall_s` end before the explicit
+  drain. The total includes it. Use `TESSERA_BENCH_MEMORY_MIB` to cap
+  memory for synthetic Tessera stores opened with the suite options.
 - `layers` pins snapshots of the same keys in the active table, waiting
   files and packed files. Compare a point read, 100-key batch, first row,
   full prefix and bounded range at one and four threads. It runs once for

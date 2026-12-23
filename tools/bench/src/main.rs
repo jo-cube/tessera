@@ -447,8 +447,9 @@ impl Filter {
             "select RocksDB via run.sh"
         );
         assert!(
-            !wants(&f.cases, "layers") || wants(&f.engines, "tessera"),
-            "layers requires Tessera"
+            !(wants(&f.cases, "layers") || wants(&f.cases, "writer_scale"))
+                || wants(&f.engines, "tessera"),
+            "layers and writer_scale require Tessera"
         );
         for c in f.cases.split(',') {
             assert!(
@@ -818,9 +819,9 @@ fn case(ds: char, engine: &str, outdir: &str, cases: &str) {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    if wants(cases, "writer_scale") {
-        scaling::writer_scale(engine, &data, &dir, &out);
-        let _ = fs::remove_dir_all(&dir);
+    if engine == "tessera" && wants(cases, "writer_scale") {
+        data.state.fill(ORIGINAL);
+        scaling::writer_scale(&data, &out);
     }
 
     // 2. Sorted bulk load in ~64 MiB batches into a fresh DB, drained.
