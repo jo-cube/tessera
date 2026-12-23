@@ -3,7 +3,6 @@
 
   release-prep VERSION [--dry-run FILE] bump versions, prepend the changelog, commit
   check-tag --tag vVERSION              validate a release tag against the tree
-  notes --version VERSION               print a version's changelog section
   check-package                         check the .crate holds only consumer files
   publish --tag --revision --crate      attach GitHub Release assets (CI only)
 
@@ -18,6 +17,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tarfile
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
@@ -67,12 +67,12 @@ def manifest_version(root):
     return match.group(1)
 
 
-def lock_versions(path, name=NAME):
-    """Versions of the local (sourceless) `name` entries in a lockfile."""
+def lock_versions(path):
+    """Versions of the local Tessera entries in a lockfile."""
     versions = []
     for entry in path.read_text().split('[[package]]')[1:]:
         fields = dict(re.findall(r'^(\w+) = "([^"]*)"$', entry, re.M))
-        if fields.get('name') == name and 'source' not in fields:
+        if fields.get('name') == NAME and 'source' not in fields:
             versions.append(fields.get('version'))
     return versions
 
@@ -109,9 +109,9 @@ def check_tag(root, tag, revision=None, main_ref='origin/main'):
     return version, commit
 
 
-def check_package(listing):
-    files = [line for line in listing.splitlines() if line]
-    extra = [path for path in files if path not in PACKAGE_FILES and not path.startswith(PACKAGE_DIRS)]
+def check_package(files):
+    extra = [path for path in files if '..' in Path(path).parts
+             or (path not in PACKAGE_FILES and not path.startswith(PACKAGE_DIRS))]
     require(not extra, 'package holds files a consumer does not need: ' + ', '.join(extra))
     missing = sorted(PACKAGE_REQUIRED - set(files))
     require(not missing, 'package is missing: ' + ', '.join(missing))
@@ -176,11 +176,6 @@ def prepend_section(text, version, section):
     return (text[:match.start()] + '## Unreleased\n\n' + section.rstrip() + '\n\n' + rest).rstrip() + '\n'
 
 
-def unreleased_notes(text):
-    match = re.search(r'^## Unreleased\n(.*?)(?=^## |\Z)', text, re.M | re.S)
-    return match.group(1).strip() if match else ''
-
-
 def bump(root, old, new):
     path = root / 'Cargo.toml'
     text = path.read_text()
@@ -201,7 +196,10 @@ def release_prep(root, version, dry_run=None, date=None, out=sys.stdout):
     require(not git(root, 'tag', '--list', tag), f'{tag} already exists')
     changelog = (root / 'CHANGELOG.md').read_text()
     require(changelog_section(changelog, version) is None, f'CHANGELOG.md already has {version}')
-    section = changelog_entries(commits_since_tag(root), version, date, unreleased_notes(changelog))
+    validate_version(root, 'v' + current)
+    notes = changelog_section(changelog, 'Unreleased') or ''
+    section = changelog_entries(commits_since_tag(root), version, date, notes)
+    changelog = prepend_section(changelog, version, section)
     readme = root / 'README.md'
     updated, count = re.subn(r'^(tessera = \{ [^}\n]*\btag = )"[^"\n]+"',
                              lambda m: f'{m[1]}"{tag}"', readme.read_text(), flags=re.M)
@@ -216,7 +214,7 @@ def release_prep(root, version, dry_run=None, date=None, out=sys.stdout):
     if version != current:
         bump(root, current, version)
     readme.write_text(updated)
-    (root / 'CHANGELOG.md').write_text(prepend_section(changelog, version, section))
+    (root / 'CHANGELOG.md').write_text(changelog)
     validate_version(root, tag)
     git(root, 'add', 'Cargo.toml', *LOCKFILES, 'CHANGELOG.md', 'README.md')
     git(root, 'commit', '--quiet', '-m', f'chore(ci): release {version}')
@@ -328,9 +326,6 @@ def main(argv=None):
     tag = commands.add_parser('check-tag')
     tag.add_argument('--tag', required=True)
     tag.add_argument('--revision')
-    tag.add_argument('--main-ref', default='origin/main')
-    notes = commands.add_parser('notes')
-    notes.add_argument('--version', required=True)
     commands.add_parser('check-package')
     release = commands.add_parser('publish')
     release.add_argument('--tag', required=True)
@@ -341,22 +336,19 @@ def main(argv=None):
         if args.command == 'release-prep':
             release_prep(ROOT, args.version, args.dry_run)
         elif args.command == 'check-tag':
-            version, commit = check_tag(ROOT, args.tag, args.revision, args.main_ref)
+            version, commit = check_tag(ROOT, args.tag, args.revision)
             print(f'{args.tag}: version {version}, commit {commit}')
-        elif args.command == 'notes':
-            section = changelog_section((ROOT / 'CHANGELOG.md').read_text(), args.version)
-            require(section, f'CHANGELOG.md has no section for {args.version}')
-            print(section)
         elif args.command == 'check-package':
-            listing = subprocess.check_output(['cargo', 'package', '--list', '--locked'],
-                                              cwd=ROOT, text=True)
-            files = check_package(listing)
+            target = ROOT / os.environ.get('CARGO_TARGET_DIR', 'target')
+            crate = target / 'package' / f'{NAME}-{manifest_version(ROOT)}.crate'
+            with tarfile.open(crate, 'r:gz') as archive:
+                files = check_package([m.name.removeprefix(crate.stem + '/') for m in archive])
             print(f'package: {len(files)} files, all for consumers')
         else:
             repository = os.environ.get('GITHUB_REPOSITORY')
             require(repository, 'GITHUB_REPOSITORY is required')
             print(publish(ROOT, args.tag, args.revision, args.crate, repository))
-    except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
+    except (ValueError, KeyError, OSError, tarfile.TarError, subprocess.CalledProcessError) as error:
         parser.exit(1, f'release: {error}\n')
 
 
