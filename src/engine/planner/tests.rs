@@ -231,8 +231,18 @@ impl Model {
             assert_eq!(piece.index, 0);
             self.planner.preparing(piece, true);
             self.preparing.insert(piece.job);
+            if piece.kind == Kind::Flush && self.chance(80) {
+                self.cut_table(piece);
+            }
         }
         true
+    }
+
+    /// Lets other workers have the rest of the table.
+    fn cut_table(&mut self, piece: Piece) {
+        self.preparing.remove(&piece.job);
+        self.cuts.insert(piece.job, Vec::new());
+        self.planner.preparing(piece, false);
     }
 
     /// The first worker of a job cuts it into uneven intervals, sometimes
@@ -278,19 +288,20 @@ impl Model {
             return;
         }
         let at = self.rng.below(self.running.len());
-        if self.slow == Some(self.running[at].kind) && self.chance(95) {
+        if self.slow == Some(self.running[at].kind) && self.chance(98) {
             return;
         }
         let mut piece = self.running.swap_remove(at);
         let failed = self.chance(10);
-        if self.preparing.remove(&piece.job) {
-            if failed {
-                self.planner.preparing(piece, false);
-            } else if piece.kind == Kind::Flush {
-                self.planner.preparing(piece, false);
-                self.cuts.insert(piece.job, Vec::new());
+        if self.preparing.contains(&piece.job) {
+            if !failed && piece.kind == Kind::Flush {
+                self.cut_table(piece);
                 self.running.push(piece);
                 return;
+            }
+            self.preparing.remove(&piece.job);
+            if failed {
+                self.planner.preparing(piece, false);
             } else {
                 piece = self.install(piece);
             }
@@ -558,7 +569,7 @@ impl Model {
     /// Lets go of all gathers held back. Returns whether there were any.
     fn end_trainings(&mut self) -> bool {
         let spaces = self.planner.spaces.iter();
-        let held: Vec<_> = spaces
+        let held: BTreeSet<_> = spaces
             .filter(|(_, s)| s.hold_gather)
             .map(|(&id, _)| id)
             .collect();
@@ -608,10 +619,10 @@ impl Model {
         // How fast work gets done against how fast tables come changes.
         let mut effort = 50;
         for step in 0..steps {
-            if step % 400 == 0 {
+            if step % 250 == 0 {
                 effort = [5, 30, 60, 90][self.rng.below(4)];
                 let kinds = [Kind::Merge, Kind::Gather, Kind::Fold];
-                self.slow = kinds.get(self.rng.below(4)).copied();
+                self.slow = kinds.get(step / 250 % 4).copied();
             }
             match self.rng.below(1000) {
                 0..50 => self.disturb(),
@@ -622,7 +633,7 @@ impl Model {
             if self.planner.stop().is_none() && self.chance(60) {
                 self.add_table();
             }
-            for _ in 0..5 {
+            for _ in 0..4 {
                 if self.running.len() < self.planner.limits.workers && !self.claim() {
                     // Nothing to do, so writers are not kept waiting for it,
                     // unless for a training, which ends.
@@ -662,7 +673,6 @@ fn run_model(seeds: Range<u64>, steps: usize) -> BTreeSet<&'static str> {
         assert!(jobs.get(&kind) > Some(&10), "{jobs:?}");
     }
     assert!(fewer > 10, "{fewer} jobs cut into fewer intervals");
-    eprintln!("{jobs:?} {fewer} {stops:?}");
     stops
 }
 
