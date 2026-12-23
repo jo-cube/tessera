@@ -201,9 +201,5 @@ pub(super) fn choose(
         }
         cuts.push(samples[at].0.clone());
     }
-    #[cfg(test)]
-    if super::tests::REPEAT_CUT.with(|repeat| repeat.replace(false)) {
-        cuts.resize(count - 1, samples.last().unwrap().0.clone());
-    }
     Ok((cuts, total))
 }

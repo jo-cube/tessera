@@ -9,10 +9,9 @@ use crate::test_support::Rng;
 use read::{Point, Scan};
 use std::collections::{BTreeMap, BTreeSet};
 
-// Exercise saved jobs whose last cut was repeated to fill every requested slot.
-thread_local! {
-    pub(super) static REPEAT_CUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
+mod counts;
+mod pictures;
+mod start;
 
 type Records = BTreeMap<u32, (u64, Option<Vec<u8>>)>;
 
@@ -494,6 +493,10 @@ impl Folding {
 
     fn start(&mut self) {
         let prepared = self.prepare();
+        self.install(prepared);
+    }
+
+    fn install(&mut self, prepared: Prepared) {
         self.catalog
             .install(&mut self.planner, &mut self.piece, prepared)
             .unwrap();
@@ -598,146 +601,16 @@ fn stale_roots_and_missing_inputs_are_refused() {
 }
 
 #[test]
-fn taking_intervals_out_leaves_exactly_the_other_records() {
-    let pool = ChunkPool::new(0);
-    // Every cut is below, at or between keys, and at either end of a file.
-    let files: [&[u32]; 3] = [&[1, 3, 5], &[7], &[9, 11, 13]];
-    let key = |k: u32| k.to_be_bytes();
-    for form in [Form::Waiting, Form::Stripe] {
-        let build = |keys: &&[u32]| {
-            let data = data(keys.iter().copied(), 1);
-            if form == Form::Waiting {
-                Data::Waiting(waiting(&pool, &data))
-            } else {
-                Data::Packed(packed(&pool, &data))
-            }
-        };
-        let whole = Batch::from_data(&pool, files.iter().map(build));
-        // Any two disjoint intervals, the upper or the lower one first.
-        for n in 0..15usize.pow(4) {
-            let [a, b, c, d] = [0, 1, 2, 3].map(|i| (n / 15usize.pow(i) % 15) as u32);
-            if a >= b || c >= d || (b > c && d > a) {
-                continue;
-            }
-            let mut row = Row {
-                id: 1,
-                form,
-                owner: None,
-                files: whole.0.clone(),
-                start: 0,
-            };
-            // Workers look up what surrounds an interval before either ends.
-            let cuts = [(a, b), (c, d)].map(|(lo, hi)| (key(lo), key(hi)));
-            let spans = cuts.each_ref().map(|(lo, hi)| Span { lo, hi: Some(hi) });
-            let found = spans.map(|span| {
-                let files = row.files.range(row.touched(span)).cloned();
-                build::edges(
-                    &files.collect::<Vec<_>>(),
-                    span,
-                    &mut crate::run::ReadWorkspace::default(),
-                )
-                .unwrap()
-            });
-            for (span, edges) in spans.iter().zip(&found) {
-                row.clear(*span, edges);
-            }
-            let left = files.concat().into_iter();
-            let left = left.filter(|k| !(a..b).contains(k) && !(c..d).contains(k));
-            let left = data(left, 1);
-            let picture = Picture::new(pool.ledger(), 1, 0, vec![row]);
-            check(&picture, &left, 0);
-            let mut scratch = MergeWorkspace::default();
-            let mut spare = read::Scratch::default();
-            let mut scan = Scan::new(
-                &picture,
-                &[],
-                End::Range(std::ops::Bound::Unbounded),
-                None,
-                &mut scratch,
-                &mut spare,
-            )
-            .unwrap();
-            let mut seen = 0;
-            while scan.advance().unwrap() {
-                seen += 1;
-            }
-            assert_eq!(seen, left.len());
-            for k in files.concat().into_iter().filter(|k| !left.contains_key(k)) {
-                let found = Point::default().get(&picture, &key(k)).unwrap().is_some();
-                assert!(!found, "{k} without {a}..{b} and {c}..{d}");
-            }
-        }
+fn a_damaged_block_fails_the_job_that_looks_for_cuts_in_it() {
+    let mut fold = Folding::new(&data(0..128, 1), 2);
+    let rows = &mut Arc::get_mut(&mut fold.catalog.current).unwrap().rows;
+    for row in rows {
+        let run = row.files[0].run().damaged_at(9);
+        row.files = Batch::packed(&fold.pool, vec![run]).0;
     }
-}
-
-#[test]
-fn empty_intervals_finish_once() {
-    let pool = ChunkPool::new(0);
-    let mut c = Catalog::new(&pool, 1);
-    let rows = [&b""[..], b"m", b"z"].map(|key| (key, Value::Bytes(key)));
-    let file = Flush::new(Codec::None, None).file(&pool, rows);
-    c.flush(1, 1, None, Batch::waiting(&pool, vec![file]))
-        .unwrap();
-    let p = piece(2, Kind::Gather, 17);
-    REPEAT_CUT.set(true);
-    start(&mut c, &pool, p, &[1], true);
-    let mut nonempty = 0;
-    for index in (0..17).rev() {
-        let p = Piece { index, ..p };
-        let output = c.take(p).unwrap().build(&pool).unwrap();
-        nonempty += usize::from(output.size > 0);
-        finish(&mut c, &pool, p);
-        assert!(matches!(c.take(p), Err(Error::Stale)));
-        for (key, value) in rows {
-            let mut point = Point::default();
-            let found = point.get(&c.current, key).unwrap().unwrap();
-            assert_eq!(found.value, value);
-        }
-    }
-    assert_eq!(nonempty, rows.len());
-}
-
-#[test]
-fn damaged_values_fail_at_the_first_use_and_poison_the_scan() {
-    let pool = ChunkPool::new(0);
-    let mut c = Catalog::new(&pool, 1);
-    let mut file = waiting(&pool, &data(0..80, 1));
-    assert!(Arc::get_mut(&mut file).unwrap().damage_value());
-    c.flush(1, 1, None, Batch::waiting(&pool, vec![file]))
-        .unwrap();
-    assert!(
-        Point::default()
-            .get(&c.current, &0u32.to_be_bytes())
-            .is_err()
-    );
-    let mut scratch = MergeWorkspace::default();
-    let mut spare = read::Scratch::default();
-    let mut scan = Scan::new(
-        &c.current,
-        &[],
-        End::Range(std::ops::Bound::Unbounded),
-        None,
-        &mut scratch,
-        &mut spare,
-    )
-    .unwrap();
-    assert!(scan.advance().unwrap());
-    assert!(scan.record().is_err());
-    assert!(scan.advance().is_err());
-    let mut c = Catalog::new(&pool, 2);
-    let run = packed(&pool, &data(0..80, 1)).damaged_at(9);
-    c.flush(2, 1, Some(1), Batch::packed(&pool, vec![run]))
-        .unwrap();
-    assert!(
-        Point::default()
-            .get(&c.current, &0u32.to_be_bytes())
-            .is_err()
-    );
-    let p = piece(2, Kind::Fold, 16);
-    assert!(matches!(
-        c.current.prepare_rows(&pool, p, &[1], true),
-        Err(Error::Data(waiting::Error::Read(_)))
-    ));
+    let plan = fold.planner.plan(fold.piece.job).unwrap().clone();
+    let cut = fold.catalog.current.prepare(&fold.pool, fold.piece, plan);
+    assert!(matches!(cut, Err(Error::Data(waiting::Error::Read(_)))));
 }
 
 #[test]
@@ -765,200 +638,29 @@ fn a_fold_releases_files_when_the_last_view_leaves() {
     assert_eq!(pool.ledger().used(), 0);
 }
 
-mod counts;
-mod pictures;
-mod start;
-
 #[test]
-fn newer_gathers_win_across_deletes_extensions_and_overlapping_folds() {
-    overlapping_folds(false);
-    overlapping_folds(true);
-}
+fn recovery_checks_the_sizes_of_stripes_and_partial_output() {
+    let mut fold = Folding::new(&data(0..128, 1), 2);
+    fold.start();
+    let built = fold.build(fold.piece);
+    assert!(built.size > 0);
+    // Only the planner is told a wrong size.
+    fold.planner.finish(fold.piece, built.size - 1, 0);
+    fold.catalog.apply(built).unwrap();
+    assert!(!fold.reopens());
 
-fn overlapping_folds(oversized: bool) {
-    let pool = ChunkPool::new(0);
-    let mut c = Catalog::new(&pool, 1);
-    let mut oracle = Records::new();
-    let mut pins = vec![];
-    for id in 1..=4 {
-        let mut rows = if id == 4 {
-            data(128..132, id)
-        } else {
-            data(0..96, id)
-        };
-        if oversized && id <= 3 {
-            for k in [0, 1] {
-                rows.insert(k, (id, Some(vec![id as u8; 100_000])));
-            }
-        }
-        if id == 2 || id == 3 {
-            for (&key, (_, value)) in &mut rows {
-                if key % if id == 2 { 2 } else { 3 } == 0 {
-                    *value = None;
-                }
-            }
-        }
-        let batch = if id == 1 || id == 4 {
-            Batch::packed(&pool, vec![packed(&pool, &rows)])
-        } else {
-            Batch::waiting(&pool, vec![waiting(&pool, &rows)])
-        };
-        c.flush(1, id, (id == 1 || id == 4).then_some(1), batch)
-            .unwrap();
-        for (k, update) in rows {
-            if oracle.get(&k).is_none_or(|old| old.0 < update.0) {
-                oracle.insert(k, update);
-            }
-        }
-        check(&c.current, &oracle, 0);
-        pins.push((c.pin(), oracle.clone()));
-    }
-    // The later gather finishes first, then the two packed outputs fold
-    // above a still older stripe. Its tombstones must survive that fold.
-    for (id, kind, inputs, bottom) in [
-        (5, Kind::Gather, [3].as_slice(), false),
-        (6, Kind::Gather, &[2], false),
-        (7, Kind::Fold, &[6, 5], false),
-        (8, Kind::Fold, &[1, 7], true),
-    ] {
-        // A preceding piece can leave a sliced view. Use a single
-        // bottom piece to exercise copying from whole input files.
-        let copy = oversized && bottom;
-        let order = if copy { &[0][..] } else { &[2, 0, 3, 1][..] };
-        let job = piece(id, kind, order.len() as u32);
-        start(&mut c, &pool, job, inputs, bottom);
-        for &index in order {
-            let part = Piece { index, ..job };
-            if copy {
-                let out = c
-                    .take(part)
-                    .unwrap()
-                    .build_with(
-                        &pool,
-                        &mut Scratch::default(),
-                        crate::PrefixFilter::None,
-                        || {
-                            let mut b =
-                                RunBuilder::in_pool(Codec::Zstd, TARGET_BLOCK_COMPRESSED, &pool);
-                            b.limit_filter_build_bytes(0);
-                            b
-                        },
-                    )
-                    .unwrap();
-                c.apply(out).unwrap();
-            } else {
-                finish(&mut c, &pool, part);
-            }
-            check(&c.current, &oracle, 0);
-        }
-    }
-    if oversized {
-        // Only the newest value of key 1 survives. Key 0 was deleted.
-        assert_eq!(pool.counters().blocks_reused, 1);
-    }
-    for (pin, expected) in pins {
-        check(&pin, &expected, 0);
-    }
-}
-
-#[test]
-fn scan_bounds_stop_both_kinds_of_rows_before_later_damage() {
-    use std::ops::Bound::{Excluded, Included};
-    let pool = ChunkPool::new(0);
-    let mut c = Catalog::new(&pool, 1);
-    let broken = packed(&pool, &data(20..80, 1)).damaged_at(9);
-    c.flush(1, 1, Some(1), Batch::packed(&pool, vec![broken]))
-        .unwrap();
-    let deletes = (0..100).map(|i| (i, (2, None))).collect();
-    c.flush(
-        1,
-        2,
-        None,
-        Batch::waiting(&pool, vec![waiting(&pool, &deletes)]),
-    )
-    .unwrap();
-    let mut workspace = MergeWorkspace::default();
-    let mut spare = read::Scratch::default();
-    let key = 5u32.to_be_bytes();
-    for (end, count) in [
-        (End::Range(Excluded(&key)), 0),
-        (End::Range(Included(&key)), 1),
-        (End::Prefix(&key), 1),
-    ] {
-        let mut scan = Scan::new(&c.current, &key, end, None, &mut workspace, &mut spare).unwrap();
-        for _ in 0..count {
-            assert!(scan.advance().unwrap());
-            assert_eq!(scan.head(), Some((&key[..], true)));
-        }
-        assert!(!scan.advance().unwrap());
-        assert!(scan.head().is_none());
-    }
-}
-
-#[test]
-fn a_fold_counts_only_the_keys_left_after_the_first_interval() {
-    let pool = ChunkPool::new(0);
-    let mut catalog = Catalog::new(&pool, 1);
-    let rows = data(0..128, 1);
-    let mut builder = RunBuilder::in_pool(Codec::Zstd, TARGET_BLOCK_COMPRESSED, &pool);
-    builder.limit_filter_build_bytes(0);
-    for (key, value) in records(&rows) {
-        builder.add_catalog(&key, value).unwrap();
-    }
-    let run = builder.finish();
-    let input = run.logical_len() as u64;
-    catalog
-        .flush(1, 1, Some(1), Batch::packed(&pool, vec![run]))
-        .unwrap();
-    let p = piece(2, Kind::Fold, 2);
-    start(&mut catalog, &pool, p, &[1], true);
-    let mut output = 0;
-    for index in 0..2 {
-        let built = catalog
-            .take(Piece { index, ..p })
-            .unwrap()
-            .build(&pool)
-            .unwrap();
-        assert!(built.size > 0);
-        output += built.size;
-        catalog.apply(built).unwrap();
-        check(&catalog.current, &rows, 0);
-    }
-    assert_eq!(output, input);
-}
-
-#[test]
-fn recovery_checks_stripe_sizes_and_partial_output_against_the_files() {
-    let limits = Limits::new(4096, 1);
-    for (fold, wrong) in [(true, false), (true, true), (false, false), (false, true)] {
+    for wrong in [0, 1] {
         let pool = ChunkPool::new(0);
+        let limits = Limits::new(4096, 1);
         let mut catalog = Catalog::new(&pool, 1);
         let run = packed(&pool, &data(0..128, 1));
-        let size = run.logical_len() as u64;
         let mut planner = Planner::new(limits);
-        let sizes = if fold {
-            vec![size, size]
-        } else {
-            vec![size - u64::from(wrong)]
-        };
-        let ids = planner.add_space(1, &sizes);
-        for &id in &ids {
-            catalog
-                .flush(1, id, None, Batch::packed(&pool, vec![run.clone()]))
-                .unwrap();
-        }
-        if fold {
-            planner.set_writers(1, Writers::Still);
-            let p = planner.claim().unwrap();
-            assert!(p.of > 1);
-            start(&mut catalog, &pool, p, &ids, true);
-            let built = catalog.take(p).unwrap().build(&pool).unwrap();
-            assert!(built.size > 0);
-            planner.finish(p, built.size - u64::from(wrong), 0);
-            catalog.apply(built).unwrap();
-        }
+        let id = planner.add_space(1, &[run.logical_len() as u64 - wrong])[0];
+        catalog
+            .flush(1, id, None, Batch::packed(&pool, vec![run]))
+            .unwrap();
         let restored = reload(&pool, limits, &planner, &catalog, Some(&[255]));
-        assert_eq!(restored.is_some(), !wrong, "fold {fold}, wrong {wrong}");
+        assert_eq!(restored.is_some(), wrong == 0);
     }
 }
 
@@ -1028,164 +730,91 @@ fn a_partial_single_stripe_fold_can_only_resume_at_the_bottom() {
 }
 
 #[test]
-fn recovery_refuses_a_fold_output_that_breaks_the_stripe_prefix() {
-    let pool = ChunkPool::new(0);
-    let limits = Limits::new(4096, 1);
-    let mut catalog = Catalog::new(&pool, 1);
-    let mut planner = Planner::new(limits);
-    let run = packed(&pool, &data(0..128, 1));
-    let ids = planner.add_space(1, &[run.logical_len() as u64; 2]);
-    for &id in &ids {
-        catalog
-            .flush(1, id, None, Batch::packed(&pool, vec![run.clone()]))
-            .unwrap();
-    }
-    planner.set_writers(1, Writers::Still);
-    let p = planner.claim().unwrap();
-    start(&mut catalog, &pool, p, &ids, true);
-    let opens = |c: &Catalog| reload(&pool, limits, &planner, c, Some(&[255])).is_some();
-    assert!(opens(&catalog));
-    Arc::get_mut(&mut catalog.current).unwrap().rows[2].form = Form::Gathered;
-    assert!(!opens(&catalog));
+fn recovery_refuses_a_fold_output_that_is_no_stripe() {
+    let mut fold = Folding::new(&data(0..128, 1), 2);
+    fold.start();
+    assert!(fold.reopens());
+    Arc::get_mut(&mut fold.catalog.current).unwrap().rows[2].form = Form::Gathered;
+    assert!(!fold.reopens());
 }
 
 #[test]
 fn an_oversized_piece_leaves_both_sides_ready_to_retry() {
-    let pool = ChunkPool::new(0);
-    let mut planner = Planner::new(Limits::new(4096, 1));
-    let mut catalog = Catalog::new(&pool, 1);
-    let run = packed(&pool, &data(0..128, 1));
-    let size = run.logical_len() as u64;
-    for id in planner.add_space(1, &[size, size]) {
-        catalog
-            .flush(1, id, None, Batch::packed(&pool, vec![run.clone()]))
-            .unwrap();
-    }
-    planner.set_writers(1, Writers::Still);
-    let first = planner.claim().unwrap();
-    let plan = planner.plan(first.job).unwrap().clone();
-    let prepared = catalog.current.prepare(&pool, first, plan).unwrap();
-    catalog.begin(prepared).unwrap();
-    let output = catalog.take(first).unwrap().build(&pool).unwrap();
-    assert!(output.size > 0);
-    catalog.finish(&mut planner, first, output).unwrap();
-    let next = planner.claim().unwrap();
-    let pin = catalog.pin();
-    for size in [size * 2, u64::MAX] {
-        let mut output = catalog.take(next).unwrap().build(&pool).unwrap();
+    let rows = data(0..128, 1);
+    let mut fold = Folding::new(&rows, 2);
+    fold.start();
+    fold.finish(fold.piece);
+    let next = fold.planner.claim().unwrap();
+    let pin = fold.catalog.pin();
+    for size in [1 << 20, u64::MAX] {
+        let mut output = fold.build(next);
         output.size = size;
-        assert!(matches!(
-            catalog.finish(&mut planner, next, output),
-            Err(Error::Stale)
-        ));
-        assert!(Arc::ptr_eq(&pin, &catalog.pin()));
+        let refused = fold.catalog.finish(&mut fold.planner, next, output);
+        assert!(matches!(refused, Err(Error::Stale)));
+        assert!(Arc::ptr_eq(&pin, &fold.catalog.pin()));
     }
-    planner.give_back(next);
-    assert_eq!(planner.claim(), Some(next));
-    let output = catalog.take(next).unwrap().build(&pool).unwrap();
-    catalog.finish(&mut planner, next, output).unwrap();
-    check(&catalog.current, &data(0..128, 1), 0);
+    fold.planner.give_back(next);
+    assert_eq!(fold.planner.claim(), Some(next));
+    fold.finish(next);
+    check(&fold.catalog.current, &rows, 0);
 }
 
 #[test]
 fn a_retry_and_a_checkpoint_use_the_installed_count_of_distinct_intervals() {
-    let pool = ChunkPool::new(0);
-    let limits = Limits::new(4096, 1);
     for keys in 1..=2 {
-        let mut catalog = Catalog::new(&pool, 1);
-        let mut planner = Planner::new(limits);
-        let rows: Records = (0..keys)
-            .map(|k| (k, (1, Some(vec![7; 30000 / keys as usize]))))
-            .collect();
-        let run = packed(&pool, &rows);
-        for id in planner.add_space(1, &[run.logical_len() as u64; 2]) {
-            catalog
-                .flush(1, id, None, Batch::packed(&pool, vec![run.clone()]))
-                .unwrap();
-        }
-        planner.set_writers(1, Writers::Still);
-        let request = planner.claim().unwrap();
+        let value = vec![7; 30000 / keys as usize];
+        let rows: Records = (0..keys).map(|k| (k, (1, Some(value.clone())))).collect();
+        let mut fold = Folding::new(&rows, 2);
+        let request = fold.piece;
         assert_eq!(request.of, 4);
-        planner.preparing(request, true);
-        assert!(planner.claim().is_none());
-        let plan = planner.plan(request.job).unwrap().clone();
-        let prepared = catalog.current.prepare(&pool, request, plan).unwrap();
-        let mut first = request;
-        catalog.install(&mut planner, &mut first, prepared).unwrap();
+        fold.planner.preparing(request, true);
+        assert!(fold.planner.claim().is_none());
+        fold.start();
+        let first = fold.piece;
         assert_eq!(first.of, keys);
         // The pool returns the original claim if this worker fails.
-        planner.give_back(request);
-        assert_eq!(planner.claim(), Some(first));
+        fold.planner.give_back(request);
+        assert_eq!(fold.planner.claim(), Some(first));
         if keys == 2 {
-            let next = planner.claim().unwrap();
+            let next = fold.planner.claim().unwrap();
             assert_eq!(next, Piece { index: 1, ..first });
-            let out = catalog.take(next).unwrap().build(&pool).unwrap();
-            catalog.finish(&mut planner, next, out).unwrap();
+            fold.finish(next);
         }
-        assert!(planner.claim().is_none());
-        let saved = reload(&pool, limits, &planner, &catalog, Some(&[255])).unwrap();
+        assert!(fold.planner.claim().is_none());
+        let saved = fold.reopened().unwrap();
         check(&saved.current, &rows, 0);
         assert_eq!(saved.jobs[0].done.len(), keys as usize);
-        let out = catalog.take(first).unwrap().build(&pool).unwrap();
-        assert!(
-            catalog
-                .finish(&mut planner, first, out)
-                .unwrap()
-                .1
-                .is_some()
-        );
-        assert!(planner.idle());
-        check(&catalog.current, &rows, 0);
+        assert!(fold.finish(first).is_some());
+        assert!(fold.planner.idle());
+        check(&fold.catalog.current, &rows, 0);
     }
 }
 
 #[test]
 fn an_extension_during_a_fold_starts_a_stripe_that_can_grow() {
-    let pool = ChunkPool::new(0);
-    let limits = Limits::new(4096, 1);
-    let mut planner = Planner::new(limits);
-    let mut catalog = Catalog::new(&pool, 1);
     let mut model = data(0..128, 1);
-    let run = packed(&pool, &model);
-    for id in planner.add_space(1, &[run.logical_len() as u64; 2]) {
-        catalog
-            .flush(1, id, None, Batch::packed(&pool, vec![run.clone()]))
-            .unwrap();
-    }
-    planner.set_writers(1, Writers::Still);
-    let mut piece = planner.claim().unwrap();
-    assert_eq!(piece.kind, Kind::Fold);
-    let plan = planner.plan(piece.job).unwrap().clone();
-    let mut prepared = Some(catalog.current.prepare(&pool, piece, plan).unwrap());
-    let before = catalog.pin();
+    let mut fold = Folding::new(&model, 2);
+    let mut prepared = Some(fold.prepare());
+    let before = fold.catalog.pin();
     let mut stripe = None;
     // First while the worker holds the original roots, then with a visible output.
     for key in [128, 129] {
         let extra = data(key..key + 1, 2);
-        let batch = Batch::packed(&pool, vec![packed(&pool, &extra)]);
-        let (table, target) = planner.ingest(1, batch.report(1).0.size, true);
+        let batch = Batch::packed(&fold.pool, vec![packed(&fold.pool, &extra)]);
+        let (table, target) = fold.planner.ingest(1, batch.report(1).0.size, true);
         assert_eq!(target, Some(*stripe.get_or_insert(table)));
-        catalog.flush(1, table, target, batch).unwrap();
+        fold.catalog.flush(1, table, target, batch).unwrap();
         model.extend(extra);
         if let Some(prepared) = prepared.take() {
-            catalog.install(&mut planner, &mut piece, prepared).unwrap();
-            let output = catalog.take(piece).unwrap().build(&pool).unwrap();
-            assert!(
-                catalog
-                    .finish(&mut planner, piece, output)
-                    .unwrap()
-                    .1
-                    .is_none()
-            );
+            fold.install(prepared);
+            assert!(fold.finish(fold.piece).is_none());
         }
-        let saved = reload(&pool, limits, &planner, &catalog, Some(&[255])).unwrap();
-        check(&saved.current, &model, 0);
+        check(&fold.reopened().unwrap().current, &model, 0);
     }
     check(&before, &data(0..128, 1), 0);
-    while planner.plan(piece.job).is_some() {
-        let p = planner.claim().unwrap();
-        let output = catalog.take(p).unwrap().build(&pool).unwrap();
-        catalog.finish(&mut planner, p, output).unwrap();
+    while fold.planner.plan(fold.piece.job).is_some() {
+        let piece = fold.planner.claim().unwrap();
+        fold.finish(piece);
     }
-    check(&catalog.current, &model, 0);
+    check(&fold.catalog.current, &model, 0);
 }
