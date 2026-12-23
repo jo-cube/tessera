@@ -662,7 +662,7 @@ fn scans_keep_their_cut_and_idle_point_pins_expire_on_publication() {
     assert_eq!(idle.get(&a, b"k").unwrap(), Some(&b"one"[..]));
     let mut scan = reader.range(&a, ..);
     a.delete(b"k").unwrap();
-    let pause = e.core.cohorts.pause_worker();
+    let pause = e.core.waves.hooks.pause_flushes();
     assert_eq!(e.core.freeze_if(|_| true), Some(true));
     let deleted = e.snapshot();
     assert!(idle.get(&a, b"k").unwrap().is_none());

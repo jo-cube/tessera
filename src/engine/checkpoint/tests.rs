@@ -1221,7 +1221,7 @@ fn a_drop_during_the_checkpoint_writes_keeps_the_keyspace_at_the_cut() {
     doomed.put(b"b", b"old").unwrap();
     doomed.put(b"c", b"deleted").unwrap();
     engine.flush().unwrap();
-    let pause = engine.core.cohorts.pause_worker();
+    let pause = engine.core.waves.hooks.pause_flushes();
     doomed.put(b"d", b"second run").unwrap();
     engine.core.rotate_all(None, 0, true);
     doomed.put(b"b", b"in memory").unwrap();
@@ -1254,7 +1254,7 @@ fn a_drop_during_the_checkpoint_writes_keeps_the_keyspace_at_the_cut() {
     crate::test_support::wait_until(|| accounting() == baseline);
     let (core, _) = recover(&dir, &Options::default()).unwrap().unwrap();
     // Held until the end, so the recovered cohorts stay unflushed.
-    std::mem::forget(core.cohorts.pause_worker());
+    std::mem::forget(core.waves.hooks.pause_flushes());
     let recovered = Engine::start(core, &Options::default(), None, None).unwrap();
     assert_eq!(recovered.keyspaces(), ["doomed", "kept"]);
     assert_eq!(every_keyspace(&recovered), expected);
@@ -1263,7 +1263,7 @@ fn a_drop_during_the_checkpoint_writes_keeps_the_keyspace_at_the_cut() {
     assert!(pool.picture(r_doomed.id()).unwrap().storage().1 > 0);
     assert_eq!(recovered.core.cohorts.visible().len(), 2);
     drop(r_doomed);
-    drop(recovered.core.cohorts.pause_worker());
+    drop(recovered.core.waves.hooks.pause_flushes());
     recovered.close().unwrap();
     fs::remove_dir_all(dir).unwrap();
 }

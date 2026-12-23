@@ -49,10 +49,6 @@ struct QueueState {
     in_release: Vec<u64>,
     /// The ID the active tables take when they freeze.
     active_id: u128,
-    #[cfg(test)]
-    stop: bool,
-    #[cfg(test)]
-    worker_paused: bool,
 }
 
 impl QueueState {
@@ -79,10 +75,9 @@ pub(super) struct CohortQueue {
     failed: AtomicBool,
     max_frozen: usize,
     state: PaddedState,
-    #[cfg(test)]
-    unpaused_cv: Condvar,
     room_cv: Condvar,
     released_cv: Condvar,
+    /// Calls that had to wait.
     #[cfg(test)]
     pub(super) waits: AtomicUsize,
 }
@@ -113,8 +108,6 @@ impl CohortQueue {
                 active_id: super::checkpoint::new_run_id(),
                 ..QueueState::default()
             })),
-            #[cfg(test)]
-            unpaused_cv: Condvar::new(),
             room_cv: Condvar::new(),
             released_cv: Condvar::new(),
             #[cfg(test)]
@@ -151,16 +144,10 @@ impl CohortQueue {
         self.show(s, older.chain([cohort]).collect());
     }
 
-    fn wait_while(
-        &self,
-        cv: &Condvar,
-        count: bool,
-        mut check: impl FnMut(&QueueState) -> Option<bool>,
-    ) -> bool {
+    fn wait_while(&self, cv: &Condvar, mut check: impl FnMut(&QueueState) -> Option<bool>) -> bool {
         let mut s = self.lock();
         #[cfg(test)]
-        let mut counted = !count;
-        let _ = count;
+        let mut counted = false;
         loop {
             if let Some(done) = check(&s) {
                 return done;
@@ -253,7 +240,7 @@ impl CohortQueue {
     /// Waits for room, `seen` epoch advance or cancellation; returns `false`
     /// if the worker failed with a frozen cohort still queued.
     pub(super) fn wait_room(&self, seen: Option<u64>, cancelled: impl Fn() -> bool) -> bool {
-        self.wait_while(&self.room_cv, true, |s| {
+        self.wait_while(&self.room_cv, |s| {
             let room = s.draining == 0 && s.visible.len() < self.max_frozen;
             if cancelled() || seen.is_some_and(|e| s.frozen_epoch != e) || room {
                 Some(true)
@@ -271,7 +258,7 @@ impl CohortQueue {
 
     /// As `wait_released`, also returning `true` when the caller cancels.
     pub(super) fn wait_released_until(&self, target: u64, cancelled: impl Fn() -> bool) -> bool {
-        self.wait_while(&self.released_cv, true, |s| {
+        self.wait_while(&self.released_cv, |s| {
             if cancelled() || s.released_epoch() >= target {
                 Some(true)
             } else {
@@ -280,11 +267,6 @@ impl CohortQueue {
         })
     }
 
-    #[cfg(test)]
-    pub(super) fn stop(&self) {
-        self.lock().stop = true;
-        self.unpaused_cv.notify_all();
-    }
     /// Pairs with the predicates checked under the queue mutex before parking.
     pub(super) fn wake_writers(&self) {
         drop(self.lock());
@@ -300,18 +282,6 @@ impl CohortQueue {
             self.released_cv.notify_all();
         }
     }
-    #[cfg(test)]
-    pub(super) fn wait_unpaused(&self) {
-        self.wait_while(&self.unpaused_cv, false, |s| {
-            (!s.worker_paused || s.stop).then_some(true)
-        });
-    }
-
-    #[cfg(test)]
-    pub(super) fn pause_worker(&self) -> WorkerPause<'_> {
-        self.lock().worker_paused = true;
-        WorkerPause(self)
-    }
 }
 
 /// Marks a published cohort `Released` once its tables drop.
@@ -320,16 +290,6 @@ impl Drop for ReleaseGuard<'_> {
     fn drop(&mut self) {
         self.0.lock().in_release.retain(|&epoch| epoch != self.1);
         self.0.released_cv.notify_all();
-    }
-}
-
-#[cfg(test)]
-pub(super) struct WorkerPause<'a>(&'a CohortQueue);
-#[cfg(test)]
-impl Drop for WorkerPause<'_> {
-    fn drop(&mut self) {
-        self.0.lock().worker_paused = false;
-        self.0.unpaused_cv.notify_all();
     }
 }
 

@@ -4,6 +4,7 @@
 use super::batch::wide::Event;
 use super::planner::Piece;
 use super::{Arc, CompactionError, Mutex};
+use std::sync::Condvar;
 use std::sync::atomic::AtomicUsize;
 
 enum Set<A, R> {
@@ -97,4 +98,29 @@ pub(super) struct PoolHooks {
     pub(super) after_fold_publish: Hook,
     /// As a writer begins to wait for memory.
     pub(super) on_memory_wait: Hook,
+    paused: Mutex<bool>,
+    resumed: Condvar,
+}
+
+/// Keeps the pool from flushing until it is dropped.
+pub(super) struct FlushPause<'a>(&'a PoolHooks);
+
+impl PoolHooks {
+    pub(super) fn pause_flushes(&self) -> FlushPause<'_> {
+        *self.paused.lock().unwrap() = true;
+        FlushPause(self)
+    }
+
+    /// Called by the pool before it takes a slice of a table to flush.
+    pub(super) fn pass_flush_pause(&self) {
+        let paused = self.paused.lock().unwrap();
+        drop(self.resumed.wait_while(paused, |paused| *paused).unwrap());
+    }
+}
+
+impl Drop for FlushPause<'_> {
+    fn drop(&mut self) {
+        *self.0.paused.lock().unwrap() = false;
+        self.0.resumed.notify_all();
+    }
 }

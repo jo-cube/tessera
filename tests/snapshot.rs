@@ -239,7 +239,7 @@ fn a_released_table_is_charged_whole_until_its_last_snapshot_goes() {
     assert_eq!(engine.engine_stats().retained_bytes, full);
 
     ks.put(b"seen", b"2").unwrap();
-    let pause = engine.core.cohorts.pause_worker();
+    let pause = engine.core.waves.hooks.pause_flushes();
     assert_eq!(engine.core.freeze_if(|_| true), Some(true));
     let whole = engine.snapshot();
     let frozen = engine.engine_stats().frozen.unwrap().charged;

@@ -33,7 +33,7 @@ impl Pool {
         piece: Piece,
     ) -> Result<Option<Replaced<'a>>, CompactionError> {
         #[cfg(test)]
-        core.cohorts.wait_unpaused();
+        self.hooks.pass_flush_pause();
         let (cohort, plan) = self.cut_table(piece);
         let slice = plan
             .build(core, &cohort, piece.index as usize)

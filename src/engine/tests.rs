@@ -38,7 +38,7 @@ fn scans_reuse_reader_cursor_capacity_after_early_drop_and_source_release() {
     let ks = engine.ks();
     ks.put(b"a", b"old").unwrap();
     ks.put(b"b", b"deleted").unwrap();
-    let pause = engine.core.cohorts.pause_worker();
+    let pause = engine.core.waves.hooks.pause_flushes();
     assert_eq!(engine.core.freeze_if(|_| true), Some(true));
     ks.put(b"a", b"new").unwrap();
     ks.delete(b"b").unwrap();

@@ -61,7 +61,7 @@ fn a_checkpoint_flushes_nothing_and_recovers_unflushed_records() {
         a.put(&i.to_be_bytes(), b"run").unwrap();
     }
     engine.flush().unwrap();
-    let pause = engine.core.cohorts.pause_worker();
+    let pause = engine.core.waves.hooks.pause_flushes();
     a.put(&1u32.to_be_bytes(), b"frozen").unwrap();
     a.delete(&2u32.to_be_bytes()).unwrap();
     b.put(b"x", b"frozen").unwrap();
@@ -89,7 +89,7 @@ fn a_checkpoint_flushes_nothing_and_recovers_unflushed_records() {
 
     let (core, _) = recover(&dir, &partitions(3)).unwrap().unwrap();
     // Held until resumed below, so the recovered cohorts stay unflushed.
-    std::mem::forget(core.cohorts.pause_worker());
+    std::mem::forget(core.waves.hooks.pause_flushes());
     let recovered = Engine::start(core, &partitions(3), None, None).unwrap();
     assert_eq!(recovered.keyspaces(), ["a", "b"]);
     assert_eq!(every_keyspace(&recovered), expected);
@@ -99,7 +99,7 @@ fn a_checkpoint_flushes_nothing_and_recovers_unflushed_records() {
     drop(cohorts);
     recovered.checkpoint_to(&dir).unwrap();
     assert_eq!(manifest(&dir).tables, tables);
-    drop(recovered.core.cohorts.pause_worker());
+    drop(recovered.core.waves.hooks.pause_flushes());
     recovered.flush().unwrap();
     assert_eq!(recovered.engine_stats().frozen_tables, 0);
     assert_eq!(every_keyspace(&recovered), expected);

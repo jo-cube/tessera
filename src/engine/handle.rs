@@ -111,8 +111,6 @@ impl Shared {
         for handle in workers.drain(..) {
             let _ = handle.join();
         }
-        #[cfg(test)]
-        self.core.cohorts.stop();
         self.core.waves.verdict()
     }
 }

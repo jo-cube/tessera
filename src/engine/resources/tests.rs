@@ -181,7 +181,7 @@ fn memtable_ledger_follows_writes_freeze_views_and_final_drop() {
     let before = core.snapshot();
     core.put(b"later", &[2; 4096]).unwrap();
     assert_memtable_ledger(core, (64 << 10) - 1);
-    let pause = core.cohorts.pause_worker();
+    let pause = core.waves.hooks.pause_flushes();
     assert_eq!(core.freeze_if(|_| true), Some(true));
     assert_memtable_ledger(core, 0);
     drop(pause);
@@ -191,7 +191,7 @@ fn memtable_ledger_follows_writes_freeze_views_and_final_drop() {
     assert_memtable_ledger(core, 0);
 
     core.put(b"whole", &[3; 4096]).unwrap();
-    let pause = core.cohorts.pause_worker();
+    let pause = core.waves.hooks.pause_flushes();
     assert_eq!(core.freeze_if(|_| true), Some(true));
     let after = core.snapshot();
     drop(pause);
@@ -502,7 +502,7 @@ fn a_snapshot_of_any_moment_holds_a_flushed_table_whole() {
     let reused = core.snapshot();
     assert!(first.tables[0].same(&reused.tables[0]));
     core.put(b"other", &[2; 4096]).unwrap();
-    let pause = core.cohorts.pause_worker();
+    let pause = core.waves.hooks.pause_flushes();
     assert_eq!(core.freeze_if(|_| true), Some(true));
     let table = Arc::clone(core.cohorts.visible().last().unwrap().table(0).unwrap());
     assert_eq!(Arc::strong_count(&table), 2, "the cohort and this");
@@ -515,7 +515,7 @@ fn a_snapshot_of_any_moment_holds_a_flushed_table_whole() {
     assert_eq!(core.stats().snapshot_bytes, 0);
 
     core.put(b"key", &[3; 4096]).unwrap();
-    let pause = core.cohorts.pause_worker();
+    let pause = core.waves.hooks.pause_flushes();
     assert_eq!(core.freeze_if(|_| true), Some(true));
     let whole = core.snapshot();
     let charged = core
@@ -544,7 +544,7 @@ fn retired_memtables_follow_the_surviving_views() {
         core.put(b"key", &[1; 4096]).unwrap();
         let before = core.snapshot();
         core.put(b"key", &[2; 4096]).unwrap();
-        let pause = core.cohorts.pause_worker();
+        let pause = core.waves.hooks.pause_flushes();
         assert_eq!(core.freeze_if(|_| true), Some(true));
         let whole = core.snapshot();
         drop(pause);
