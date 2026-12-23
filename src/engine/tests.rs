@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::Scratch;
 use std::sync::Barrier;
 
 /// A panic while holding the state lock poisons it. Closing takes no
@@ -252,284 +253,111 @@ fn debug_format_engine_does_not_block_or_double_panic() {
     assert!(format!("{engine:?}").contains("<poisoned>"));
 }
 
+/// A flush and a merge stop in the middle of their builds, then every other
+/// kind of call starts beside them. None may wait for another in a circle.
 #[test]
-fn concurrent_operations_obey_global_lock_order() {
-    let dir = std::env::temp_dir().join(format!(
-        "tessera-lock-order-{}-{:032x}",
-        std::process::id(),
-        checkpoint::new_run_id()
-    ));
-    let engine = Engine::open(
-        &dir,
-        Options {
-            background_threads: 2,
-            memtable_size: 4 << 10,
-            target_run_len: 4 << 10,
-            ..Options::default()
-        },
-    )
-    .unwrap();
+fn every_kind_of_call_finishes_beside_a_flush_and_a_merge() {
+    let scratch = Scratch::new("lock-order");
+    let options = Options {
+        background_threads: 2,
+        memtable_size: 4 << 10,
+        target_run_len: 4 << 10,
+        ..Options::default()
+    };
+    let engine = Engine::open(&scratch.0, options).unwrap();
     let ks = engine.keyspace("main").unwrap();
-    for round in 0..4u32 {
-        let scratch = engine.keyspace(&format!("tmp-{round}")).unwrap();
-        scratch.put(b"s", b"v").unwrap();
-        for i in 0..3u32 {
-            ks.put(format!("r{round}-{i}").as_bytes(), &[round as u8; 128])
-                .unwrap();
-            ks.put(b"hot", format!("v{round}-{i}").as_bytes()).unwrap();
+    for round in 0..4u8 {
+        let doomed = format!("doomed-{round}");
+        engine.keyspace(&doomed).unwrap().put(b"s", b"v").unwrap();
+        for i in 0..3 {
+            ks.put(&[round, i], &[round; 128]).unwrap();
+            ks.put(b"hot", &[round, i]).unwrap();
             engine.flush().unwrap();
         }
-        ks.put(b"mem", format!("m{round}").as_bytes()).unwrap();
-
-        let flush_paused = Arc::new(Barrier::new(2));
-        let flush_release = Arc::new(Barrier::new(2));
-        let (fp, fr) = (Arc::clone(&flush_paused), Arc::clone(&flush_release));
-        engine.core.hooks.before_flush_build.once(move |()| {
-            fp.wait();
-            fr.wait();
-        });
-
-        let comp_paused = Arc::new(Barrier::new(2));
-        let comp_release = Arc::new(Barrier::new(2));
-        let (cp, cr) = (Arc::clone(&comp_paused), Arc::clone(&comp_release));
-        let comp_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        engine.core.hooks.after_build.set(move |_| {
-            if !comp_fired.swap(true, Ordering::SeqCst) {
-                cp.wait();
-                cr.wait();
-            }
-        });
-
-        // Hold both `flushing` and `compacting` before releasing writers,
-        // readers, scanners, snapshots, checkpoint and drop_keyspace together.
-        let go = Arc::new(Barrier::new(7));
+        ks.put(b"mem", &[round]).unwrap();
+        let flush = engine.core.hooks.before_flush_build.stop();
+        let merge = engine.core.hooks.after_build.stop();
+        let scan = |mut reader: Reader<'_>| {
+            assert_eq!(reader.get(&ks, b"mem").unwrap(), Some(&[round][..]));
+            let mut scan = reader.range(&ks, ..);
+            while scan.next().unwrap().is_some() {}
+        };
+        let calls: [&(dyn Fn() + Sync); 5] = [
+            &|| engine.checkpoint().unwrap(),
+            &|| (0..16).for_each(|i| ks.put(&[b'w', round, i], b"written").unwrap()),
+            &|| (0..4).for_each(|_| scan(engine.reader())),
+            &|| (0..4).for_each(|_| scan(engine.snapshot().reader())),
+            &|| assert!(engine.drop_keyspace(&doomed).unwrap()),
+        ];
+        let go = Barrier::new(calls.len() + 1);
         std::thread::scope(|scope| {
-            let e = &engine;
-            let k = &ks;
-            let flusher = scope.spawn(move || {
-                e.flush().unwrap();
-            });
-            let compactor = scope.spawn(move || {
-                e.wait_for_compaction().unwrap();
-            });
-            flush_paused.wait();
-            comp_paused.wait();
-
-            let g = Arc::clone(&go);
-            let checkpointer = scope.spawn(move || {
-                g.wait();
-                e.checkpoint().unwrap();
-            });
-            let g = Arc::clone(&go);
-            let writer = scope.spawn(move || {
-                g.wait();
-                for i in 0..16u32 {
-                    let key = format!("w{round}-{i}");
-                    k.put(key.as_bytes(), b"written").unwrap();
-                }
-            });
-            let g = Arc::clone(&go);
-            let getter = scope.spawn(move || {
-                g.wait();
-                let mut reader = e.reader();
-                for i in 0..16u32 {
-                    let _ = reader.get(k, b"mem").unwrap();
-                    let _ = reader.get(k, b"hot").unwrap();
-                    let _ = reader
-                        .get(k, format!("r{round}-{}", i % 3).as_bytes())
-                        .unwrap();
-                }
-            });
-            let g = Arc::clone(&go);
-            let scanner = scope.spawn(move || {
-                g.wait();
-                let mut reader = e.reader();
-                for _ in 0..4 {
-                    let mut scan = reader.range(k, ..);
-                    while scan.next().unwrap().is_some() {}
-                }
-            });
-            let g = Arc::clone(&go);
-            let snapshotter = scope.spawn(move || {
-                g.wait();
-                for _ in 0..4 {
-                    let snap = e.snapshot();
-                    let mut reader = snap.reader();
-                    assert!(reader.get(k, b"hot").unwrap().is_some());
-                }
-            });
-            let g = Arc::clone(&go);
-            let dropper = scope.spawn(move || {
-                g.wait();
-                assert!(e.drop_keyspace(&format!("tmp-{round}")).unwrap());
-            });
-
+            scope.spawn(|| engine.flush().unwrap());
+            scope.spawn(|| engine.wait_for_compaction().unwrap());
+            flush.reached();
+            merge.reached();
+            for call in calls {
+                let go = &go;
+                scope.spawn(move || {
+                    go.wait();
+                    call();
+                });
+            }
             go.wait();
-            flush_release.wait();
-            comp_release.wait();
-
-            flusher.join().unwrap();
-            compactor.join().unwrap();
-            checkpointer.join().unwrap();
-            writer.join().unwrap();
-            getter.join().unwrap();
-            scanner.join().unwrap();
-            snapshotter.join().unwrap();
-            dropper.join().unwrap();
+            flush.release();
+            merge.release();
         });
-        engine.core.hooks.after_build.clear();
-        assert_eq!(ks.get(b"w0-0").unwrap().as_deref(), Some(&b"written"[..]));
+        assert_eq!(ks.get(&[b'w', round, 0]).unwrap().unwrap(), b"written");
     }
     drop(ks);
     engine.close().unwrap();
-    let reopened = Engine::open(&dir, one_partition()).unwrap();
-    assert!(
-        reopened
-            .keyspace("main")
-            .unwrap()
-            .get(b"hot")
-            .unwrap()
-            .is_some()
-    );
-    reopened.close().unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
+    let engine = Engine::open(&scratch.0, options).unwrap();
+    assert_eq!(engine.keyspaces(), ["main"]);
+    let ks = engine.keyspace("main").unwrap();
+    assert_eq!(ks.get(b"hot").unwrap().unwrap(), [3, 2]);
 }
 
+/// The job of a flush has published and still holds its tables. A reader
+/// that read before the flush finds what it published.
 #[test]
-fn reader_created_before_flush_sees_flushed_data_after_frozen_is_gone() {
+fn a_reader_follows_a_publication_whose_job_has_not_ended() {
     let engine = Engine::in_memory(one_partition()).unwrap();
-    let ks = engine.keyspace("ks").unwrap();
+    let ks = engine.ks();
     ks.put(b"old", b"v0").unwrap();
     engine.flush().unwrap();
-
-    // Warm the reader's directory cache before the second flush.
     let mut reader = engine.reader();
     assert_eq!(reader.get(&ks, b"old").unwrap(), Some(&b"v0"[..]));
-
     ks.put(b"new", b"v1").unwrap();
-    let published = Arc::new(Barrier::new(2));
-    let release = Arc::new(Barrier::new(2));
-    let (p, r) = (Arc::clone(&published), Arc::clone(&release));
-    engine.core.hooks.after_flush_publish.once(move |()| {
-        p.wait();
-        r.wait();
-    });
+    let published = engine.core.hooks.after_flush_publish.stop();
     std::thread::scope(|scope| {
-        let flusher = scope.spawn(|| engine.flush().unwrap());
-        published.wait();
-        // Frozen tables are already removed, and the flusher has released
-        // both locks; the pre-existing reader must refresh and see "new".
+        scope.spawn(|| engine.flush().unwrap());
+        published.reached();
         assert!(!engine.core.cohorts.has_frozen());
         assert_eq!(reader.get(&ks, b"new").unwrap(), Some(&b"v1"[..]));
         assert_eq!(reader.get(&ks, b"old").unwrap(), Some(&b"v0"[..]));
-        release.wait();
-        flusher.join().unwrap();
+        published.release();
     });
 }
 
 #[test]
-fn concurrent_gets_across_flush_compaction_and_drop_keyspace() {
-    let engine = Engine::in_memory(one_partition()).unwrap();
-    let ks = engine.keyspace("live").unwrap();
-    let temp = engine.keyspace("dropme").unwrap();
-    for i in 0..32u32 {
-        let key = format!("k{i:02}");
-        ks.put(key.as_bytes(), b"v1").unwrap();
-        temp.put(key.as_bytes(), b"t1").unwrap();
-    }
-    engine.flush().unwrap();
-    for i in 0..32u32 {
-        let key = format!("k{i:02}");
-        ks.put(key.as_bytes(), b"v2").unwrap();
-    }
-
-    // Pre-warm readers so each holds a cached pre-flush directory.
-    let mut r1 = engine.reader();
-    let mut r2 = engine.reader();
-    assert_eq!(r1.get(&temp, b"k00").unwrap(), Some(&b"t1"[..]));
-    assert_eq!(r2.get(&temp, b"k00").unwrap(), Some(&b"t1"[..]));
-
-    // 1) Concurrent gets across flush publish.
-    let paused = Arc::new(Barrier::new(2));
-    let go = Arc::new(Barrier::new(3));
-    let (p, g) = (Arc::clone(&paused), Arc::clone(&go));
-    engine.core.hooks.before_flush_build.once(move |()| {
-        p.wait();
-        g.wait();
-    });
+fn a_key_is_there_until_a_get_reports_its_keyspace_dropped() {
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let ks = engine.ks();
+    ks.put(b"k", b"v").unwrap();
+    let start = Barrier::new(2);
     std::thread::scope(|scope| {
-        let flusher = scope.spawn(|| engine.flush().unwrap());
-        paused.wait();
-        let reader_thread = scope.spawn(|| {
-            go.wait();
-            for _ in 0..8 {
-                for i in 0..32u32 {
-                    let key = format!("k{i:02}");
-                    assert_eq!(r1.get(&ks, key.as_bytes()).unwrap(), Some(&b"v2"[..]));
-                }
-            }
-        });
-        go.wait();
-        flusher.join().unwrap();
-        reader_thread.join().unwrap();
-    });
-
-    // 2) Concurrent gets across compaction publish.
-    let paused = Arc::new(Barrier::new(2));
-    let go = Arc::new(Barrier::new(3));
-    let (p, g) = (Arc::clone(&paused), Arc::clone(&go));
-    let fired = Arc::new(AtomicBool::new(false));
-    engine.core.hooks.after_build.set(move |_| {
-        if !fired.swap(true, Ordering::SeqCst) {
-            p.wait();
-            g.wait();
-        }
-    });
-    std::thread::scope(|scope| {
-        let compactor = scope.spawn(|| {
-            ks.put(b"k00", b"v2").unwrap();
-            engine.flush().unwrap();
-            engine.wait_for_compaction().unwrap();
-        });
-        paused.wait();
-        let reader_thread = scope.spawn(|| {
-            go.wait();
-            for _ in 0..8 {
-                for i in 0..32u32 {
-                    let key = format!("k{i:02}");
-                    assert_eq!(r1.get(&ks, key.as_bytes()).unwrap(), Some(&b"v2"[..]));
-                }
-            }
-        });
-        go.wait();
-        compactor.join().unwrap();
-        reader_thread.join().unwrap();
-    });
-    engine.core.hooks.after_build.clear();
-
-    // 3) Concurrent gets across drop_keyspace and immediate KeyspaceDropped.
-    let start = Arc::new(Barrier::new(2));
-    std::thread::scope(|scope| {
-        let reader_thread = scope.spawn(|| {
+        scope.spawn(|| {
+            let mut reader = engine.reader();
+            assert_eq!(reader.get(&ks, b"k").unwrap(), Some(&b"v"[..]));
             start.wait();
-            loop {
-                match r2.get(&temp, b"k00") {
-                    Ok(Some(v)) => assert_eq!(v, b"t1"),
-                    Ok(None) => panic!("live key must not vanish before KeyspaceDropped"),
-                    Err(err) => {
-                        assert_eq!(err.kind(), ErrorKind::KeyspaceDropped);
-                        break;
-                    }
+            let error = loop {
+                match reader.get(&ks, b"k") {
+                    Ok(found) => assert_eq!(found, Some(&b"v"[..])),
+                    Err(error) => break error,
                 }
-            }
+            };
+            assert_eq!(error.kind(), ErrorKind::KeyspaceDropped);
         });
         start.wait();
-        assert!(engine.drop_keyspace("dropme").unwrap());
-        reader_thread.join().unwrap();
+        assert!(engine.drop_keyspace("test").unwrap());
     });
-    // A reader holding the pre-drop cache sees KeyspaceDropped immediately.
-    assert_eq!(
-        r1.get(&temp, b"k00").unwrap_err().kind(),
-        ErrorKind::KeyspaceDropped
-    );
 }

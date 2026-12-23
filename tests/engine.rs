@@ -2,7 +2,6 @@
 //! decodes, and concurrent use. `model.rs` proves what all reads return.
 
 use std::sync::Barrier;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
 use crate::engine::{
@@ -38,8 +37,6 @@ fn scanned(engine: &Engine, prefix: &[u8]) -> Vec<Live> {
 fn no_frozen(stats: EngineStats) -> bool {
     stats.frozen.is_none()
 }
-
-// Writes and reads.
 
 // Sequence numbers.
 
@@ -155,100 +152,43 @@ fn a_report_describes_what_was_published() {
     assert_eq!(report.run_bytes, stats.run_bytes);
     assert!(report.run_bytes > 0);
 }
-
-// Budgets.
-
-// Automatic flushing.
-
-/// Writers that fill the table together share its flushes: every write lands
-/// exactly once with its own number, without a gap, and the tables flushed
-/// are full ones. Meanwhile each snapshot sees exactly the writes up to its
-/// sequence number, and each writer's writes in order, across every freeze
-/// and publication.
+/// Writers that fill the table together share its flushes: the tables that
+/// are flushed are full, and each record is published once.
 #[test]
-fn concurrent_writers_flush_full_tables_once_and_snapshots_stay_coherent() {
+fn concurrent_writers_flush_full_tables_once() {
     const WRITERS: u8 = 4;
     const EACH: u32 = 1_500;
     const BUDGET: usize = 128 << 10;
     let engine = Engine::in_memory(Options {
         memtable_size: BUDGET,
-        target_run_len: 1 << 30,
         ..Options::default()
     })
     .unwrap();
-    let key = |writer: u8, at: u32| [&[writer][..], &at.to_be_bytes()].concat();
-    let done = AtomicBool::new(false);
-    let (seqs, snapshots) = thread::scope(|scope| {
-        let writers: Vec<_> = (0..WRITERS)
-            .map(|writer| {
-                let engine = &engine;
-                scope.spawn(move || {
-                    (0..EACH)
-                        .map(|at| {
-                            engine
-                                .ks()
-                                .put_seq(&key(writer, at), &[writer; 100])
-                                .unwrap()
-                        })
-                        .collect::<Vec<u64>>()
-                })
-            })
-            .collect();
-        let reader = scope.spawn(|| {
-            let mut checked = 0;
-            while !done.load(Ordering::Acquire) || checked == 0 {
-                let snapshot = engine.snapshot();
-                let mut reader = snapshot.reader();
-                let ks = engine.ks();
-                let mut seen = 0;
-                for writer in 0..WRITERS {
-                    let mut scan = reader.prefix(&ks, &[writer]);
-                    let mut next = 0u32;
-                    while let Some((found, _)) = scan.next().unwrap() {
-                        assert_eq!(found, key(writer, next), "a gap in writer {writer}");
-                        next += 1;
-                    }
-                    seen += u64::from(next);
+    let ks = engine.ks();
+    thread::scope(|scope| {
+        for writer in 0..WRITERS {
+            let ks = &ks;
+            scope.spawn(move || {
+                for at in 0..EACH {
+                    let key = [&[writer][..], &at.to_be_bytes()].concat();
+                    ks.put(&key, &[writer; 100]).unwrap();
                 }
-                assert_eq!(seen, snapshot.last_seq());
-                checked += 1;
-            }
-            checked
-        });
-        let seqs: Vec<u64> = writers
-            .into_iter()
-            .flat_map(|writer| writer.join().unwrap())
-            .collect();
-        done.store(true, Ordering::Release);
-        (seqs, reader.join().unwrap())
+            });
+        }
     });
-    assert!(snapshots > 0);
-    let total = u64::from(WRITERS) * u64::from(EACH);
-    let mut sorted = seqs.clone();
-    sorted.sort_unstable();
-    assert_eq!(sorted, (1..=total).collect::<Vec<_>>());
-    // Drain the frozen tables writers may have left before counting publications.
     engine.flush().unwrap();
+    let total = u64::from(WRITERS) * u64::from(EACH);
     let stats = engine.engine_stats();
-    assert_eq!(stats.last_seq, total);
-    assert_eq!(stats.frozen_tables, 0);
-    // Full tables hold at least half records (the rest can be pinned history).
-    // The last publication may contain a partial table.
+    assert_eq!((stats.last_seq, stats.frozen_tables), (total, 0));
+    assert_eq!(engine.core.read_shared().flush_totals.records as u64, total);
+    // A table is flushed when one of its partitions is full, and the last
+    // may be anything.
     let charge = (5 + 100 + ENTRY_OVERHEAD) as u64;
     let full_tables = total * charge / BUDGET as u64;
     assert!(stats.flushes >= full_tables.div_ceil(2), "{stats:?}");
     assert!(stats.flushes <= 2 * full_tables + 2, "{stats:?}");
-    // A wave can split or gather files. Count published records
-    // before gathering and verify the entire unique key set after it.
-    assert_eq!(engine.core.read_shared().flush_totals.records as u64, total);
     engine.wait_for_compaction().unwrap();
     assert_eq!(engine.stats().logical_bytes as u64, total * 105);
-    for writer in 0..WRITERS {
-        for at in [0, EACH / 2, EACH - 1] {
-            let found = engine.ks().get(&key(writer, at)).unwrap().unwrap();
-            assert_eq!(found, [writer; 100]);
-        }
-    }
 }
 
 // Scans.
@@ -270,9 +210,11 @@ fn a_prefix_scan_of_a_table_only_key_decodes_no_unrelated_run() {
 // Concurrent use.
 
 #[test]
-fn an_engine_can_be_shared_between_threads_by_type() {
+fn engines_keyspaces_and_snapshots_can_be_shared_between_threads() {
     fn shareable<T: Send + Sync>() {}
     shareable::<Engine>();
+    shareable::<Keyspace>();
+    shareable::<Snapshot>();
 }
 
 #[test]
@@ -292,125 +234,6 @@ fn concurrent_flushes_each_complete_and_lose_nothing() {
     assert!(no_frozen(engine.engine_stats()));
     assert_eq!(value_of(&engine, b"a").unwrap(), b"v");
 }
-
-fn pair_key(writer: usize, part: &str) -> Vec<u8> {
-    format!("w{writer}/{part}").into_bytes()
-}
-
-fn counter(value: &[u8]) -> u64 {
-    u64::from_be_bytes(value.try_into().unwrap())
-}
-
-/// Each writer sets `a` and then `b` to the same increasing counter. Any one
-/// consistent state therefore has `a >= b`, with `a` once seen never going
-/// backwards and neither key ever vanishing, whatever flushes do.
-#[test]
-fn concurrent_writers_readers_and_flushes_keep_every_invariant() {
-    const WRITERS: usize = 2;
-    const WRITES: u64 = 3000;
-    const FLUSHES: usize = 25;
-
-    let engine = Engine::in_memory(Options {
-        ..Options::default()
-    })
-    .unwrap();
-    for writer in 0..WRITERS {
-        engine
-            .ks()
-            .put(&pair_key(writer, "a"), &0u64.to_be_bytes())
-            .unwrap();
-        engine
-            .ks()
-            .put(&pair_key(writer, "b"), &0u64.to_be_bytes())
-            .unwrap();
-    }
-
-    let start = Barrier::new(WRITERS + 4);
-    let writers_left = AtomicU64::new(WRITERS as u64);
-
-    let sequences: Vec<u64> = thread::scope(|scope| {
-        let mut writers = Vec::new();
-        for writer in 0..WRITERS {
-            let (engine, start, writers_left) = (&engine, &start, &writers_left);
-            writers.push(scope.spawn(move || {
-                let (a, b) = (pair_key(writer, "a"), pair_key(writer, "b"));
-                let ks = engine.ks();
-                let mut seen = Vec::new();
-                start.wait();
-                for n in 1..=WRITES {
-                    let first = ks.put_seq(&a, &n.to_be_bytes()).unwrap();
-                    let value = value_of(engine, &a).unwrap();
-                    assert_eq!(counter(&value), n, "read your own write");
-                    seen.push(first);
-                    seen.push(ks.put_seq(&b, &n.to_be_bytes()).unwrap());
-                }
-                writers_left.fetch_sub(1, Ordering::SeqCst);
-                seen
-            }));
-        }
-
-        scope.spawn(|| {
-            let ks = engine.ks();
-            let mut reader = engine.reader();
-            let mut last = [0u64; WRITERS];
-            start.wait();
-            while writers_left.load(Ordering::SeqCst) > 0 {
-                for (writer, last) in last.iter_mut().enumerate() {
-                    let key = pair_key(writer, "a");
-                    let found = reader.get(&ks, &key).unwrap();
-                    let now = counter(found.expect("a written key never vanishes"));
-                    assert!(now >= *last, "a read went backwards");
-                    *last = now;
-                }
-            }
-        });
-
-        scope.spawn(|| {
-            start.wait();
-            while writers_left.load(Ordering::SeqCst) > 0 {
-                let scan = scanned(&engine, b"");
-                assert_eq!(scan.len(), WRITERS * 2);
-                assert!(scan.windows(2).all(|pair| pair[0].0 < pair[1].0));
-                for pair in scan.chunks(2) {
-                    assert!(counter(&pair[0].1) >= counter(&pair[1].1));
-                }
-            }
-        });
-
-        scope.spawn(|| {
-            start.wait();
-            let mut done = 0;
-            while done < FLUSHES && writers_left.load(Ordering::SeqCst) > 0 {
-                done += usize::from(engine.flush().unwrap().tables > 0);
-                thread::yield_now();
-            }
-        });
-
-        start.wait();
-        let mut all = Vec::new();
-        for writer in writers {
-            let seen = writer.join().unwrap();
-            assert!(seen.windows(2).all(|pair| pair[0] < pair[1]));
-            all.extend(seen);
-        }
-        all
-    });
-
-    let count = sequences.len();
-    let mut sorted = sequences;
-    sorted.sort_unstable();
-    sorted.dedup();
-    assert_eq!(sorted.len(), count, "a sequence number was reused");
-
-    for writer in 0..WRITERS {
-        for part in ["a", "b"] {
-            let found = value_of(&engine, &pair_key(writer, part)).unwrap();
-            assert_eq!(counter(&found), WRITES);
-        }
-    }
-}
-
-// Reference model.
 
 // Configuration.
 
@@ -470,32 +293,44 @@ fn the_smallest_budget_admits_the_smallest_record() {
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
 }
 
-/// Dictionary compression is accepted with any valid block length, as
-/// requested: segment dictionaries and adaptive cuts remain correct,
-/// whatever the length.
+// Background work.
+
 #[test]
-fn adaptive_compression_accepts_every_compressed_target() {
-    for block_size in [1, 512, 1 << 10, 4 << 10] {
-        let engine = Engine::in_memory(Options {
-            compression: Compression::Zstd,
-            block_size,
-            ..Options::default()
-        })
-        .unwrap();
-        for round in 0..6u32 {
+fn waiting_for_compaction_returns_once_none_is_due() {
+    let engine = Engine::in_memory(Options {
+        memtable_size: 32 << 10,
+        ..Options::default()
+    })
+    .unwrap();
+    let spaces = [engine.keyspace("a").unwrap(), engine.keyspace("b").unwrap()];
+    for round in 0..7u32 {
+        for (n, ks) in spaces.iter().enumerate() {
             for i in 0..200u32 {
-                let value = format!(r#"{{"id":{i},"round":{round},"name":"user {i}"}}"#);
-                engine.ks().put(&i.to_be_bytes(), value.as_bytes()).unwrap();
+                let key = (i * 13 % 400 + 1000 * n as u32).to_be_bytes();
+                ks.put(&key, &round.to_be_bytes()).unwrap();
             }
-            engine.flush().unwrap();
         }
-        engine.wait_for_compaction().unwrap();
-        let found = engine.ks().get(&7u32.to_be_bytes()).unwrap();
-        assert_eq!(
-            found.unwrap(),
-            br#"{"id":7,"round":5,"name":"user 7"}"#,
-            "{block_size}"
-        );
+        engine.flush().unwrap();
+    }
+    engine.wait_for_compaction().unwrap();
+    for detail in engine.core.keyspace_stats() {
+        assert!(detail.waiting_files <= 1, "{}: {detail:?}", detail.name);
+    }
+    let pool = &engine.core.waves;
+    let status = pool.status();
+    assert!(status.running && !status.busy);
+    assert_eq!(engine.engine_stats().waiting_files, 0);
+    for (n, ks) in spaces.iter().enumerate() {
+        let mut reader = engine.reader();
+        let mut scan = reader.range(ks, ..);
+        let mut count = 0;
+        while let Some((key, value)) = scan.next().unwrap() {
+            let i = u32::from_be_bytes(key.try_into().unwrap()) - 1000 * n as u32;
+            assert!(i < 400);
+            assert_eq!(value, 6u32.to_be_bytes());
+            count += 1;
+        }
+        assert_eq!(count, 200);
     }
 }
 

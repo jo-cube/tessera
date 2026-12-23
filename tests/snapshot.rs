@@ -1,25 +1,13 @@
-//! Snapshots: views that hold no lock, what they keep alive, and the limits on
-//! taking them.
-//!
-//! Merging, flushing and compaction have their own tests and are not repeated.
-//! The compaction model test also retains snapshots across random histories,
-//! and the memtable tests check the copy-on-write tree on its own.
-//! Concurrency tests use barriers and joins and never sleep.
+//! What snapshots cost and keep alive: they take no lock and copy nothing,
+//! and what only they hold is counted until the last of them goes. That they
+//! read one state for ever is proved in `model.rs` and `engine/pins_tests.rs`.
 
 use crate::test_support::wait_until;
-use std::sync::Barrier;
 use std::thread;
 
 use crate::engine::{Engine, Keyspace, Options, Snapshot};
 
 type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
-
-fn pairs(items: &[(&[u8], &[u8])]) -> Pairs {
-    items
-        .iter()
-        .map(|&(k, v)| (k.to_vec(), v.to_vec()))
-        .collect()
-}
 
 fn scanned(snapshot: &Snapshot, ks: &Keyspace, prefix: &[u8]) -> Pairs {
     let mut reader = snapshot.reader();
@@ -44,76 +32,6 @@ fn compact_all(engine: &Engine) -> usize {
     let stats = engine.engine_stats();
     assert_eq!((stats.waiting_files, stats.max_stripes), (0, 1));
     pool.status().compactions as usize
-}
-
-#[test]
-fn a_snapshot_keeps_its_state_through_writes_flushes_and_compactions() {
-    let engine = Engine::in_memory(Options::default()).unwrap();
-    let ks = engine.ks();
-    for key in [&b"a"[..], b"b", b"c", b"\xff\x00"] {
-        ks.put(key, b"1").unwrap();
-    }
-    engine.flush().unwrap();
-    ks.put(b"a", b"2").unwrap();
-    // A tombstone in a table over a value in a run.
-    ks.delete(b"b").unwrap();
-    let first = engine.snapshot();
-    // Nothing was frozen, flushed or copied.
-    wait_until(|| engine.engine_stats().retained_sources == 0);
-    let stats = engine.engine_stats();
-    assert_eq!((stats.frozen_tables, stats.runs), (0, 1));
-    assert_eq!((stats.retained_sources, stats.retained_bytes), (0, 0));
-    let then = pairs(&[(b"a", b"2"), (b"c", b"1"), (b"\xff\x00", b"1")]);
-
-    ks.put(b"a", b"3").unwrap();
-    ks.put(b"b", b"2").unwrap();
-    ks.delete(b"c").unwrap();
-    ks.put(b"ab", b"1").unwrap();
-    let second = engine.snapshot();
-    let later = pairs(&[
-        (b"a", b"3"),
-        (b"ab", b"1"),
-        (b"b", b"2"),
-        (b"\xff\x00", b"1"),
-    ]);
-    assert!(second.last_seq() > first.last_seq());
-
-    ks.delete(b"b").unwrap();
-    engine.flush().unwrap();
-    ks.put(b"c", b"4").unwrap();
-    engine.flush().unwrap();
-    // Merging every run drops the tombstones both snapshots depend on.
-    assert!(compact_all(&engine) > 0);
-    assert_eq!(engine.engine_stats().runs, 1);
-
-    for (snapshot, expected) in [(&first, &then), (&second, &later)] {
-        assert_eq!(&scanned(snapshot, &ks, b""), expected);
-        for (key, value_then) in expected {
-            assert_eq!(value(snapshot, &ks, key).as_ref(), Some(value_then));
-        }
-    }
-    assert_eq!(value(&first, &ks, b"b"), None);
-    assert_eq!(value(&second, &ks, b"c"), None);
-    assert_eq!(scanned(&first, &ks, b"a"), pairs(&[(b"a", b"2")]));
-    assert_eq!(
-        scanned(&second, &ks, b"a"),
-        pairs(&[(b"a", b"3"), (b"ab", b"1")])
-    );
-    assert_eq!(
-        scanned(&second, &ks, b"\xff"),
-        pairs(&[(b"\xff\x00", b"1")])
-    );
-
-    let now = engine.snapshot();
-    assert_eq!(
-        scanned(&now, &ks, b""),
-        pairs(&[
-            (b"a", b"3"),
-            (b"ab", b"1"),
-            (b"c", b"4"),
-            (b"\xff\x00", b"1")
-        ])
-    );
 }
 
 #[test]
@@ -336,95 +254,6 @@ fn replaced_values_are_charged_the_same_with_and_without_a_snapshot() {
     assert_eq!(filled(true), filled(false));
 }
 
-/// A writer appends keys in order, flushing as it goes, while snapshots are
-/// taken beside it. Each snapshot sees exactly the writes up to its
-/// sequence number: a prefix of the keys, never with a gap.
-#[test]
-fn concurrent_snapshots_see_a_prefix_of_the_writes() {
-    const WRITES: usize = 3_000;
-    let key = |i: usize| format!("k{i:05}").into_bytes();
-    let engine = Engine::in_memory(Options {
-        ..Options::default()
-    })
-    .unwrap();
-    let ks = engine.ks();
-    // Snapshots taken before the first write read the keyspace too.
-    engine.ks();
-    let start = Barrier::new(2);
-    thread::scope(|scope| {
-        scope.spawn(|| {
-            start.wait();
-            for i in 0..WRITES {
-                assert_eq!(ks.put_seq(&key(i), &i.to_le_bytes()).unwrap(), i as u64 + 1);
-                if i % 500 == 499 {
-                    engine.flush().unwrap();
-                }
-            }
-        });
-        start.wait();
-        let mut seen = 0;
-        while seen < WRITES {
-            let snapshot = engine.snapshot();
-            let records = scanned(&snapshot, &ks, b"");
-            let len = records.len();
-            assert_eq!(len as u64, snapshot.last_seq());
-            assert!(len >= seen);
-            for (i, (k, v)) in records.iter().enumerate() {
-                assert_eq!((k, v.as_slice()), (&key(i), &i.to_le_bytes()[..]));
-            }
-            if len > 0 {
-                assert!(value(&snapshot, &ks, &key(len - 1)).is_some());
-            }
-            assert_eq!(value(&snapshot, &ks, &key(len)), None);
-            seen = len;
-        }
-    });
-}
-
-#[test]
-fn snapshots_are_shared_across_threads_and_outlive_the_engine() {
-    fn shareable<T: Send + Sync>(_: &T) {}
-    const READERS: usize = 2;
-    let key = |i: usize| format!("k{i:03}").into_bytes();
-    let engine = Engine::in_memory(Options {
-        target_run_len: 1 << 10,
-        ..Options::default()
-    })
-    .unwrap();
-    let ks = engine.ks();
-    for round in 0..3u8 {
-        for i in 0..100 {
-            ks.put(&key(i), &[round]).unwrap();
-        }
-        engine.flush().unwrap();
-    }
-    let snapshot = engine.snapshot();
-    shareable(&snapshot);
-    let expected: Pairs = (0..100).map(|i| (key(i), vec![2])).collect();
-
-    let start = Barrier::new(READERS + 1);
-    thread::scope(|scope| {
-        for _ in 0..READERS {
-            scope.spawn(|| {
-                start.wait();
-                assert_eq!(scanned(&snapshot, &ks, b""), expected);
-            });
-        }
-        start.wait();
-        for i in 0..100 {
-            ks.delete(&key(i)).unwrap();
-        }
-        engine.flush().unwrap();
-        engine.wait_for_compaction().unwrap();
-    });
-    assert!(engine.background_status().compactions > 0);
-
-    // Dropping the engine stops its worker; the snapshot keeps its sources.
-    drop(engine);
-    let reader = thread::spawn(move || scanned(&snapshot, &ks, b""));
-    assert_eq!(reader.join().unwrap(), expected);
-}
-
 /// A point read takes the runs it reads without the lock, and lets go of
 /// them before it returns, so a reader kept between reads holds nothing a
 /// compaction has replaced.
@@ -452,56 +281,4 @@ fn a_point_read_keeps_no_replaced_run_alive_after_it_returns() {
         (1, 0, 0)
     );
     assert_eq!(reader.get(&ks, b"b").unwrap(), Some(&b"1"[..]));
-}
-
-/// The cached view of the active table is reused only while `last_seq` is
-/// unchanged, and that is only while the active table is: a rotation and
-/// the writes after it, an ingestion beside unrelated active records and a
-/// refused write each leave every new snapshot exactly at its cut.
-#[test]
-fn a_reused_active_view_is_never_stale_across_rotation_ingestion_and_refusal() {
-    let engine = Engine::in_memory(Options::default()).unwrap();
-    let ks = engine.ks();
-    let extra = engine.keyspace("extra").unwrap();
-    ks.put(b"a", b"1").unwrap();
-    let cached = engine.snapshot();
-    let reused = engine.snapshot();
-    assert_eq!(cached.last_seq(), reused.last_seq());
-
-    // Rotation freezes the cached table; the next write makes a new one.
-    engine.flush().unwrap();
-    ks.put(b"b", b"2").unwrap();
-    let rotated = engine.snapshot();
-    assert_eq!(rotated.last_seq(), reused.last_seq() + 1);
-    assert_eq!(value(&rotated, &ks, b"a").as_deref(), Some(&b"1"[..]));
-    assert_eq!(value(&rotated, &ks, b"b").as_deref(), Some(&b"2"[..]));
-    assert_eq!(value(&reused, &ks, b"b"), None);
-    let rotated_again = engine.snapshot();
-    assert_eq!(value(&rotated_again, &ks, b"b").as_deref(), Some(&b"2"[..]));
-
-    // Ingestion of a key the active table does not hold publishes a run and
-    // advances `last_seq` without touching the active table.
-    let mut batch = crate::WriteBatch::new();
-    batch.put(&ks, b"c", b"3");
-    let seq = engine.ingest_sorted(&batch).unwrap();
-    let ingested = engine.snapshot();
-    assert_eq!(ingested.last_seq(), seq);
-    assert_eq!(value(&ingested, &ks, b"c").as_deref(), Some(&b"3"[..]));
-    assert_eq!(value(&ingested, &ks, b"b").as_deref(), Some(&b"2"[..]));
-    assert_eq!(value(&rotated_again, &ks, b"c"), None);
-
-    // A write refused under the state lock changes neither the active table
-    // nor `last_seq`, so the reused view is still exactly the cut.
-    assert!(engine.drop_keyspace("extra").unwrap());
-    assert!(extra.put(b"x", b"refused").is_err());
-    let refused = engine.snapshot();
-    assert_eq!(refused.last_seq(), seq);
-    assert_eq!(value(&refused, &ks, b"b").as_deref(), Some(&b"2"[..]));
-    assert_eq!(value(&refused, &ks, b"c").as_deref(), Some(&b"3"[..]));
-    ks.put(b"d", b"4").unwrap();
-    let written = engine.snapshot();
-    assert_eq!(written.last_seq(), seq + 1);
-    assert_eq!(value(&written, &ks, b"d").as_deref(), Some(&b"4"[..]));
-    assert_eq!(value(&refused, &ks, b"d"), None);
-    assert_eq!(value(&ingested, &ks, b"d"), None);
 }

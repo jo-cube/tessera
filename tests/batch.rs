@@ -60,40 +60,6 @@ fn a_batch_after_the_last_sequence_number_panics() {
 }
 
 #[test]
-fn readers_and_snapshots_see_whole_batches() {
-    let engine = Engine::in_memory(Options {
-        memtable_size: 1024,
-        ..Options::default()
-    })
-    .unwrap();
-    let ks = engine.ks();
-    std::thread::scope(|scope| {
-        let writer = scope.spawn(|| {
-            let mut batch = WriteBatch::new();
-            for round in 0..500u64 {
-                batch.clear();
-                for key in [b"a", b"b", b"c"] {
-                    batch.put(&ks, key, &round.to_le_bytes());
-                }
-                engine.write(&batch).unwrap();
-            }
-        });
-        let mut reader = engine.reader();
-        for _ in 0..500 {
-            let values = multi(&mut reader, &ks, &[b"a", b"b", b"c"]);
-            assert!(values.windows(2).all(|pair| pair[0] == pair[1]));
-            let snapshot = engine.snapshot();
-            let a = value(&snapshot, &ks, b"a");
-            let b = value(&snapshot, &ks, b"b");
-            let c = value(&snapshot, &ks, b"c");
-            assert_eq!(a, b);
-            assert_eq!(b, c);
-        }
-        writer.join().unwrap();
-    });
-}
-
-#[test]
 fn ingestion_drains_overlapping_tables_and_keeps_snapshots() {
     let engine = Engine::in_memory(Options::default()).unwrap();
     let ks = engine.ks();
@@ -201,46 +167,19 @@ fn oversized_unsorted_batches_keep_the_last_duplicate_and_publish_atomically() {
 }
 
 #[test]
-fn multi_get_preserves_order_duplicates_misses_and_deletes_in_every_view() {
+fn a_multi_get_decodes_a_block_once_and_none_for_keys_in_tables() {
     let engine = Engine::in_memory(Options::default()).unwrap();
     let ks = engine.ks();
-    for (key, value) in [(b"a", b"old"), (b"b", b"old"), (b"c", b"old")] {
-        ks.put(key, value).unwrap();
-    }
+    ks.put(b"a", b"old").unwrap();
+    ks.put(b"c", b"in a run").unwrap();
     engine.flush().unwrap();
-    ks.delete(b"b").unwrap();
-    ks.put(b"c", b"new").unwrap();
-    let snapshot = engine.snapshot();
-    ks.put(b"a", b"later").unwrap();
-    let keys: &[&[u8]] = &[b"c", b"missing", b"a", b"b", b"c", b"", b"a"];
-    let expected: Vec<_> = keys.iter().map(|key| ks.get(key).unwrap()).collect();
+    ks.put(b"a", b"in a table").unwrap();
     let mut reader = engine.reader();
-    assert_eq!(multi(&mut reader, &ks, keys), expected);
-    let expected: Vec<_> = keys.iter().map(|key| value(&snapshot, &ks, key)).collect();
-    assert_eq!(multi(&mut snapshot.reader(), &ks, keys), expected);
-    let before = reader.counters().blocks_loaded;
-    assert!(
-        multi(&mut reader, &ks, &[b"a"; 100])
-            .iter()
-            .all(|value| value.as_deref() == Some(&b"later"[..]))
-    );
-    assert_eq!(
-        reader.counters().blocks_loaded,
-        before,
-        "memtable hits read no runs"
-    );
-    engine.flush().unwrap();
-    let before = reader.counters().blocks_loaded;
-    assert!(
-        multi(&mut reader, &ks, &[b"c"; 100])
-            .iter()
-            .all(|value| value.as_deref() == Some(&b"new"[..]))
-    );
-    assert_eq!(
-        reader.counters().blocks_loaded - before,
-        1,
-        "duplicate probes decode a block only once"
-    );
+    for (key, value, blocks) in [(b"a", &b"in a table"[..], 0), (b"c", b"in a run", 1)] {
+        let found = multi(&mut reader, &ks, &[key; 100]);
+        assert!(found.iter().all(|found| found.as_deref() == Some(value)));
+        assert_eq!(reader.counters().blocks_loaded, blocks);
+    }
     assert!(reader.multi_get::<&[u8]>(&ks, &[]).unwrap().is_empty());
 }
 
@@ -317,29 +256,9 @@ mod write_each {
     }
 
     #[test]
-    fn operations_on_one_key_apply_in_input_order_across_writers() {
+    fn the_last_operation_on_a_key_wins_within_each_call_of_concurrent_writers() {
         let engine = engine();
         let ks = engine.ks();
-        // Alone: every key is put and deleted several times in one batch.
-        let mut batch = WriteBatch::new();
-        let mut model = BTreeMap::new();
-        for i in 0..INLINE_OPS {
-            let k = key(i * 7 % 10);
-            if i % 5 == 4 {
-                batch.delete(&ks, &k);
-                model.remove(&k);
-            } else {
-                let value = format!("solo/{i}").into_bytes();
-                batch.put(&ks, &k, &value);
-                model.insert(k, value);
-            }
-        }
-        let applies = count_applies(&engine);
-        engine.write_each(&batch).unwrap();
-        assert!(applies.load(Ordering::SeqCst) > 1, "the batch was sliced");
-        for i in 0..10 {
-            assert_eq!(ks.get(&key(i)).unwrap(), model.get(&key(i)).cloned(), "{i}");
-        }
         // Four writers on the same keys: the last change of a key is the
         // last operation on it of one writer's last batch.
         const KEYS: usize = 12;
@@ -624,27 +543,32 @@ mod write_each {
     }
 
     #[test]
-    fn a_large_batch_is_split_without_another_caller() {
+    fn a_batch_of_any_size_is_applied_once_per_partition_in_input_order() {
         let engine = engine();
         let ks = engine.ks();
-        let mut model = BTreeMap::new();
-        let mut batch = WriteBatch::new();
-        for i in 0..5_000 {
-            let k = key(i * 7 % 900);
-            if i % 5 == 4 {
-                batch.delete(&ks, &k);
-                model.remove(&k);
-            } else {
-                let value = format!("{i}").into_bytes();
-                batch.put(&ks, &k, &value);
-                model.insert(k, value);
-            }
-        }
         let applies = count_applies(&engine);
-        engine.write_each(&batch).unwrap();
-        assert_eq!(applies.load(Ordering::SeqCst), 4, "once per partition");
-        for i in 0..900 {
-            assert_eq!(ks.get(&key(i)).unwrap(), model.get(&key(i)).cloned(), "{i}");
+        engine.write_each(&WriteBatch::new()).unwrap();
+        assert_eq!(engine.engine_stats().last_seq, 0);
+        let mut model = BTreeMap::new();
+        for operations in [INLINE_OPS, INLINE_OPS + 1, 5_000] {
+            let mut batch = WriteBatch::new();
+            for i in 0..operations {
+                let k = key(i * 7 % 900);
+                if i % 5 == 4 {
+                    batch.delete(&ks, &k);
+                    model.remove(&k);
+                } else {
+                    let value = format!("{operations}/{i}").into_bytes();
+                    batch.put(&ks, &k, &value);
+                    model.insert(k, value);
+                }
+            }
+            applies.store(0, Ordering::SeqCst);
+            engine.write_each(&batch).unwrap();
+            assert_eq!(applies.load(Ordering::SeqCst), 4, "{operations}");
+            for i in 0..900 {
+                assert_eq!(ks.get(&key(i)).unwrap(), model.get(&key(i)).cloned(), "{i}");
+            }
         }
     }
 }

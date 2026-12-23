@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::test_support::{Scratch, wait_until};
-use std::sync::Barrier;
 use std::sync::atomic::Ordering;
 
 #[test]
@@ -55,38 +54,6 @@ fn fill_runs(engine: &Engine) -> (Keyspace, Keyspace) {
     (doomed, kept)
 }
 
-type Hook = Arc<dyn Fn() + Send + Sync>;
-
-struct Pause {
-    hook: Hook,
-    paused: Arc<Barrier>,
-    release: Arc<Barrier>,
-    calls: Arc<AtomicUsize>,
-}
-
-/// A hook that pauses at its first call until released, and counts calls.
-fn pause_first() -> Pause {
-    let (paused, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
-    let calls = Arc::new(AtomicUsize::new(0));
-    let (p, r, c) = (
-        Arc::clone(&paused),
-        Arc::clone(&release),
-        Arc::clone(&calls),
-    );
-    let hook = Arc::new(move || {
-        if c.fetch_add(1, Ordering::SeqCst) == 0 {
-            p.wait();
-            r.wait();
-        }
-    });
-    Pause {
-        hook,
-        paused,
-        release,
-        calls,
-    }
-}
-
 fn retirements(engine: &Engine, id: u32) -> Vec<Weak<dyn Send + Sync>> {
     let pool = &engine.core.waves;
     pool.picture(id)
@@ -97,7 +64,7 @@ fn retirements(engine: &Engine, id: u32) -> Vec<Weak<dyn Send + Sync>> {
         .collect()
 }
 
-/// No reader, cached directory or snapshot reaches the dropped keyspace,
+/// No reader, cached directory or snapshot reaches the dropped keyspace.
 fn assert_invisible(engine: &Engine, handle: &Keyspace, cached: &mut Reader<'_>) {
     let dropped = |error: crate::Error| assert_eq!(error.kind(), ErrorKind::KeyspaceDropped);
     dropped(handle.get(b"a").unwrap_err());
@@ -139,13 +106,7 @@ fn assert_settled(engine: &Engine, retired: &[Weak<dyn Send + Sync>]) {
 #[test]
 fn a_drop_returns_while_a_compaction_build_is_paused() {
     let engine = Engine::in_memory(Options::default()).unwrap();
-    let Pause {
-        hook,
-        paused,
-        release,
-        calls: builds,
-    } = pause_first();
-    engine.core.hooks.after_build.set(move |_| hook());
+    let build = engine.core.hooks.after_build.stop();
     let (doomed, kept) = fill_runs(&engine);
     let retired = retirements(&engine, doomed.id());
     let mut cached = engine.reader();
@@ -153,22 +114,26 @@ fn a_drop_returns_while_a_compaction_build_is_paused() {
     let pool = &engine.core.waves;
     // Sealing the overlapping wave starts the gather.
     pool.quiet_now();
-    paused.wait();
+    build.reached();
     assert!(engine.drop_keyspace("doomed").unwrap());
     assert!(
         engine.background_status().busy,
         "the drop returned before the build"
     );
     assert_gone(&engine, &doomed, &mut cached);
-    engine.core.hooks.after_build.clear();
-    release.wait();
+    let builds = Arc::new(AtomicUsize::new(0));
+    let later = Arc::clone(&builds);
+    engine.core.hooks.after_build.set(move |_| {
+        later.fetch_add(1, Ordering::SeqCst);
+    });
+    build.release();
     engine.wait_for_compaction().unwrap();
     let status = engine.background_status();
     assert_eq!(
         (status.failures, status.last_failure, status.panic),
         (0, None, None)
     );
-    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert_eq!(builds.load(Ordering::SeqCst), 0, "it is not built again");
     assert_settled(&engine, &retired);
     assert_gone(&engine, &doomed, &mut cached);
     assert_eq!(kept.get(b"k").unwrap().as_deref(), Some(&b"kept"[..]));
@@ -186,20 +151,14 @@ fn a_drop_returns_while_a_flush_build_is_paused() {
     kept.put(b"k", b"kept").unwrap();
     let mut cached = engine.reader();
     assert_eq!(cached.get(&doomed, b"a").unwrap(), Some(&b"in memory"[..]));
-    let Pause {
-        hook,
-        paused,
-        release,
-        ..
-    } = pause_first();
-    engine.core.hooks.before_flush_build.once(move |()| hook());
+    let build = engine.core.hooks.before_flush_build.stop();
     std::thread::scope(|scope| {
         let flush = scope.spawn(|| engine.flush());
-        paused.wait();
+        build.reached();
         assert!(engine.drop_keyspace("doomed").unwrap());
         assert!(!flush.is_finished(), "the drop returned before the build");
         assert_invisible(&engine, &doomed, &mut cached);
-        release.wait();
+        build.release();
         flush.join().unwrap().unwrap();
     });
     assert_settled(&engine, &retired);

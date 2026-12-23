@@ -86,7 +86,7 @@ fn draw_options(rng: &mut Rng) -> Options {
                 Compression::Uncompressed,
             ],
         ),
-        block_size: pick(rng, &[64, 128, 1 << 10, 4 << 10]),
+        block_size: pick(rng, &[1, 128, 1 << 10, 4 << 10]),
         record_cache_size: pick(rng, &[0, 4 << 10, 64 << 10]),
         block_cache_size: pick(rng, &[0, 64 << 10, 256 << 10]),
         partition_key: pick(rng, &keys),

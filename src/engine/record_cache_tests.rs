@@ -2,7 +2,6 @@
 //! returns, through every kind of publication.
 
 use super::*;
-use std::sync::mpsc;
 use std::thread;
 
 fn cached() -> Options {
@@ -109,18 +108,6 @@ fn no_value_is_served_after_a_flush_ingest_delete_or_compaction() {
     assert_eq!(generation, entry.0);
 }
 
-/// Pauses the next get that records a read, until released.
-fn pause_before_record(engine: &Engine) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
-    let (reached, paused) = (mpsc::channel(), mpsc::channel());
-    let (tx, rx) = (reached.0, Mutex::new(paused.1));
-    engine.core.hooks.before_record.set(move |()| {
-        if tx.send(()).is_ok() {
-            rx.lock().unwrap().recv().unwrap();
-        }
-    });
-    (reached.1, paused.0)
-}
-
 /// A get reads "old", then a flush publishes "new" before the get records
 /// what it read. The late entry carries the old directory's generation, so
 /// no read of the new runs is served from it.
@@ -132,14 +119,13 @@ fn an_insert_that_raced_a_publication_is_never_served() {
     engine.flush().unwrap();
     // The first miss is remembered, so the racing get's read is admitted.
     assert_eq!(engine.reader().get(&ks, b"k").unwrap(), Some(&b"old"[..]));
-    let (reached, release) = pause_before_record(&engine);
+    let recording = engine.core.hooks.before_record.stop();
     thread::scope(|scope| {
         let racing = scope.spawn(|| engine.reader().get(&ks, b"k").unwrap().map(<[u8]>::to_vec));
-        reached.recv().unwrap();
-        engine.core.hooks.before_record.clear();
+        recording.reached();
         ks.put(b"k", b"new").unwrap();
         engine.flush().unwrap();
-        release.send(()).unwrap();
+        recording.release();
         assert_eq!(racing.join().unwrap().as_deref(), Some(&b"old"[..]));
     });
     let (stale, value) = records(&engine).entry(b"\0k").unwrap();
@@ -158,15 +144,14 @@ fn a_lagging_reader_cannot_replace_a_newer_entry() {
     let ks = engine.ks();
     ks.put(b"k", b"old").unwrap();
     engine.flush().unwrap();
-    let (reached, release) = pause_before_record(&engine);
+    let recording = engine.core.hooks.before_record.stop();
     thread::scope(|scope| {
         let lagging = scope.spawn(|| engine.reader().get(&ks, b"k").unwrap().map(<[u8]>::to_vec));
-        reached.recv().unwrap();
-        engine.core.hooks.before_record.clear();
+        recording.reached();
         ks.put(b"k", b"new").unwrap();
         engine.flush().unwrap();
         assert_eq!(read(&engine, &ks, b"k").as_deref(), Some(&b"new"[..]));
-        release.send(()).unwrap();
+        recording.release();
         assert_eq!(lagging.join().unwrap().as_deref(), Some(&b"old"[..]));
     });
     let before = hits(&engine);
@@ -226,13 +211,12 @@ fn publication_does_not_wait_for_a_reading_get() {
     // The first miss is remembered, so the paused get's read is admitted.
     let mut reader = engine.reader();
     assert_eq!(reader.get(&ks, b"k").unwrap(), Some(&b"new"[..]));
-    let (reached, release) = pause_before_record(&engine);
+    let recording = engine.core.hooks.before_record.stop();
     thread::scope(|scope| {
         let paused = scope.spawn(|| reader.get(&ks, b"k").unwrap().map(<[u8]>::to_vec));
-        reached.recv().unwrap();
-        engine.core.hooks.before_record.clear();
+        recording.reached();
         compact_all(&engine);
-        release.send(()).unwrap();
+        recording.release();
         assert_eq!(paused.join().unwrap().as_deref(), Some(&b"new"[..]));
     });
     assert!(!reader.has_cached_dirs());

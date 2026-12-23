@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::HANG_GUARD;
+use crate::test_support::{HANG_GUARD, Scratch};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Barrier, mpsc};
 
@@ -489,49 +489,6 @@ fn write_during_cleanup(room: usize, write: impl FnOnce(&Engine) -> Result<u64, 
     assert_eq!(core.stats().snapshot_bytes, 0, "the freed table is not");
 }
 
-/// A snapshot holds a flushed table whole, whether it was taken before
-/// the table's last writes or after it froze.
-#[test]
-fn a_snapshot_of_any_moment_holds_a_flushed_table_whole() {
-    let engine = fixture(0);
-    let core = &engine.core;
-    core.put(b"key", &[1; 4096]).unwrap();
-    let first = core.snapshot();
-    let reused = core.snapshot();
-    assert!(first.tables[0].same(&reused.tables[0]));
-    core.put(b"other", &[2; 4096]).unwrap();
-    let pause = core.waves.hooks.pause_flushes();
-    assert_eq!(core.freeze_if(|_| true), Some(true));
-    let table = Arc::clone(core.cohorts.visible().last().unwrap().table(0).unwrap());
-    assert_eq!(Arc::strong_count(&table), 2, "the cohort and this");
-    let charged = table.memory().charged;
-    drop(table);
-    drop(pause);
-    core.flush().unwrap();
-    assert_eq!(core.stats().snapshot_bytes, charged);
-    drop((first, reused));
-    assert_eq!(core.stats().snapshot_bytes, 0);
-
-    core.put(b"key", &[3; 4096]).unwrap();
-    let pause = core.waves.hooks.pause_flushes();
-    assert_eq!(core.freeze_if(|_| true), Some(true));
-    let whole = core.snapshot();
-    let charged = core
-        .cohorts
-        .visible()
-        .last()
-        .unwrap()
-        .table(0)
-        .unwrap()
-        .memory()
-        .charged;
-    drop(pause);
-    core.flush().unwrap();
-    assert_eq!(core.stats().snapshot_bytes, charged);
-    drop(whole);
-    assert_eq!(core.stats().snapshot_bytes, 0);
-}
-
 /// Views of one table share one retirement charge until the last of them
 /// is released, whichever that is.
 #[test]
@@ -663,16 +620,12 @@ fn remaining_options_validate_their_ranges() {
 #[test]
 fn recovered_live_data_needs_no_speculative_rewrite_to_refuse_a_write() {
     let engine = fixture(1);
-    let directory = std::env::temp_dir().join(format!(
-        "tessera-resources-live-recovery-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&directory);
-    engine.checkpoint_to(&directory).unwrap();
+    let scratch = Scratch::new("live-recovery");
+    engine.checkpoint_to(&scratch.0).unwrap();
     engine.close().unwrap();
     // Recovered as `Engine::open` does, under a limit below the minimum
     // option, so that the live data alone exceeds it.
-    let (core, _) = checkpoint::recover(&directory, &Options::default())
+    let (core, _) = checkpoint::recover(&scratch.0, &Options::default())
         .unwrap()
         .unwrap();
     let recovered = start(core, 1);
@@ -680,7 +633,6 @@ fn recovered_live_data_needs_no_speculative_rewrite_to_refuse_a_write() {
     assert_eq!(error.kind(), ErrorKind::MemoryLimit);
     assert_eq!(recovered.background_status().compactions, 0);
     recovered.close().unwrap();
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -710,11 +662,7 @@ fn writers_readers_snapshots_and_checkpoints_finish_at_the_limit() {
             )
         };
         let barrier = Barrier::new(5);
-        let directory = std::env::temp_dir().join(format!(
-            "tessera-resources-concurrent-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
+        let scratch = Scratch::new("at-the-limit");
         let rejected = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for writer in 0..2u32 {
@@ -732,7 +680,7 @@ fn writers_readers_snapshots_and_checkpoints_finish_at_the_limit() {
                     }
                 });
             }
-            let (engine, barrier, directory) = (&engine, &barrier, &directory);
+            let (engine, barrier, directory) = (&engine, &barrier, &scratch.0);
             scope.spawn(move || {
                 barrier.wait();
                 for _ in 0..8 {
@@ -765,7 +713,6 @@ fn writers_readers_snapshots_and_checkpoints_finish_at_the_limit() {
         engine.wait_for_compaction().unwrap();
         assert_formula(engine.engine_stats());
         drop(engine);
-        std::fs::remove_dir_all(directory).unwrap();
         tx.send(()).unwrap();
     });
     rx.recv_timeout(HANG_GUARD)

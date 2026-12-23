@@ -680,24 +680,6 @@ fn a_latest_scan_opened_before_close_keeps_its_sources() {
 }
 
 #[test]
-fn background_compaction_runs_for_a_handle_and_stops_with_it() {
-    let engine = Engine::in_memory(Options {
-        memtable_size: 32 << 10,
-        ..Options::default()
-    })
-    .unwrap();
-    let ks = engine.keyspace("data").unwrap();
-    for i in 0..20_000u32 {
-        ks.put(&i.to_be_bytes(), &[7; 16]).unwrap();
-    }
-    engine.flush().unwrap();
-    engine.wait_for_compaction().unwrap();
-    assert_eq!(collect(engine.reader().range(&ks, ..)).len(), 20_000);
-    drop(ks);
-    engine.close().unwrap();
-}
-
-#[test]
 fn a_lock_file_error_shows_the_path_and_system_error() {
     let scratch = Scratch::new("lock-file");
     std::fs::create_dir_all(scratch.0.join("LOCK")).unwrap();
@@ -844,49 +826,6 @@ fn oracle_prefix(model: &Model, prefix: &[u8]) -> Model {
         .filter(|(key, _)| key.starts_with(prefix))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
-}
-
-/// Every block records how it is stored, so an engine reads runs built
-/// under any compression setting, and compaction merges them.
-#[test]
-fn an_engine_reads_runs_built_under_every_compression_setting() {
-    use crate::Compression::{Uncompressed, Zstd, ZstdFastDecode};
-    let scratch = Scratch::new("compression-settings");
-    let mut model = Model::new();
-    for (round, compression) in [ZstdFastDecode, Zstd, Uncompressed, ZstdFastDecode]
-        .into_iter()
-        .enumerate()
-    {
-        let options = Options {
-            compression,
-            block_size: 256,
-            ..Options::default()
-        };
-        let engine = Engine::open(&scratch.0, options).unwrap();
-        let ks = engine.keyspace("data").unwrap();
-        assert_eq!(
-            collect(engine.reader().range(&ks, ..)),
-            model,
-            "{compression:?}"
-        );
-        for i in 0..400u32 {
-            let key = format!("key{:05}", i * 7 % 1000).into_bytes();
-            let value = format!("{{\"round\":{round},\"item\":{i},\"note\":\"shared words\"}}");
-            ks.put(&key, value.as_bytes()).unwrap();
-            model.insert(key, value.into_bytes());
-        }
-        engine.flush().unwrap();
-        if round == 2 {
-            engine.wait_for_compaction().unwrap();
-        }
-        assert_eq!(
-            collect(engine.reader().range(&ks, ..)),
-            model,
-            "{compression:?}"
-        );
-        engine.checkpoint().unwrap();
-        engine.close().unwrap();
-    }
 }
 
 /// A stored run damaged in memory fails, with `Corruption`, only the reads

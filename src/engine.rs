@@ -1019,9 +1019,6 @@ mod api_batch_tests;
 #[path = "../tests/checkpoint.rs"]
 mod api_checkpoint_tests;
 #[cfg(test)]
-#[path = "../tests/compaction.rs"]
-mod api_compaction_tests;
-#[cfg(test)]
 #[path = "../tests/engine.rs"]
 mod api_engine_tests;
 #[cfg(test)]

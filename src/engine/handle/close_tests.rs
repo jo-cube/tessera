@@ -1,5 +1,6 @@
 use super::*;
-use crate::test_support::HANG_GUARD;
+use crate::test_support::{HANG_GUARD, Scratch};
+use std::sync::mpsc;
 
 #[test]
 fn custom_routing_leaves_close_stripes_free() {
@@ -44,7 +45,7 @@ fn custom_routing_leaves_close_stripes_free() {
 #[test]
 fn closing_or_dropping_unlocks_a_shared_file_description() {
     for close in [false, true] {
-        let scratch = crate::test_support::Scratch::new("shared-lock-description");
+        let scratch = Scratch::new("shared-lock-description");
         let engine = Engine::open(&scratch.0, Options::default()).unwrap();
         // Duplication shares the open file description, just as fork does
         // until the child closes it or executes another program.
@@ -74,7 +75,6 @@ fn closing_or_dropping_unlocks_a_shared_file_description() {
         reopened.unwrap().close().unwrap();
     }
 }
-use std::sync::mpsc;
 
 #[test]
 fn multi_get_resolves_keys_before_entering_the_reader_gate() {
@@ -227,27 +227,18 @@ fn close_drains_a_bulk_build_outside_the_partition_locks() {
 /// returns only once the workers have stopped and the lock is released.
 #[test]
 fn concurrent_closes_hold_every_stripe_then_wait_for_workers_and_the_lock() {
-    let dir = std::env::temp_dir().join(format!(
-        "tessera-concurrent-close-{:032x}",
-        checkpoint::new_run_id()
-    ));
-    let engine = Engine::open(&dir, Options::default()).unwrap();
+    let scratch = Scratch::new("concurrent-close");
+    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     let ks = engine.ks();
     ks.put(b"k", b"v").unwrap();
     drop(ks);
 
-    let (flush_started_tx, flush_started_rx) = mpsc::channel();
-    let (release_flush_tx, release_flush_rx) = mpsc::channel();
-    let release_flush_rx = Mutex::new(release_flush_rx);
-    engine.core.hooks.before_flush_build.once(move |()| {
-        flush_started_tx.send(()).unwrap();
-        let _ = release_flush_rx.lock().unwrap().recv();
-    });
+    let flush = engine.core.hooks.before_flush_build.stop();
     {
         let mut parts = engine.core.write_all_partitions();
         engine.core.freeze_cohort(&mut parts, false);
     }
-    flush_started_rx.recv().unwrap();
+    flush.reached();
 
     let (c1_at_stripe1_tx, c1_at_stripe1_rx) = mpsc::channel();
     let (c1_resume_tx, c1_resume_rx) = mpsc::channel();
@@ -257,7 +248,7 @@ fn concurrent_closes_hold_every_stripe_then_wait_for_workers_and_the_lock() {
 
     let first = engine.clone();
     let second = engine.clone();
-    let reopen_dir = dir.clone();
+    let reopen_dir = scratch.0.clone();
 
     let (returned_early, first_result, second_result) = std::thread::scope(|scope| {
         let first_handle = scope.spawn(move || {
@@ -295,7 +286,7 @@ fn concurrent_closes_hold_every_stripe_then_wait_for_workers_and_the_lock() {
         c2_at_last_rx.recv().unwrap();
         drop(engine.shared.open[0].0.read().unwrap());
         let returned_early = c2_returned_rx.try_recv().is_ok();
-        release_flush_tx.send(()).unwrap();
+        flush.release();
 
         (
             returned_early,
@@ -313,7 +304,6 @@ fn concurrent_closes_hold_every_stripe_then_wait_for_workers_and_the_lock() {
         ErrorKind::Stopped
     );
     drop(engine);
-    std::fs::remove_dir_all(&dir).unwrap();
     assert!(
         !returned_early,
         "second close returned before workers stopped and lock was released"
