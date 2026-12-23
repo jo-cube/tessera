@@ -91,7 +91,6 @@ pub struct RunBuilder<'d> {
     pending_key_bytes: usize,
     frames: Vec<u8>,
     storage: Packing,
-    scratch: Vec<u8>,
     table: Vec<u8>,
     keys: Vec<u8>,
     index_last_key: Vec<u8>,
@@ -163,7 +162,6 @@ impl<'d> RunBuilder<'d> {
             pending_key_bytes: 0,
             frames: Vec::new(),
             storage: Packing::new(pool),
-            scratch: Vec::new(),
             table: Vec::new(),
             keys: Vec::new(),
             index_last_key: Vec::new(),
@@ -534,8 +532,15 @@ impl<'d> RunBuilder<'d> {
             let at = self.table.len() - 4;
             self.table[at..].copy_from_slice(&end.to_le_bytes());
         }
+        let dictionary = self.compressor.dictionary.cloned();
+        drop((
+            self.block,
+            self.frames,
+            self.compressor,
+            self.index_last_key,
+        ));
         let index_offset = self.storage.frames_len;
-        let dictionary_id = self.compressor.dictionary.map_or(0, |d| d.id);
+        let dictionary_id = dictionary.as_ref().map_or(0, |d| d.id);
         let total = index_offset + self.table.len() + self.keys.len() + FOOTER_LEN;
         assert!(u32::try_from(total).is_ok(), "bounded run size");
         let mut checksum = crc32fast::Hasher::new();
@@ -543,12 +548,14 @@ impl<'d> RunBuilder<'d> {
         checksum.update(&self.table);
         checksum.update(&self.keys);
         let index_crc = checksum.finalize();
-        let mut data = Vec::new();
-        data.extend_from_slice(&self.table);
+        let blocks = (self.table.len() / TABLE_ENTRY_LEN) as u32;
+        let mut data = self.table;
+        data.reserve_exact(self.keys.len() + FOOTER_LEN);
         data.extend_from_slice(&self.keys);
+        drop(self.keys);
         data.extend_from_slice(&(index_offset as u64).to_le_bytes());
         data.extend_from_slice(&(self.record_count as u64).to_le_bytes());
-        data.extend_from_slice(&((self.table.len() / TABLE_ENTRY_LEN) as u32).to_le_bytes());
+        data.extend_from_slice(&blocks.to_le_bytes());
         data.extend_from_slice(&(self.min_key_len as u32).to_le_bytes());
         data.extend_from_slice(&dictionary_id.to_le_bytes());
         data.extend_from_slice(&0u32.to_le_bytes());
@@ -559,7 +566,7 @@ impl<'d> RunBuilder<'d> {
         let run = Run::from_builder(
             RunData::Segmented(data),
             charge,
-            self.compressor.dictionary.cloned(),
+            dictionary,
             (
                 self.key_hashes.finish(),
                 (self.prefix_hashes).and_then(|hashes| hashes.finish(self.record_count)),
@@ -582,63 +589,14 @@ impl<'d> RunBuilder<'d> {
         let run = run.with_originals(self.originals);
         run
     }
-    /// Calibrates the adaptive target on the first multi-record Zstd block,
-    /// reusing the compressed bytes if they already fit the target and
-    /// re-cutting only that single block otherwise. When `keep_tail` is true,
-    /// any trailing partial sub-block remains open for subsequent records.
-    fn calibrate_and_emit(&mut self, keep_tail: bool) {
-        if self.block.len() == 1 {
-            // A singleton (including an oversized record) cannot be split;
-            // compress it once and calibrate on the first multi-record block.
-            self.emit_open_block(false);
-            return;
-        }
-        self.compressor.begin_segment(self.raw_cap);
-        self.hint_len = self.raw_cap;
-        let settled = if self.open_settled {
-            (
-                u32::try_from(self.block.len()).expect("bounded block"),
-                self.open_payload_bytes,
-            )
-        } else {
-            (0, 0)
-        };
-        self.open_settled = true;
-        self.open_payload_bytes = 0;
-        self.pending_key_bytes = 0;
-        let projected = self.block.encoded_len();
-        self.block.seal_packed(self.compressor.dictionary.is_some());
-        let layout = self.compressor.encode(
-            self.block.sealed(),
-            self.block.sealed_keys_len(),
-            &mut self.frames,
-        );
-        let stored_len = frame::HEADER_LEN + self.frames.len();
-        self.block_target = self.target_for(self.seen(projected, stored_len));
-        self.calibrated = true;
-        if self.block_target >= projected {
-            let number = self.table.len() / TABLE_ENTRY_LEN;
-            push_index(
-                &mut self.keys,
-                &mut self.table,
-                &mut self.index_last_key,
-                self.block.last_key(),
-                0,
-            );
-            self.settled.push(settled);
-            self.emit_zstd_frame(number, projected, layout, true);
-            self.block.clear_sealed();
-            self.block.trim_empty(2 * self.raw_cap);
-            return;
-        }
-        let mut raw = std::mem::take(&mut self.scratch);
-        raw.clear();
-        raw.extend_from_slice(self.block.sealed());
-        self.block.clear_sealed();
-        retain_scratch(&mut self.frames, 2 * self.raw_cap);
+
+    /// Replay only the first multi-record block if calibration calls for
+    /// a shorter cut. Leave the last partial block open for the caller.
+    fn recut(&mut self) {
+        let (raw, start) = self.block.take_sealed();
         self.compressor.set_hint(self.block_target);
         self.hint_len = self.block_target;
-        let view = BlockView::open(&raw).expect("built block");
+        let view = BlockView::open(&raw[start..]).expect("built block");
         let mut cursor = BlockPosition::new();
         let mut first_record = true;
         while let Some(record) = cursor.next_record(view).expect("built record") {
@@ -660,12 +618,8 @@ impl<'d> RunBuilder<'d> {
                 .saturating_add(super::payload_len(record.key, record.value));
             self.open_settled &= record.seq == 0 && record.value != Value::Tombstone;
         }
-        if !keep_tail {
-            self.emit_open_block(false);
-        }
-        retain_scratch(&mut raw, 2 * self.raw_cap);
-        self.scratch = raw;
     }
+
     /// Replaces the final pending index key when the next block's first key
     /// allows a shorter separator. Earlier entries are unaffected.
     fn shorten_index(&mut self, next: &[u8]) {
@@ -699,33 +653,20 @@ impl<'d> RunBuilder<'d> {
         let at = self.table.len() - 4;
         self.table[at..].copy_from_slice(&end.to_le_bytes());
     }
-    /// Flushes the open block, calibrating on the first multi-record Zstd block.
+    /// A calibration cut may leave a partial block. Flush that too
+    /// before a copied frame or the end of a run.
     fn flush_open_block(&mut self, keep_tail: bool) {
-        if self.block.is_empty() {
-            return;
-        }
-        if !self.calibrated {
-            self.calibrate_and_emit(keep_tail);
-            return;
-        }
         self.emit_open_block(true);
+        if !keep_tail && !self.block.is_empty() {
+            self.emit_open_block(false);
+        }
     }
-    /// Seals, indexes and emits the open block directly into frame storage.
-    /// When `adapt` is false, the emitted block does not update `block_target`.
+
+    /// Seal and encode once. A forced short tail and a singleton before
+    /// calibration tell us nothing about the next cut.
     fn emit_open_block(&mut self, adapt: bool) {
         if self.block.is_empty() {
             return;
-        }
-        if self.compressor.codec() == Codec::Zstd {
-            if self.hint_len == 0 {
-                self.compressor.begin_segment(self.block_target);
-                self.hint_len = self.block_target;
-            } else if self.block_target > self.hint_len.saturating_mul(2)
-                || self.block_target.saturating_mul(2) < self.hint_len
-            {
-                self.compressor.set_hint(self.block_target);
-                self.hint_len = self.block_target;
-            }
         }
         let settled = if self.open_settled {
             (
@@ -735,88 +676,80 @@ impl<'d> RunBuilder<'d> {
         } else {
             (0, 0)
         };
-        let number = self.table.len() / TABLE_ENTRY_LEN;
+        self.open_settled = true;
+        self.open_payload_bytes = 0;
+        self.pending_key_bytes = 0;
+        let projected = self.block.encoded_len();
+        let codec = self.compressor.codec();
+        let calibrate = adapt && !self.calibrated && self.block.len() > 1;
+        let layout = if codec == Codec::Zstd {
+            if self.hint_len == 0 || calibrate {
+                self.compressor.begin_segment(self.block_target);
+                self.hint_len = self.block_target;
+            } else if self.block_target > self.hint_len.saturating_mul(2)
+                || self.block_target.saturating_mul(2) < self.hint_len
+            {
+                self.compressor.set_hint(self.block_target);
+                self.hint_len = self.block_target;
+            }
+            self.block.seal_packed(self.compressor.dictionary.is_some());
+            self.compressor.encode(
+                self.block.sealed(),
+                self.block.sealed_keys_len(),
+                &mut self.frames,
+            )
+        } else {
+            self.block.seal();
+            Layout::default()
+        };
+        let len = self.block.sealed().len();
+        let stored = if codec == Codec::Zstd {
+            &self.frames[..]
+        } else {
+            self.block.sealed()
+        };
+        let frame_len = frame::HEADER_LEN + stored.len();
+        if calibrate {
+            self.calibrated = true;
+            self.block_target = self.target_for(self.seen(projected, frame_len));
+            if self.block_target < projected {
+                self.recut();
+                return;
+            }
+        }
+        let offset = u32::try_from(self.storage.frames_len).expect("bounded run offset");
+        let header = frame::header(codec, layout, len, stored);
+        self.storage.frame_parts(&header, stored);
+        self.storage
+            .compressed(len, frame_len, codec == Codec::Zstd);
+        if codec == Codec::Zstd && adapt && self.calibrated && self.raw_target.is_none() {
+            let seen = self.seen(projected, frame_len);
+            self.recent.add(seen, RECENT_CAPS * self.raw_cap);
+            self.block_target = self.target_for(self.recent);
+        }
         push_index(
             &mut self.keys,
             &mut self.table,
             &mut self.index_last_key,
             self.block.last_key(),
-            0,
+            offset,
         );
         self.settled.push(settled);
-        self.open_settled = true;
-        self.open_payload_bytes = 0;
-        self.pending_key_bytes = 0;
-        let projected = self.block.encoded_len();
-        if self.compressor.codec() == Codec::Zstd {
-            self.block.seal_packed(self.compressor.dictionary.is_some());
-        } else {
-            self.block.seal();
-        }
-        self.compress_block(number, adapt, projected);
+        self.largest_block = self.largest_block.max(len);
+        self.sample_weight += len.min(SAMPLE_CHUNK) as u64;
+        self.raw_block_bytes += len as u64;
+        self.charge_output();
         self.block.clear_sealed();
         self.block.trim_empty(2 * self.raw_cap);
+        retain_scratch(&mut self.frames, 2 * self.raw_cap);
         self.oversized = None;
     }
-    /// Compresses the sealed block, number `number`, into its frame and
-    /// records its offset in the index.
-    fn compress_block(&mut self, number: usize, adapt: bool, projected: usize) {
-        let block = self.block.sealed();
-        let len = block.len();
-        let codec = self.compressor.codec();
-        if codec == Codec::None {
-            let offset = self.storage.frames_len;
-            let frame_len = frame::HEADER_LEN + len;
-            let header = frame::header(codec, Layout::default(), len, block);
-            self.storage.frame_parts(&header, block);
-            self.record_emitted_block(number, offset, len, frame_len, false);
-        } else {
-            let keys_len = self.block.sealed_keys_len();
-            let layout = self.compressor.encode(block, keys_len, &mut self.frames);
-            self.emit_zstd_frame(number, projected, layout, adapt)
-        }
-    }
-    /// Writes an already-encoded Zstd payload in `self.frames`.
-    fn emit_zstd_frame(&mut self, number: usize, projected: usize, layout: Layout, adapt: bool) {
-        let len = self.block.sealed().len();
-        let offset = self.storage.frames_len;
-        let header = frame::header(Codec::Zstd, layout, len, &self.frames);
-        let frame_len = frame::HEADER_LEN + self.frames.len();
-        self.storage.frame_parts(&header, &self.frames);
-        retain_scratch(&mut self.frames, 2 * self.raw_cap);
-        if adapt && self.raw_target.is_none() {
-            let seen = self.seen(projected, frame_len);
-            self.recent.add(seen, RECENT_CAPS * self.raw_cap);
-            self.block_target = self.target_for(self.recent);
-        }
-        self.record_emitted_block(number, offset, len, frame_len, true);
-    }
+
     fn charge_output(&mut self) {
         self.storage.metadata(
             self.table.capacity()
                 + self.keys.capacity()
                 + self.settled.capacity() * size_of::<(u32, usize)>(),
-        );
-    }
-
-    fn record_emitted_block(
-        &mut self,
-        number: usize,
-        offset: usize,
-        len: usize,
-        stored_len: usize,
-        compressed: bool,
-    ) {
-        self.largest_block = self.largest_block.max(len);
-        self.sample_weight += len.min(SAMPLE_CHUNK) as u64;
-        self.raw_block_bytes += len as u64;
-        self.storage.compressed(len, stored_len, compressed);
-        self.charge_output();
-        let at = number * TABLE_ENTRY_LEN;
-        self.table[at..at + 4].copy_from_slice(
-            &u32::try_from(offset)
-                .expect("bounded run offset")
-                .to_le_bytes(),
         );
     }
 }

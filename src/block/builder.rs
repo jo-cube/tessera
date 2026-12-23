@@ -505,6 +505,17 @@ impl BlockBuilder {
         let flags = self.sealed()[0];
         flags & SERIES != 0 || (flags & FIXED_VALUE != 0 && flags & BYTE_PLANES == 0)
     }
+    /// Give a calibration pass the sealed bytes while the builder
+    /// starts the smaller blocks. The first bytes may be unused headroom.
+    pub(crate) fn take_sealed(&mut self) -> (Vec<u8>, usize) {
+        if self.sealed_in_values {
+            self.sealed_in_values = false;
+            (std::mem::take(&mut self.values), self.sealed_start)
+        } else {
+            (std::mem::take(&mut self.sealed), 0)
+        }
+    }
+
     pub(crate) fn clear_sealed(&mut self) {
         debug_assert!(self.is_empty());
         if self.sealed_in_values {
