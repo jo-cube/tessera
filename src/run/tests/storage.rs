@@ -140,7 +140,7 @@ fn multiple_allocations_preserve_serialization_and_all_read_paths() {
 fn a_segment_exactly_at_the_raw_boundary_ends_before_the_next_record() {
     let value = vec![7; SEGMENT_RAW_LEN - 29];
     let mut block = BlockBuilder::new();
-    block.add(b"a", 1, Value::Bytes(&value)).unwrap();
+    block.append(b"a", 1, Value::Bytes(&value)).unwrap();
     assert_eq!(block.encoded_len(), SEGMENT_RAW_LEN);
     for codec in [Codec::None, Codec::Zstd] {
         let mut builder = RunBuilder::new(codec);

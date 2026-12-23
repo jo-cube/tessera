@@ -286,7 +286,7 @@ fn an_oversized_record_has_its_own_block() {
     let mut w = ReadWorkspace::new();
     let f = run.view().frame(1).unwrap();
     assert!(f.decoded_len > RAW_BLOCK_CAP);
-    let block = crate::block::Block::new(w.load(&f).unwrap()).unwrap();
+    let block = crate::block::tests::read(w.load(&f).unwrap()).unwrap();
     assert_eq!(block.len(), 1);
     assert_eq!(
         run.get(b"b", &mut w).unwrap().unwrap().value,

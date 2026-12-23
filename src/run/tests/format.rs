@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::block::{Block, BuildError, Corruption, MAX_BLOCK_LEN, Record, Value};
+use crate::block::{BuildError, Corruption, MAX_BLOCK_LEN, Record, Value};
 use crate::run::{
     Codec, CorruptRun, ReadWorkspace, Run, RunBuilder, RunCorruption, RunView, TARGET_BLOCK_LEN,
 };
@@ -235,16 +235,7 @@ fn decoded_blocks(bytes: &[u8]) -> Vec<Vec<u8>> {
 fn blocks<B: AsRef<[u8]>>(run: &Run<B>) -> Vec<Vec<Owned>> {
     decoded_blocks(&run.as_bytes())
         .iter()
-        .map(|payload| {
-            let block = Block::new(payload.as_slice()).unwrap();
-            let mut cursor = block.cursor();
-            let mut records = Vec::new();
-            while let Some(record) = cursor.next_record() {
-                records.push(owned(record));
-                assert!(records.len() <= RECORD_BOUND);
-            }
-            records
-        })
+        .map(|payload| crate::block::tests::read(payload).unwrap())
         .collect()
 }
 

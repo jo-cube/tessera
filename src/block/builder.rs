@@ -121,32 +121,6 @@ impl BlockBuilder {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Appends one record after checking its size and order.
-    #[cfg(test)]
-    pub fn add(&mut self, key: &[u8], seq: u64, value: Value<'_>) -> Result<(), BuildError> {
-        self.check(key, seq, value)?;
-        self.append(key, seq, value)
-    }
-    /// Checks limits and order against the previous record.
-    #[cfg(test)]
-    pub(crate) fn check(
-        &self,
-        user_key: &[u8],
-        seq: u64,
-        value: Value<'_>,
-    ) -> Result<(), BuildError> {
-        Self::check_limits(user_key, value)?;
-        if !self.is_empty() {
-            use std::cmp::Ordering;
-            match super::cmp_internal(&self.last_key, self.last_seq, user_key, seq) {
-                Ordering::Less => {}
-                Ordering::Equal => return Err(BuildError::DuplicateKey),
-                Ordering::Greater => return Err(BuildError::OutOfOrder),
-            }
-        }
-        Ok(())
-    }
-
     /// Checks the key and value length limits only, for callers that order
     /// records themselves.
     pub(crate) fn check_limits(user_key: &[u8], value: Value<'_>) -> Result<(), BuildError> {
@@ -255,15 +229,6 @@ impl BlockBuilder {
     /// Exact encoded length of the open block.
     pub fn encoded_len(&self) -> usize {
         self.shape.len()
-    }
-    #[cfg(test)]
-    pub fn finish(mut self) -> Vec<u8> {
-        self.seal();
-        if self.sealed_in_values {
-            self.values.split_off(self.sealed_start)
-        } else {
-            self.sealed
-        }
     }
     /// Use the ordinary prefix layout to project cuts, even if the final
     /// representation is smaller. This also bounds the open builder.
@@ -569,7 +534,7 @@ pub(crate) struct Projection {
     pub after: usize,
 }
 
-/// Why a record was rejected by [`BlockBuilder::check`] or [`BlockBuilder::append`].
+/// Why a record was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildError {
     /// The user key exceeds [`MAX_KEY_LEN`].

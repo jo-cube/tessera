@@ -51,13 +51,11 @@ mod reader;
 mod varint;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::cmp::Ordering;
 
 pub use builder::{BlockBuilder, BuildError};
-#[cfg(test)]
-pub use reader::Block;
 #[cfg(test)]
 pub(crate) use reader::opens as block_view_opens;
 pub(crate) use reader::{BlockLayout, Corruption, Head, LocatedValue, RecordWalk, ValueBuffer};

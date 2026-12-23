@@ -10,42 +10,6 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::ops::Range;
 
-#[cfg(test)]
-#[derive(Clone, Debug)]
-pub struct Block<B> {
-    data: B,
-    record_count: usize,
-}
-#[cfg(test)]
-impl<B: AsRef<[u8]>> Block<B> {
-    pub fn new(data: B) -> Result<Self, CorruptBlock> {
-        let mut walk = RecordWalk::default();
-        walk.validate_block(data.as_ref())?;
-        Ok(Self {
-            data,
-            record_count: walk.record_count,
-        })
-    }
-    pub fn len(&self) -> usize {
-        self.record_count
-    }
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-    pub fn get<'b>(&'b self, key: &[u8], scratch: &'b mut ValueBuffer) -> Option<Version<'b>> {
-        self.view().get(key, scratch).expect("validated block")
-    }
-    pub fn view(&self) -> BlockView<'_> {
-        BlockView::open(self.data.as_ref()).expect("validated block")
-    }
-    pub fn cursor(&self) -> Cursor<'_> {
-        Cursor {
-            view: self.view(),
-            position: BlockPosition::new(),
-        }
-    }
-}
-
 /// One stored version of a user key, yielded by [`BlockPosition::next_record`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Record<'a> {
@@ -57,28 +21,13 @@ pub struct Record<'a> {
     pub value: Value<'a>,
 }
 
-/// The sequence number and payload found by [`BlockView::get`].
+/// The sequence number and payload of a record that a lookup found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Version<'a> {
     /// The record's sequence number.
     pub seq: u64,
     /// The record's value or tombstone.
     pub value: Value<'a>,
-}
-
-#[cfg(test)]
-#[derive(Clone, Debug)]
-pub struct Cursor<'a> {
-    view: BlockView<'a>,
-    position: BlockPosition,
-}
-#[cfg(test)]
-impl Cursor<'_> {
-    pub fn next_record(&mut self) -> Option<Record<'_>> {
-        self.position
-            .next_record(self.view)
-            .expect("validated block")
-    }
 }
 
 /// Inline storage for byte planes and reusable space for a wider value.
@@ -153,10 +102,6 @@ impl BlockPosition {
         self.value = 0..0;
         self.gathered_len = 0;
     }
-    #[cfg(test)]
-    pub fn is_finished(&self, block: BlockView<'_>) -> bool {
-        self.state.index >= block.count
-    }
     pub(crate) fn key(&self) -> &[u8] {
         &self.key
     }
@@ -170,18 +115,6 @@ impl BlockPosition {
         } else {
             &values[self.value.clone()]
         }
-    }
-    #[cfg(test)]
-    pub(crate) fn seek_restart(
-        &mut self,
-        block: BlockView<'_>,
-        restart: usize,
-    ) -> Result<(), CorruptBlock> {
-        self.key.clear();
-        self.value = 0..0;
-        self.gathered_len = 0;
-        self.state = block.restart(restart)?;
-        Ok(())
     }
     pub fn seek(&mut self, block: BlockView<'_>, target: &[u8]) -> Result<(), CorruptBlock> {
         self.reset();
@@ -670,26 +603,6 @@ impl<'a> BlockView<'a> {
         Ok(Some((record.seq, value)))
     }
 
-    /// Returns the newest matching version without rebuilding keys.
-    /// Values that cannot be borrowed are assembled in `scratch`.
-    #[cfg(test)]
-    pub(crate) fn get<'b>(
-        self,
-        target: &[u8],
-        scratch: &'b mut ValueBuffer,
-    ) -> Result<Option<Version<'b>>, CorruptBlock>
-    where
-        'a: 'b,
-    {
-        let Some((seq, located)) = self.locate(target)? else {
-            return Ok(None);
-        };
-        Ok(Some(Version {
-            seq,
-            value: self.value(located, scratch),
-        }))
-    }
-
     /// Resolve a location after the values section is available.
     pub(crate) fn value<'b>(self, located: LocatedValue, scratch: &'b mut ValueBuffer) -> Value<'b>
     where
@@ -765,13 +678,6 @@ pub(crate) struct RecordWalk {
 }
 
 impl RecordWalk {
-    /// Checks every format invariant of one block and returns the length of
-    /// its record region.
-    #[cfg(test)]
-    pub(crate) fn validate_block(&mut self, bytes: &[u8]) -> Result<usize, CorruptBlock> {
-        self.validate_block_with(bytes, |_| {})
-    }
-
     /// Checks every format invariant of one block, invoking `visit` with each
     /// reconstructed user key in order so callers can check filter membership
     /// or the minimum key in the same pass.
@@ -899,43 +805,3 @@ impl fmt::Display for CorruptBlock {
 }
 
 impl std::error::Error for CorruptBlock {}
-
-#[cfg(test)]
-mod seek_restart_tests {
-    use super::*;
-    use crate::block::BlockBuilder;
-
-    #[test]
-    fn seek_restart_reports_corrupt_restart_entry_without_panicking() {
-        let mut builder = BlockBuilder::new();
-        for i in 0..20u32 {
-            let key = format!("k{i:04}");
-            builder
-                .append(key.as_bytes(), 0, Value::Bytes(b"val!"))
-                .unwrap();
-        }
-        let mut bytes = builder.finish();
-        // Header (13) + 1-byte common_tag + restart 0 (4 bytes) -> restart 1 at 18..22.
-        bytes[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
-        let view = BlockView::open(&bytes).expect("restart 0 is intact");
-        let mut pos = BlockPosition::new();
-        assert_eq!(
-            pos.seek_restart(view, 1).unwrap_err().kind,
-            Corruption::InvalidRestarts
-        );
-        assert_eq!(
-            pos.seek_restart(view, 99).unwrap_err().kind,
-            Corruption::InvalidRestarts
-        );
-    }
-
-    #[test]
-    fn empty_blocks_with_nonzero_flags_are_rejected() {
-        let mut bytes = vec![0u8; HEADER_LEN];
-        bytes[0] = ZERO_SEQ;
-        assert_eq!(
-            BlockView::open(&bytes).unwrap_err().kind,
-            Corruption::InvalidRestarts
-        );
-    }
-}
