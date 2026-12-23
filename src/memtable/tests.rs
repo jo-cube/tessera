@@ -229,9 +229,10 @@ fn freezing_preserves_contents_and_accounting() {
     assert_eq!(frozen.last_seq(), Some(3));
     assert_eq!(frozen.len(), 3);
     assert!(!frozen.is_empty());
-    assert_eq!(frozen.get(b"a").unwrap().value, Value::Bytes(b"one"));
-    assert_eq!(frozen.get(b"c").unwrap().value, Value::Tombstone);
-    assert_eq!(frozen.get(b"d"), None);
+    let view = frozen.view();
+    assert_eq!(seen(&view, b"a"), Some((3, Some(b"one".to_vec()))));
+    assert_eq!(seen(&view, b"c"), Some((2, None)));
+    assert_eq!(seen(&view, b"d"), None);
 }
 
 /// A table built from key-sorted records in any sequence order holds what
@@ -273,7 +274,7 @@ fn a_frozen_table_built_from_sorted_records_equals_one_written_record_by_record(
         );
         assert_eq!(pool.ledger().held(Account::Memtables), memory.charged);
         for record in &records {
-            assert_eq!(built.get(record.key).unwrap().seq, record.seq);
+            assert_eq!(seen(&built.view(), record.key).unwrap().0, record.seq);
         }
         let sizes = built.table.tree.0.leaf_sizes();
         let (last, full) = sizes.split_last().unwrap();
@@ -808,8 +809,8 @@ fn prefixed_keys_behave_as_their_concatenation() {
         for key in keys {
             let whole = [prefix, key].concat();
             let found = table
-                .get_in(Key { prefix, key })
-                .map(|version| match version.value {
+                .view()
+                .read(Key { prefix, key }, |version| match version.value {
                     Value::Bytes(bytes) => bytes.to_vec(),
                     Value::Tombstone => unreachable!(),
                 });

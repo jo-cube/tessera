@@ -64,6 +64,8 @@ pub use work::{TreeWork, take_tree_work};
 pub(crate) mod credit;
 
 #[cfg(test)]
+mod fixtures;
+#[cfg(test)]
 mod tests;
 
 /// Bytes charged per key beyond the key and its value.
@@ -378,16 +380,6 @@ impl Memtable {
     ///
     /// Updates must have sequence numbers above `after`. A table that follows
     /// a frozen one should pass [`FrozenMemtable::last_seq`] here.
-    #[cfg(test)]
-    pub fn new(budget: usize, after: Option<u64>) -> Self {
-        Self::in_pool(budget, after, &ChunkPool::new(0))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn in_pool(budget: usize, after: Option<u64>, pool: &ChunkPool) -> Self {
-        Self::in_pool_slot(budget, after, pool, 0)
-    }
-
     pub(crate) fn in_pool_slot(
         budget: usize,
         after: Option<u64>,
@@ -397,25 +389,12 @@ impl Memtable {
         Self(Table::new(budget, after, pool, slot))
     }
 
-    /// Sets `key` to `value` at sequence number `seq`.
+    /// Sets `key` to `value`, or stores a tombstone for it, at sequence
+    /// number `seq`.
     ///
     /// Key and value limits are checked first, then the sequence number, then
-    /// the budget. A rejected update changes nothing.
-    #[cfg(test)]
-    pub fn put(&mut self, key: &[u8], seq: u64, value: &[u8]) -> Result<(), TableError> {
-        self.write(Key::plain(key), seq, Value::Bytes(value))
-    }
-
-    /// Stores a tombstone for `key` at sequence number `seq`, under the same
-    /// rules as [`put`](Self::put).
-    #[cfg(test)]
-    pub fn delete(&mut self, key: &[u8], seq: u64) -> Result<(), TableError> {
-        self.write(Key::plain(key), seq, Value::Tombstone)
-    }
-
-    /// Sets `key` to `value`, or stores a tombstone for it, at sequence
-    /// number `seq`, as [`put`](Self::put) and [`delete`](Self::delete) do.
-    /// The limit on key length applies to `key.key` alone.
+    /// the budget. A rejected update changes nothing. The limit on key length
+    /// applies to `key.key` alone.
     pub(crate) fn write(
         &mut self,
         key: Key<'_>,
@@ -423,12 +402,6 @@ impl Memtable {
         value: Value<'_>,
     ) -> Result<(), TableError> {
         self.0.write(key, seq, value)
-    }
-
-    /// Returns the number of keys held, including tombstones.
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.0.len
     }
 
     /// Returns whether the table holds no keys.
@@ -499,23 +472,6 @@ impl TableView {
     #[inline]
     pub(crate) fn read<R>(&self, key: Key<'_>, read: impl FnOnce(Version<'_>) -> R) -> Option<R> {
         get(&self.tree, self.bound, key, read)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn bound(&self) -> u64 {
-        self.bound
-    }
-
-    /// How many handles there are to the table.
-    #[cfg(test)]
-    pub(crate) fn holders(&self) -> usize {
-        Arc::strong_count(&self.tree)
-    }
-
-    /// Whether both views show the same state of the same table.
-    #[cfg(test)]
-    pub(crate) fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.tree, &other.tree) && self.bound == other.bound
     }
 
     /// Limits the view to the updates up to sequence number `bound`.
@@ -632,39 +588,8 @@ impl FrozenMemtable {
         }
     }
 
-    /// Returns the latest update of `key`, which may be a tombstone, or `None`
-    /// if the table holds nothing for it.
-    #[cfg(test)]
-    pub fn get(&self, key: &[u8]) -> Option<Version<'_>> {
-        self.get_in(Key::plain(key))
-    }
-
-    /// The latest update of a prefixed key.
-    #[cfg(test)]
-    pub(crate) fn get_in(&self, key: Key<'_>) -> Option<Version<'_>> {
-        let tree = &self.table.tree.0;
-        let record = self.borrow(tree.find(key, &tree.arena().reading())?);
-        Some(Version {
-            seq: record.seq,
-            value: record.value,
-        })
-    }
-
     fn borrow(&self, row: arena::Row) -> Record<'_> {
         (self.table.tree.0.arena().borrow(row)).expect("a frozen table's pages are sealed")
-    }
-
-    /// Returns each key's latest update, in ascending key order.
-    #[cfg(test)]
-    pub fn iter(&self) -> Records<'_> {
-        self.iter_from_in(Key::plain(&[]))
-    }
-
-    /// Returns each update whose key is at or above `start`, in ascending key
-    /// order.
-    #[cfg(test)]
-    pub fn iter_from(&self, start: &[u8]) -> Records<'_> {
-        self.iter_from_in(Key::plain(start))
     }
 
     /// Each update at or above a prefixed key, in ascending key order.
@@ -691,12 +616,6 @@ impl FrozenMemtable {
     /// Returns the number of keys held, including tombstones.
     pub fn len(&self) -> usize {
         self.table.len
-    }
-
-    /// Returns whether the table holds no keys.
-    #[cfg(test)]
-    pub fn is_empty(&self) -> bool {
-        self.table.len == 0
     }
 
     /// Returns the sequence number a successor's updates must exceed, if any.
