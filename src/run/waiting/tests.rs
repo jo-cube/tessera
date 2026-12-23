@@ -87,12 +87,12 @@ fn pooled_values_are_pinned_and_damaged_pages_fail_closed() {
         .map(|i| flush.file(&pool, [(&[i][..], Value::Bytes(&data))]))
         .collect();
     let merged = merge_all(&pool, &streams, u64::MAX).unwrap();
-    assert_eq!(pool.accounting().1, crate::chunk::CHUNK_BYTES);
+    assert_eq!(pool.stats().1, crate::chunk::CHUNK_BYTES);
     let mut memory = Memory::default();
     for stream in &merged {
         stream.measure(&mut memory);
     }
-    assert!(pool.accounting().3 > 0);
+    assert!(pool.ledger().pool_slack() > 0);
     assert_eq!(
         memory.frames,
         48 * (data.len() + crate::run::frame::HEADER_LEN)
@@ -100,9 +100,9 @@ fn pooled_values_are_pinned_and_damaged_pages_fail_closed() {
     let snapshot = merged.clone();
     let (packed, loads) = gather(&pool, &merged, None).unwrap();
     assert_eq!(loads, 48);
-    assert_eq!(pool.accounting().1, crate::chunk::CHUNK_BYTES);
+    assert_eq!(pool.stats().1, crate::chunk::CHUNK_BYTES);
     drop((merged, snapshot));
-    assert_eq!(pool.accounting().1, 0);
+    assert_eq!(pool.stats().1, 0);
     drop(packed);
     let mut broken = streams.pop().unwrap();
     Arc::get_mut(&mut broken).unwrap().sources[0].damage();

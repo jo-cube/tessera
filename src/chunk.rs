@@ -278,18 +278,6 @@ impl ChunkPool {
             self.reserve_limit(),
         )
     }
-
-    /// Pool counters sampled separately, exact when the pool is idle.
-    #[cfg(test)]
-    pub(crate) fn accounting(&self) -> (usize, usize, usize, usize) {
-        let (free, used, cap) = self.stats();
-        (free, used, cap, self.0.ledger.pool_slack())
-    }
-    #[cfg(test)]
-    pub(crate) fn trim(&self) {
-        let dropped = std::mem::take(&mut *self.0.free.lock().unwrap_or_else(|e| e.into_inner()));
-        drop(dropped);
-    }
 }
 
 pub(crate) struct Chunk {
@@ -384,129 +372,70 @@ impl fmt::Debug for Chunk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Rng;
 
+    /// What chunks were taken for and do not use is charged as slack, by
+    /// whichever slot, whatever is copied, resized or returned.
     #[test]
-    fn bounding_slack_by_capacity_cannot_refuse_a_write() {
-        let pool = ChunkPool::with_slots(CHUNK_BYTES, 3);
+    fn the_unused_part_of_every_chunk_taken_is_charged() {
+        let pool = ChunkPool::with_slots(2 * CHUNK_BYTES, 3);
         let ledger = pool.ledger();
-        let mut page = pool.take_in(0);
-        let second = pool.take_in(1);
-        page.set_used_in(&pool, CHUNK_BYTES - 100);
-        let check = |capacity, slack| {
-            assert_eq!(ledger.checked_out(), capacity);
-            assert_eq!(ledger.used(), slack);
-            for ceiling in [slack, slack + 1, capacity, capacity + 1] {
+        let mut rng = Rng(5);
+        let mut held: Vec<Chunk> = Vec::new();
+        let mut free = 0;
+        for _ in 0..2_000 {
+            let at = rng.below(held.len() + 1);
+            match rng.below(4) {
+                _ if at == held.len() => {
+                    held.push(pool.take_in(rng.below(3)));
+                    free = usize::saturating_sub(free, CHUNK_BYTES);
+                }
+                0 if held.len() < 8 => {
+                    held.push(held[at].clone());
+                    free = usize::saturating_sub(free, CHUNK_BYTES);
+                }
+                1 | 2 => held[at].set_used_in(&pool, rng.below(CHUNK_BYTES + 1)),
+                _ => {
+                    held.swap_remove(at);
+                    free = (free + CHUNK_BYTES).min(2 * CHUNK_BYTES);
+                }
+            }
+            let taken = held.len() * CHUNK_BYTES;
+            let slack = taken - held.iter().map(|chunk| chunk.used).sum::<usize>();
+            assert_eq!(pool.stats(), (free, taken, 2 * CHUNK_BYTES));
+            assert_eq!([ledger.checked_out(), ledger.used()], [taken, slack]);
+            // The cheap bound of writers never refuses what the sum admits.
+            for ceiling in [slack, slack + 1, taken, taken + 1] {
                 assert_eq!(ledger.admission_used(ceiling) < ceiling, slack < ceiling);
             }
-        };
-        check(2 * CHUNK_BYTES, CHUNK_BYTES + 100);
-        drop(second);
-        check(CHUNK_BYTES, 100);
-        drop(page);
-        check(0, 0);
+        }
     }
 
     #[test]
-    fn pool_ledger_counts_slack_through_reuse_clone_and_trim() {
-        let pool = ChunkPool::with_slots(CHUNK_BYTES, 3);
-        let check = || {
-            let (_, _, _, slack) = pool.accounting();
-            assert_eq!(pool.ledger().used(), slack);
-        };
-        check();
-        let mut first = pool.take_in(0);
-        let mut second = pool.take_in(2);
-        check();
-        first.set_used_in(&pool, 1000);
-        second.set_used_in(&pool, 3000);
-        check();
-        let copy = first.clone();
-        check();
-        first.set_used_in(&pool, 400);
-        check();
-        drop(second);
-        check();
-        let reused = pool.take_in(1);
-        check();
-        drop((first, copy, reused));
-        check();
-        pool.trim();
-        check();
-        assert_eq!(pool.ledger().used(), 0);
+    fn a_returned_chunk_is_reused_as_it_was() {
+        let pool = ChunkPool::new(CHUNK_BYTES);
+        let mut chunk = pool.take();
+        chunk.bytes_mut()[7] = 91;
+        let address = chunk.bytes().as_ptr();
+        drop(chunk);
+        // Allocations of other sizes never join the reserve.
+        drop(Chunk::exact(vec![4; CHUNK_BYTES + 1]));
+        let reused = pool.take();
+        assert_eq!((reused.bytes().as_ptr(), reused.bytes()[7]), (address, 91));
     }
 
     #[test]
-    fn pool_ledger_counts_slack_until_the_chunk_outliving_its_pool_drops() {
+    fn a_chunk_outlives_its_pool_and_stays_charged() {
         let pool = ChunkPool::new(CHUNK_BYTES);
         let ledger = Arc::clone(pool.ledger());
         let mut chunk = pool.take();
+        chunk.bytes_mut()[0] = 42;
         chunk.set_used_in(&pool, 123);
         drop(pool);
+        assert_eq!(chunk.bytes()[0], 42);
         assert_eq!(ledger.used(), CHUNK_BYTES - 123);
         drop(chunk);
         assert_eq!(ledger.used(), 0);
-    }
-
-    #[test]
-    fn reuse_returns_the_same_allocation_and_only_keeps_the_reserve() {
-        let pool = ChunkPool::new(CHUNK_BYTES);
-        let mut first = pool.take();
-        first.bytes_mut()[7] = 91;
-        let address = first.bytes().as_ptr();
-        let second = pool.take();
-        assert_eq!(pool.stats(), (0, 2 * CHUNK_BYTES, CHUNK_BYTES));
-        drop(first);
-        drop(second);
-        assert_eq!(pool.stats(), (CHUNK_BYTES, 0, CHUNK_BYTES));
-        // Free chunks are not charged.
-        assert_eq!(pool.ledger().used(), 0);
-        let reused = pool.take();
-        assert_eq!(reused.bytes().as_ptr(), address);
-        assert_eq!(reused.bytes()[7], 91);
-        assert_eq!(pool.stats(), (0, CHUNK_BYTES, CHUNK_BYTES));
-    }
-
-    #[test]
-    fn exact_allocations_do_not_raise_or_fill_the_reserve() {
-        let pool = ChunkPool::new(CHUNK_BYTES);
-        let chunks = [pool.take(), pool.take(), pool.take()];
-        let oversized = Chunk::exact(vec![4; CHUNK_BYTES + 1]);
-        drop(chunks);
-        assert_eq!(pool.stats(), (CHUNK_BYTES, 0, CHUNK_BYTES));
-        drop(oversized);
-        assert_eq!(pool.stats(), (CHUNK_BYTES, 0, CHUNK_BYTES));
-    }
-
-    #[test]
-    fn the_last_owner_can_outlive_the_engine_pool() {
-        let pool = ChunkPool::new(CHUNK_BYTES);
-        let mut chunk = pool.take();
-        chunk.bytes_mut()[0] = 42;
-        drop(pool);
-        assert_eq!(chunk.bytes()[0], 42);
-        drop(chunk);
-    }
-
-    #[test]
-    fn accounting_tracks_used_bytes_across_updates_and_drops() {
-        let pool = ChunkPool::new(2 * CHUNK_BYTES);
-        let mut first = pool.take();
-        let mut second = pool.take();
-        assert_eq!(
-            pool.accounting(),
-            (0, 2 * CHUNK_BYTES, 2 * CHUNK_BYTES, 2 * CHUNK_BYTES)
-        );
-        first.set_used_in(&pool, 1000);
-        second.set_used_in(&pool, 3000);
-        assert_eq!(pool.accounting().3, 2 * CHUNK_BYTES - 4000);
-        first.set_used_in(&pool, 400);
-        assert_eq!(pool.accounting().3, 2 * CHUNK_BYTES - 3400);
-        drop(first);
-        assert_eq!(pool.accounting().3, CHUNK_BYTES - 3000);
-        drop(second);
-        assert_eq!(pool.accounting(), (2 * CHUNK_BYTES, 0, 2 * CHUNK_BYTES, 0));
-        pool.trim();
-        assert_eq!(pool.accounting(), (0, 0, 2 * CHUNK_BYTES, 0));
     }
 
     #[test]
@@ -576,16 +505,11 @@ mod tests {
             drop(txs);
 
             mid_barrier.wait();
-            let (reserve, in_use, cap, unaccounted) = pool.accounting();
-            assert_eq!(reserve, 0);
-            assert_eq!(in_use, expected_chunks * CHUNK_BYTES);
-            assert_eq!(cap, SLOTS * CHUNK_BYTES);
-            assert_eq!(
-                unaccounted,
-                expected_chunks * CHUNK_BYTES - SLOTS * expected_used_per_slot
-            );
+            let taken = expected_chunks * CHUNK_BYTES;
+            assert_eq!(pool.stats(), (0, taken, SLOTS * CHUNK_BYTES));
             assert_eq!(pool.counters().raw_bytes_ingested, expected_ingested);
-            assert_eq!(pool.ledger().used(), unaccounted);
+            let slack = taken - SLOTS * expected_used_per_slot;
+            assert_eq!(pool.ledger().used(), slack);
             release_barrier.wait();
 
             for producer in producers {
@@ -595,10 +519,7 @@ mod tests {
             assert_eq!(dropped, expected_chunks);
         });
 
-        assert_eq!(
-            pool.accounting(),
-            (SLOTS * CHUNK_BYTES, 0, SLOTS * CHUNK_BYTES, 0)
-        );
+        assert_eq!(pool.stats(), (SLOTS * CHUNK_BYTES, 0, SLOTS * CHUNK_BYTES));
         assert_eq!(pool.counters().raw_bytes_ingested, expected_ingested);
         assert_eq!(pool.ledger().used(), 0);
     }

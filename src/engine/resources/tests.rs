@@ -115,7 +115,6 @@ fn fixture(rounds: u8) -> Engine {
         engine.flush().unwrap();
     }
     engine.core.waves.tidy(&engine.core);
-    engine.core.chunks.trim();
     engine
 }
 fn limited(mut core: Core, limit: usize) -> Core {
@@ -271,7 +270,6 @@ fn admitted_charge_respects_ceiling_reserve_and_credit_step_bound() {
     for i in 0..32u32 {
         ks.put(&i.to_be_bytes(), b"seed").unwrap();
     }
-    engine.core.chunks.trim();
     let base = engine.core.usage_all().used;
     let (writer_ceiling, reserve) = engine.core.chunks.ledger().writer_limits();
     // Pin runs so usage sits just below `W`.
