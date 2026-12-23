@@ -2,99 +2,70 @@
 
 ## Unreleased
 
-**Checkpoint format change for 0.8.0.** Checkpoints from 0.7.0 and earlier
-cannot be opened. Keep the old executable and follow
-[Moving to a new format](docs/releases.md#moving-to-a-new-format) to
-rebuild in a fresh directory.
+<!-- curated -->
 
-Blocks and packed runs now hold one record per key. Packed files have a
-shorter footer and a single checksum covering the run and its filters.
-All data files share one folder. The manifest lists each file once, even
-when several ranges of a run are visible.
+**Rebuild existing stores in a fresh directory before switching to 0.8.0.**
+Keep the old executable, a backup and the input needed for replay. Follow
+the [migration steps](docs/releases.md#moving-to-a-new-format) to carry
+over the data, keyspace settings and resume position.
 
-A checkpoint refused because an earlier panic stopped background work now
-fails with `ErrorKind::Background`, as writes do, and leaves the directory
-alone. `ErrorKind::Io` is left to the file system and thread startup.
+### Compatibility
 
-`Error::unapplied_indices` returns a slice. It used to return an iterator
-over a copy of the positions.
+- Opening a 0.7.0 checkpoint returns `ErrorKind::Corruption` with the
+  reason `unsupported manifest version 6`. The checkpoint files stay in
+  place. The new format uses manifest 7, packed runs 8 and table files 2.
+  Copy the whole store when backing up, including the shared `data/` folder.
+- `Error::unapplied_indices()` now returns a borrowed slice (`&[usize]`).
+  Replace iterator calls with `error.unapplied_indices().iter().copied()`.
+  Use `.to_vec()` to keep the positions after dropping the error.
+  Exports and option defaults are unchanged. Rust 1.89 remains the minimum.
+- A panic while changing the schedule can permanently stop background
+  work. Reads can continue. Writes and checkpoints refused for this reason
+  return `ErrorKind::Background`. Recover from the last checkpoint and
+  replay later input. Retrying a filesystem operation cannot restart the pool.
 
-Reopening with uncompressed writes skips dictionary refreshes. Waiting
-files use shorter addresses for deletes and empty values. Flushes release
-large compression buffers between slices, and memory accounting includes
-both counts kept for each block in an unfinished packed file.
+### Highlights
 
-Directory errors include the operating system's explanation. Keyspace
-creation errors distinguish the live name limit from exhausted IDs.
-Ordinary builds skip diagnostic work such as counting shared storage
-during flushes. The materialized view example now stops its reader if
-a writer fails.
+- Recovery handles checkpoints taken partway through a merge of a few
+  frequently replaced keys. Creating a nested store directory now syncs
+  each new directory's parent. An error opening damaged data can name an
+  earlier manifest for investigation. Recovery still follows `CURRENT` only.
+- A reader racing a split in a deep memtable could panic. Child slots
+  now lead to the correct tree level throughout a split. Short scans
+  can skip the next packed block when the current block's upper
+  separator rules it out.
+- Small writes can share a queue turn under a memory limit. An oversized
+  request that cannot fit even in an empty store can be refused without
+  flushing unrelated data. The table threshold for gathering waiting
+  values now counts contributions per keyspace.
+- Dictionary training samples both packed and waiting data and can
+  reconsider the choice after a pause in writes. Dictionaries can reach
+  512 KiB. Reopening with `Compression::Uncompressed` skips training.
+- Packed files have a shorter footer and trailer. The manifest lists
+  each file once even when several ranges remain visible.
 
-A lookup or scan racing a split in a deep memory table could panic on
-processors that expose stores out of order. Every child slot now leads
-to the right level, even during a split.
+### Known costs
 
-After a pure bulk load, reads skip empty tables. Short scans avoid
-unnecessary prefix checks and multi-gets use the reader's private lock.
+These measurements compare individual changes during development.
+The effect on a full upgrade depends on the workload.
 
-Short scans can now stop before the next packed block when the index
-proves it is out of range. The block cache uses all its space for
-remembering first requests. Read diagnostics count only bytes covered
-by the checksum and distinguish shared cache hits from local reuse.
-
-A snapshot taken during a keyspace drop no longer keeps files it cannot
-read. Returning a snapshot reader to the pool releases oversized point
-result buffers.
-
-Small writes can now share a turn even with a memory limit. Writers
-contending for one partition spend less time handing it back and forth.
-Queues share a limit on copied input. A full store can refuse waiting
-puts together while still checking deletes separately. A write too
-large to fit even in an empty store no longer forces an unrelated flush.
-
-If the scheduler breaks during a bulk load, publication now checks for
-the failure before taking a sequence number. A panic while removing a
-keyspace from the schedule also wakes waiting writers.
-
-A checkpoint could succeed and then fail to open with
-`ErrorKind::Corruption`, although its data was whole. This could happen
-when a keyspace held a few large values that were replaced often, and the
-checkpoint was taken while workers were merging them. Recovery
-now handles a partly finished merge even when its empty intervals
-finished first.
-
-`Engine::open` now syncs the parent of every folder it creates, not only
-of the last one. Before, a power loss could remove a new store whose path
-had several missing folders, although its first checkpoint had succeeded.
-
-When `Engine::open` refuses a damaged checkpoint, the error now names the
-earlier generation in the directory, if its manifest is whole.
-
-Workers now start a large rewrite while writers can still go on. Before, a
-writer could have to wait for a whole rewrite of a very large keyspace that
-was filled in short rotations.
-
-A write pause no longer makes the records after it gather too early, so
-loads with pauses need less rewriting.
-
-A panic in a background worker can no longer leave a frozen table
-unpublished, large writes failing, or a waiting writer asleep for ever.
-If a scheduling step itself panics, writes fail with
-`ErrorKind::Background` and reads continue.
-
-Quiet keyspaces are now tidied on time while another keyspace keeps a
-worker busy, or while a memory limit leaves no room for rewrites.
-
-Dictionary training now samples both packed files and waiting rows.
-It checks again when writes pause after substantial growth, so the final
-dictionary can reflect the whole load. Reopening a checkpoint prepares
-the fast compression tables for waiting pages.
-
-Dictionaries can grow to 512 KiB.
-
-Packed blocks now follow the compression ratio of several recent blocks.
-This reduces swings in block length and can save space on records of
-about a kilobyte.
+- Dictionary training can extend background work after writes stop.
+  In two paired page-view loads, packing used about 5–6% more CPU.
+  Letting a gather proceed without waiting for training roughly doubled
+  rewriting in two of three runs with randomly ordered records.
+- A writer leading a group can serve up to 64 requests before returning.
+  In a four-writer test with room under the limit, the 99th percentile
+  put took about 40% longer. In a separate small load the longest batch
+  call also took longer despite unchanged total write time. Its cause
+  remains unclear.
+- A single-thread test scanning entire packed prefixes showed a roughly
+  4% lower median rate. The ranges overlapped. Regular prefix and item
+  scans showed little change.
+- Queued input copies have a separate allowance of `memory_limit / 64`
+  outside `memory_used`. Allow headroom for them. The conservative
+  new-key charge can trigger early rotation for small records.
+- Manifests with many dictionaries, waiting files or unflushed tables
+  can grow even as individual packed files shrink.
 
 ## 0.7.0 - 2026-12-22
 
