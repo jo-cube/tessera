@@ -528,7 +528,7 @@ mod streaming_tests {
     #[test]
     fn point_filter_probes_exclude_range_and_sequence_pruning() {
         let engine = Engine::in_memory(Options::default()).unwrap();
-        let ks = engine.test_keyspace();
+        let ks = engine.ks();
         for value in [b"old", b"new"] {
             ks.put(b"a", value).unwrap();
             ks.put(b"z", value).unwrap();
@@ -556,7 +556,7 @@ mod streaming_tests {
     #[test]
     fn streaming_shape_reports_key_overlap_not_flush_count() {
         let engine = Engine::in_memory(Options::default()).unwrap();
-        let ks = engine.test_keyspace();
+        let ks = engine.ks();
         for key in [b"a", b"m", b"z"] {
             ks.put(key, b"value").unwrap();
             engine.flush().unwrap();
@@ -570,7 +570,7 @@ mod streaming_tests {
     #[test]
     fn block_observer_tracks_a_packed_run_without_filter_probes() {
         let engine = Engine::in_memory(Options::default()).unwrap();
-        let ks = engine.test_keyspace();
+        let ks = engine.ks();
         for i in 0..2_000u32 {
             let k = (i * 2).to_be_bytes();
             ks.put(&k, b"value payload for compression test").unwrap();

@@ -491,7 +491,7 @@ pub(super) fn every_keyspace(engine: &Engine) -> Vec<NamedRecords> {
 fn shape(engine: &Engine) -> Vec<(u32, String)> {
     engine
         .core
-        .read_state()
+        .read_shared()
         .keyspaces
         .iter()
         .map(|(&id, s)| (id, s.name.to_string()))
@@ -1147,7 +1147,7 @@ fn a_drop_and_recreate_during_a_paused_checkpoint_stays_after_its_cut() {
     named.put(b"k", b"old").unwrap();
     engine.flush().unwrap();
     named.put(b"m", b"old, in the active table").unwrap();
-    let id_of = |engine: &Engine, name: &str| *engine.core.read_state().names.get(name).unwrap();
+    let id_of = |engine: &Engine, name: &str| *engine.core.read_shared().names.get(name).unwrap();
     let old_id = id_of(&engine, "named");
     let old = snapshot_state(&engine.snapshot(), &named);
     let (checkpoint, ready_rx, resume_tx) = {
