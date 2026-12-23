@@ -140,7 +140,7 @@ impl Core {
         let cap = self.memory_limit.map_or_else(
             || self.chunks.ledger().training_cap(),
             |limit| {
-                let usable = limit - self.chunks.accounting().2;
+                let usable = limit - self.chunks.reserve_limit();
                 // Training competes with working memory only while it
                 // runs. Use spare writer room before the store fills.
                 usable
@@ -273,6 +273,8 @@ impl Core {
                 break;
             }
         }
+        // Neither scoring buffer needs to wait for the catalog lock.
+        drop((train, sizes, held));
         let _catalog = self.write_shared();
         if superseded() || !live.load(Ordering::Acquire) {
             return Ok(false);

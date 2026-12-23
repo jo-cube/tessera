@@ -280,6 +280,7 @@ impl ChunkPool {
     }
 
     /// Pool counters sampled separately, exact when the pool is idle.
+    #[cfg(test)]
     pub(crate) fn accounting(&self) -> (usize, usize, usize, usize) {
         let (free, used, cap) = self.stats();
         (free, used, cap, self.0.ledger.pool_slack())

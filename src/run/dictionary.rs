@@ -150,18 +150,19 @@ impl fmt::Debug for SharedDictionary {
 }
 
 pub(crate) fn dictionary_size(
-    blocks: &[Vec<u8>],
+    blocks: &[impl AsRef<[u8]>],
     dictionary: Option<&Arc<SharedDictionary>>,
     encoding: super::Encoding,
 ) -> usize {
     let mut encoder = super::codec::Compressor::new(encoding);
     encoder.dictionary = dictionary;
-    let max_len = blocks.iter().map(Vec::len).max().unwrap_or(0);
+    let max_len = blocks.iter().map(|b| b.as_ref().len()).max().unwrap_or(0);
     encoder.begin_segment(max_len);
     let mut out = Vec::new();
     blocks
         .iter()
         .map(|block| {
+            let block = block.as_ref();
             encoder.set_hint(block.len());
             encoder.compress(block, &mut out);
             out.len()

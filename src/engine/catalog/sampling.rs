@@ -185,9 +185,8 @@ impl Picture {
                 let count = block.len();
                 block.seal();
                 let raw_len = block.sealed().len();
-                let stored =
-                    crate::run::dictionary_size(&[block.sealed().to_vec()], None, encoding)
-                        .saturating_add(8);
+                let stored = crate::run::dictionary_size(&[block.sealed()], None, encoding)
+                    .saturating_add(8);
                 block_target = (target_compressed.saturating_mul(raw_len) / stored.max(1))
                     .clamp(target_compressed.min(SAMPLE_CHUNK), SAMPLE_CHUNK);
                 rec_per_block = ((count * block_target) / raw_len.max(1)).max(1);
