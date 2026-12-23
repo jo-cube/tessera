@@ -7,7 +7,6 @@ use crate::run::ReadWorkspace;
 use crate::test_support::{Rng, Scratch, campaign_seed, mutate};
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::time::Instant;
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -62,12 +61,12 @@ fn run_fields(bytes: &[u8]) -> Vec<(usize, usize)> {
 /// Accepted bytes must give identical cursor and point-lookup results, with
 /// ordered records, matching counts and sequence bounds. No declared count
 /// controls a test allocation or an unbounded traversal.
-fn validate_run(bytes: &[u8]) -> bool {
+fn validate_run(bytes: &[u8]) {
     let run = match Run::recover(bytes) {
         Ok(run) => run,
         Err(error) => {
             let _: CorruptRun = error;
-            return false;
+            return;
         }
     };
     let mut workspace = ReadWorkspace::new();
@@ -97,7 +96,6 @@ fn validate_run(bytes: &[u8]) -> bool {
             value.as_deref().map_or(Value::Tombstone, Value::Bytes)
         );
     }
-    true
 }
 
 /// A table file's header IDs and range, its first record's lengths and
@@ -228,9 +226,11 @@ fn boundary_lengths(
 }
 
 fn mutations(iterations: usize, seed: u64) {
-    let started = Instant::now();
     let mut rng = Rng(seed);
-    let (mut changed, mut accepted, mut accepted_runs, mut unrepaired_runs) = (0, 0, 0, 0);
+    // Repaired changes that got past every checksum, for each kind of file.
+    let mut judged = [0; 4];
+    // Changed frames of a run that were accepted, so their checksum was right.
+    let mut accepted_frames = 0;
     for compression in [
         Compression::Uncompressed,
         Compression::Zstd,
@@ -384,12 +384,7 @@ fn mutations(iterations: usize, seed: u64) {
                 if iteration % 2 == 0 && raw.len() == run_len {
                     reseal_run(&mut raw, &run_file[..run_len]);
                 }
-                if validate_run(&raw) && raw != run_file[..run_len] {
-                    accepted_runs += 1;
-                    if iteration % 2 != 0 || raw.len() != run_len {
-                        unrepaired_runs += 1;
-                    }
-                }
+                validate_run(&raw);
                 let table = &manifest.tables[rng.below(manifest.tables.len())];
                 let table_path = Folder::Tables.path(&scratch.0, table.id);
                 let table_file = fs::read(&table_path).unwrap();
@@ -403,7 +398,6 @@ fn mutations(iterations: usize, seed: u64) {
                 if mutated == *original {
                     continue;
                 }
-                changed += 1;
                 // Repair half of each file's same-sized mutations, reaching
                 // semantic checks as well as the outer file integrity checks.
                 // The file follows `iteration % 4`, so the repair follows
@@ -437,6 +431,9 @@ fn mutations(iterations: usize, seed: u64) {
                     fs::write(&manifest_path, updated.encode().unwrap()).unwrap();
                 }
                 fs::write(path, &mutated).unwrap();
+                let footer = run_file[run_len - 48..].first_chunk().unwrap();
+                let frames = &run_file[..u64::from_le_bytes(*footer) as usize];
+                let in_frames = path == &run_path && !mutated.starts_with(frames);
                 let result = catch_unwind(AssertUnwindSafe(|| Engine::open(&scratch.0, options)));
                 fs::write(path, original).unwrap();
                 fs::write(&manifest_path, &original_manifest).unwrap();
@@ -450,10 +447,13 @@ fn mutations(iterations: usize, seed: u64) {
                             panic!("changed checkpoint accepted without checksum repair");
                         }
                         recovered.close().unwrap();
-                        accepted += 1;
+                        judged[iteration % 4] += 1;
+                        accepted_frames += usize::from(in_frames);
                     }
                     Err(error) => {
                         assert_eq!(error.kind(), ErrorKind::Corruption, "{error:?}");
+                        let judges = resealed && !error.to_string().contains("checksum");
+                        judged[iteration % 4] += usize::from(judges);
                     }
                 }
             }
@@ -471,10 +471,8 @@ fn mutations(iterations: usize, seed: u64) {
             }
         }
     }
-    eprintln!(
-        "mutations (seed {seed}): {changed} changed files, {accepted} accepted after checksum repair; {accepted_runs} changed raw runs accepted ({unrepaired_runs} without repair); {:?}",
-        started.elapsed()
-    );
+    assert!(judged.iter().all(|&n| n > 0), "seed {seed}: {judged:?}");
+    assert!(accepted_frames > 0, "seed {seed}");
 }
 
 #[test]
