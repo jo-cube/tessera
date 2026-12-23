@@ -144,7 +144,10 @@ impl Schedule {
                 .map(|_| input.key())
                 .collect::<Option<Vec<_>>>()?;
             let count = input.count()?;
-            if cuts.len() + 1 != count || !cuts.is_sorted() {
+            // A job is cut at distinct keys above its lowest one.
+            let rising = |low: &'_ [u8], cut: &'_ [u8]| low < cut;
+            let first = cuts.first().is_none_or(|cut| rising(&[], cut));
+            if cuts.len() + 1 != count || !first || !cuts.is_sorted_by(|a, b| rising(a, b)) {
                 return None;
             }
             let done = input

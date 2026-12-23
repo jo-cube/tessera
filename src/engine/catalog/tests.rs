@@ -453,6 +453,73 @@ fn data(keys: impl Iterator<Item = u32>, seq: u64) -> Records {
         .collect()
 }
 
+/// Stripes with the same rows and the fold that joins them, claimed.
+struct Folding {
+    pool: ChunkPool,
+    limits: Limits,
+    planner: Planner,
+    catalog: Catalog,
+    piece: Piece,
+}
+
+impl Folding {
+    fn new(rows: &Records, stripes: usize) -> Self {
+        let pool = ChunkPool::new(0);
+        let limits = Limits::new(4096, 1);
+        let mut catalog = Catalog::new(&pool, 1);
+        let mut planner = Planner::new(limits);
+        let run = packed(&pool, rows);
+        for id in planner.add_space(1, &vec![run.logical_len() as u64; stripes]) {
+            catalog
+                .flush(1, id, None, Batch::packed(&pool, vec![run.clone()]))
+                .unwrap();
+        }
+        planner.set_writers(1, Writers::Still);
+        let piece = planner.claim().unwrap();
+        assert_eq!(piece.kind, Kind::Fold);
+        Self {
+            pool,
+            limits,
+            planner,
+            catalog,
+            piece,
+        }
+    }
+
+    fn prepare(&self) -> Prepared {
+        let plan = self.planner.plan(self.piece.job).unwrap().clone();
+        let current = &self.catalog.current;
+        current.prepare(&self.pool, self.piece, plan).unwrap()
+    }
+
+    fn start(&mut self) {
+        let prepared = self.prepare();
+        self.catalog
+            .install(&mut self.planner, &mut self.piece, prepared)
+            .unwrap();
+    }
+
+    fn build(&self, piece: Piece) -> Output {
+        self.catalog.take(piece).unwrap().build(&self.pool).unwrap()
+    }
+
+    fn finish(&mut self, piece: Piece) -> Option<Active> {
+        let output = self.build(piece);
+        let done = self.catalog.finish(&mut self.planner, piece, output);
+        done.unwrap().1
+    }
+
+    /// What a store opened from a checkpoint of this state would hold.
+    fn reopened(&self) -> Option<Catalog> {
+        let high = Some(&[255][..]);
+        reload(&self.pool, self.limits, &self.planner, &self.catalog, high)
+    }
+
+    fn reopens(&self) -> bool {
+        self.reopened().is_some()
+    }
+}
+
 #[test]
 fn a_small_delete_charges_the_old_value_and_each_retained_marker() {
     let pool = ChunkPool::new(0);
@@ -895,43 +962,39 @@ fn recovery_checks_stripe_sizes_and_partial_output_against_the_files() {
     }
 }
 
+/// A job starts with cuts at keys above its lowest one, each once.
 #[test]
-fn recovery_lets_an_input_cross_a_finished_interval_only_if_it_is_empty() {
-    let pool = ChunkPool::new(0);
-    let limits = Limits::new(4096, 1);
-    let mut catalog = Catalog::new(&pool, 1);
-    let mut planner = Planner::new(limits);
-    let rows: Records = (0..2).map(|k| (k, (1, Some(vec![7; 15000])))).collect();
-    let run = packed(&pool, &rows);
-    let ids = planner.add_space(1, &[run.logical_len() as u64; 2]);
-    for &id in &ids {
-        catalog
-            .flush(1, id, None, Batch::packed(&pool, vec![run.clone()]))
-            .unwrap();
+fn recovery_refuses_cuts_that_do_not_rise() {
+    let mut fold = Folding::new(&data(0..128, 1), 2);
+    fold.start();
+    assert!(fold.reopens());
+    let cuts = fold.catalog.jobs[0].job.cuts.clone();
+    assert!(cuts.len() >= 2);
+    for (at, cut) in [(0, vec![]), (0, cuts[1].clone()), (1, cuts[0].clone())] {
+        let job = Arc::get_mut(&mut fold.catalog.jobs[0].job).unwrap();
+        let old = std::mem::replace(&mut job.cuts[at], cut);
+        assert!(!fold.reopens(), "cut {at}");
+        Arc::get_mut(&mut fold.catalog.jobs[0].job).unwrap().cuts[at] = old;
     }
-    planner.set_writers(1, Writers::Still);
-    let p = planner.claim().unwrap();
-    REPEAT_CUT.set(true);
-    start(&mut catalog, &pool, p, &ids, true);
-    let opens = |planner: &Planner, catalog: &Catalog| {
-        reload(&pool, limits, planner, catalog, Some(&[255])).is_some()
-    };
-    // Two keys in four intervals leave nothing between the first and last.
-    assert_eq!(p.of, 4);
-    for (index, empty) in [false, true, true, false].into_iter().enumerate() {
-        catalog.jobs[0].done[index] = true;
-        assert_eq!(opens(&planner, &catalog), empty, "interval {index}");
-        catalog.jobs[0].done[index] = false;
+    assert!(fold.reopens());
+}
+
+/// Inputs lie in the unfinished intervals and outputs in the others.
+#[test]
+fn recovery_refuses_files_on_the_wrong_side_of_the_frontier() {
+    let mut fold = Folding::new(&data(0..128, 1), 2);
+    fold.start();
+    fold.finish(fold.piece);
+    assert!(fold.reopens());
+    assert_eq!(*fold.catalog.jobs[0].done, [true, false, false]);
+    for done in [
+        [false, false, false],
+        [true, true, false],
+        [false, true, false],
+    ] {
+        fold.catalog.jobs[0].done.copy_from_slice(&done);
+        assert!(!fold.reopens(), "{done:?}");
     }
-    let built = catalog.take(p).unwrap().build(&pool).unwrap();
-    planner.finish(p, built.size, 0);
-    catalog.apply(built).unwrap();
-    assert!(opens(&planner, &catalog));
-    // An output belongs to a finished interval, whatever lies beside it.
-    catalog.jobs[0]
-        .done
-        .copy_from_slice(&[false, true, true, false]);
-    assert!(!opens(&planner, &catalog));
 }
 
 #[test]
