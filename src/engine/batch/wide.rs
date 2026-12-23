@@ -1,6 +1,8 @@
 //! Combining for multi-partition memtable writes. A caller keeps the locks
 //! and lends independent partitions to other callers, never the guards.
 use super::*;
+#[cfg(test)]
+use crate::engine::hooks::Event;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Condvar;
@@ -945,19 +947,6 @@ impl Group {
         }
         outcome
     }
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::engine) enum Event {
-    Between,
-    Leading,
-    Queued,
-    Published,
-    Claimed,
-    Inserted,
-    Grouped,
-    Applied,
 }
 
 #[cfg(test)]

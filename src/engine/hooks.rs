@@ -1,7 +1,6 @@
 //! Points at which a test can wait in the engine, make it fail or look on.
 //! Library builds have none of them.
 
-use super::batch::wide::Event;
 use super::planner::Piece;
 use super::{Arc, CompactionError, Mutex};
 use crate::test_support::HANG_GUARD;
@@ -95,6 +94,19 @@ impl<A: 'static> Hook<A> {
         });
         Stop { came, _go: go }
     }
+}
+
+/// The steps of a wide batch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Event {
+    Between,
+    Leading,
+    Queued,
+    Published,
+    Claimed,
+    Inserted,
+    Grouped,
+    Applied,
 }
 
 /// The points in reads, writes and what they share with the pool.
