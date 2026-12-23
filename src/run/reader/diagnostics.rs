@@ -154,13 +154,11 @@ pub(crate) struct RunMemory {
 }
 
 impl<B: AsRef<[u8]>> Run<B> {
-    /// Raw bytes of every stored block, from frame headers.
+    /// Sum of decoded block lengths recorded at build or recovery.
     pub(crate) fn raw_len(&self) -> usize {
-        let view = self.view();
-        (0..view.block_count())
-            .map(|block| view.frame(block).expect(VALIDATED).decoded_len)
-            .sum()
+        self.raw_block_bytes() as usize
     }
+
     /// Raw blocks, dictionary and estimated block-size hint for each
     /// Zstandard run that `keep` accepts.
     pub(crate) fn segment_samples(
@@ -169,48 +167,45 @@ impl<B: AsRef<[u8]>> Run<B> {
         out: &mut Vec<SegmentSample>,
     ) {
         let view = self.view();
-        let mut workspace = ReadWorkspace::new();
-        let mut block = 0;
-        while block < view.block_count() {
-            let first = view.frame(block).expect(VALIDATED);
-            let mut end = block + 1;
-            while end < view.block_count() {
-                end += 1;
-            }
-            if first.codec == Codec::Zstd && keep() {
-                let mut blocks = Vec::with_capacity(end - block);
-                let mut frames = Vec::with_capacity(end - block);
-                for at in block..end {
-                    let frame = view.frame(at).expect(VALIDATED);
-                    blocks.push(workspace.load(&frame).expect(VALIDATED).to_vec());
-                    let mut rebuilt = Vec::new();
-                    crate::run::codec::rebuild_frame(
-                        frame.layout,
-                        frame.decoded_len,
-                        frame.stored,
-                        &mut rebuilt,
-                    )
-                    .expect(VALIDATED);
-                    frames.push(rebuilt);
-                }
-                let (hint, probe) = segment_observation(&blocks, &frames);
-                out.push(SegmentSample {
-                    dictionary: first.dictionary.map_or_else(Vec::new, |d| d.bytes.to_vec()),
-                    hint,
-                    blocks,
-                    frames,
-                    probe,
-                });
-            }
-            block = end;
+        let count = self.block_count();
+        if count == 0 {
+            return;
         }
+        let first = view.frame(0).expect(VALIDATED);
+        if first.codec != Codec::Zstd || !keep() {
+            return;
+        }
+        let mut workspace = ReadWorkspace::new();
+        let mut blocks = Vec::with_capacity(count);
+        let mut frames = Vec::with_capacity(count);
+        for at in 0..count {
+            let frame = view.frame(at).expect(VALIDATED);
+            blocks.push(workspace.load(&frame).expect(VALIDATED).to_vec());
+            let mut rebuilt = Vec::new();
+            crate::run::codec::rebuild_frame(
+                frame.layout,
+                frame.decoded_len,
+                frame.stored,
+                &mut rebuilt,
+            )
+            .expect(VALIDATED);
+            frames.push(rebuilt);
+        }
+        let (hint, probe) = segment_observation(&blocks, &frames);
+        out.push(SegmentSample {
+            dictionary: first.dictionary.map_or_else(Vec::new, |d| d.bytes.to_vec()),
+            hint,
+            blocks,
+            frames,
+            probe,
+        });
     }
+
     pub(crate) fn memory(&self) -> RunMemory {
-        let view = self.view();
         RunMemory {
-            records: view.len(),
+            records: self.len(),
             raw: self.raw_len(),
-            frames: view.frame_bytes(),
+            frames: self.frame_bytes(),
             dictionaries: 0,
             segment_table: 0,
             index: self.index_bytes(),

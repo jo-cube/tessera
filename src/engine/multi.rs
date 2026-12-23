@@ -227,7 +227,7 @@ impl Workspace {
                     }
                     match data {
                         Data::Packed(run) => {
-                            if !run.excludes(key, &mut hit.hash) {
+                            if run.filter_matches(&mut hit.hash, key) != Some(false) {
                                 self.probes.push(index);
                             }
                         }

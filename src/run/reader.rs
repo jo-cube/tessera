@@ -436,6 +436,13 @@ impl<B: AsRef<[u8]>> Run<B> {
             .map_or(0, RunPrefixFilter::encoded_bytes)
     }
 
+    /// Probe after catalog selection has checked the file bounds. A missing
+    /// filter returns None and leaves the shared hash untouched.
+    pub(crate) fn filter_matches(&self, hash: &mut Option<u64>, key: &[u8]) -> Option<bool> {
+        self.filter()
+            .map(|filter| filter.may_contain(*hash.get_or_insert_with(|| key_filter::hash(key))))
+    }
+
     /// Whether the run provably holds no key matching `probe` under the rule
     /// that built its prefix filter. Opens nothing.
     pub(crate) fn excludes_prefix(&self, probe: &PrefixProbe) -> bool {
@@ -544,10 +551,9 @@ impl<B: AsRef<[u8]>> Run<B> {
         self.len() == 0
     }
 
-    /// Returns the number of blocks.
-    #[cfg(test)]
+    /// Number of physical blocks, including any outside a slice.
     pub fn block_count(&self) -> usize {
-        self.view().block_count()
+        self.backing.layout.table_len / TABLE_ENTRY_LEN
     }
 
     /// Returns the smallest and largest user keys, or `None` for an empty run.
@@ -571,6 +577,7 @@ impl<B: AsRef<[u8]>> Run<B> {
     /// Whether the run provably holds no version of `key`: the key is outside
     /// its range, or its filter rules the key out. This opens nothing, and
     /// `hash` caches the key's hash across runs.
+    #[cfg(test)]
     pub(crate) fn excludes(&self, key: &[u8], hash: &mut Option<u64>) -> bool {
         let Some(range) = self.key_range() else {
             return true;
@@ -578,9 +585,7 @@ impl<B: AsRef<[u8]>> Run<B> {
         if key < range.min || key > range.max {
             return true;
         }
-        self.filter().is_some_and(|filter| {
-            !filter.may_contain(*hash.get_or_insert_with(|| key_filter::hash(key)))
-        })
+        self.filter_matches(hash, key) == Some(false)
     }
 
     /// Returns the newest version of `user_key`, which may be a tombstone, or
@@ -604,7 +609,6 @@ impl<B: AsRef<[u8]>> Run<B> {
     /// Returns a cursor positioned before the first record, which holds the
     /// workspace for as long as it lives. Use [`RunCursor::seek`] or
     /// [`RunCursor::seek_prefix`] to start elsewhere.
-    #[cfg(test)]
     pub fn cursor<'r>(&'r self, workspace: &'r mut ReadWorkspace) -> RunCursor<'r> {
         self.view().cursor(workspace)
     }
@@ -722,7 +726,7 @@ impl<B: AsRef<[u8]>> Run<B> {
             return Err(corrupt(0, RunCorruption::InvalidIndex));
         }
         let mut workspace = ReadWorkspace::new();
-        let mut cursor = self.view().cursor(&mut workspace);
+        let mut cursor = self.cursor(&mut workspace);
         for edge in [&min, &max] {
             cursor.seek(edge)?;
             cursor.fill_head()?;

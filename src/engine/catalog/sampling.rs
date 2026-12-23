@@ -104,7 +104,7 @@ impl Picture {
         sample: &mut crate::engine::dictionaries::Sample,
     ) -> Result<(), crate::run::ReadError> {
         let runs = self.packed_runs();
-        let count: usize = runs.iter().map(|r| r.view().block_count()).sum();
+        let count: usize = runs.iter().map(|r| r.block_count()).sum();
         if count == 0 || limit == 0 {
             return Ok(());
         }
@@ -117,7 +117,7 @@ impl Picture {
         let mut base = 0;
         let mut workspace = crate::run::ReadWorkspace::new();
         for run in runs.iter().rev() {
-            let blocks_in_run = run.view().block_count();
+            let blocks_in_run = run.block_count();
             while selected < samples && sample.bytes() < limit {
                 let ordinal = if samples == 1 {
                     count / 2

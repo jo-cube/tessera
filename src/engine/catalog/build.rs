@@ -248,7 +248,7 @@ impl Work {
                 continue;
             };
             let run = file.run();
-            if !run.excludes(key, &mut hash)
+            if run.filter_matches(&mut hash, key) != Some(false)
                 && let Ok(Some((_, found))) = sample.get(run.view(), key, 0, None)
             {
                 return match sample.value(found) {

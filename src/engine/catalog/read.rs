@@ -106,11 +106,12 @@ impl Point {
                     }
                 }
                 Data::Packed(run) => {
+                    let probe = run.filter_matches(&mut hash, key);
                     #[cfg(any(test, feature = "diagnostics"))]
                     {
-                        self.filters += usize::from(run.filter().is_some());
+                        self.filters += usize::from(probe.is_some());
                     }
-                    if run.excludes(key, &mut hash) {
+                    if probe == Some(false) {
                         continue;
                     }
                     // A filtered stripe can interrupt a walk through the
@@ -128,7 +129,7 @@ impl Point {
                     }
                     #[cfg(any(test, feature = "diagnostics"))]
                     {
-                        self.false_positives += usize::from(run.filter().is_some());
+                        self.false_positives += usize::from(probe.is_some());
                     }
                 }
             }

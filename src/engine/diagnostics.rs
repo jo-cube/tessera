@@ -246,7 +246,7 @@ pub fn stripes(engine: &Engine) -> Vec<StripeMemory> {
                 stripe.prefix_filters += m.prefix_filters;
                 stripe.footer += m.footer;
                 stripe.physical += m.physical;
-                stripe.blocks += run.view().block_count();
+                stripe.blocks += run.block_count();
                 if let Some(dictionary) = run.dictionary()
                     && dictionaries.insert(dictionary.id)
                 {

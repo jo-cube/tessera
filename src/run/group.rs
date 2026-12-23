@@ -63,7 +63,7 @@ impl<'a> GroupCursor<'a> {
         members: Range<usize>,
         workspace: &'a mut ReadWorkspace,
     ) -> Self {
-        let cursor = runs.run(members.start).view().cursor(workspace);
+        let cursor = runs.run(members.start).cursor(workspace);
         Self {
             cursor,
             runs: Some(runs),

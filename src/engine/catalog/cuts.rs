@@ -19,14 +19,14 @@ fn weight(file: &File) -> u64 {
 fn fences(file: &File) -> usize {
     match &file.data {
         Data::Waiting(s) => s.fences(),
-        Data::Packed(run) => run.view().block_count(),
+        Data::Packed(run) => run.block_count(),
     }
 }
 
 fn records(file: &File) -> usize {
     match &file.data {
         Data::Waiting(s) => s.n,
-        Data::Packed(run) => run.view().len(),
+        Data::Packed(run) => run.len(),
     }
 }
 
@@ -110,7 +110,7 @@ fn read(row: &Row, step: u64) -> Result<Found, waiting::Error> {
                 }
             }
             Data::Packed(run) => {
-                let mut cursor = run.view().cursor(&mut scratch);
+                let mut cursor = run.cursor(&mut scratch);
                 while let Some(r) = cursor.next_record()? {
                     visit(r.key, input_len(r.key, r.value) as u64);
                 }

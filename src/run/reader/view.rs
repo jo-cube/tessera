@@ -3,12 +3,6 @@
 use super::*;
 
 impl<'a> RunView<'a> {
-    /// Returns the number of stored records, as declared by the footer.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-    pub fn len(self) -> usize {
-        self.record_count
-    }
-
     /// Compressed frame bytes, excluding dictionaries and the index.
     pub(in crate::run) fn frame_bytes(self) -> usize {
         self.frames.len()
@@ -20,7 +14,6 @@ impl<'a> RunView<'a> {
     }
 
     /// Returns the number of segments.
-    #[cfg(any(test, feature = "diagnostics"))]
     #[cfg(test)]
     pub(crate) fn segment_count(self) -> usize {
         0
