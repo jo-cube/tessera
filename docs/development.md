@@ -162,7 +162,8 @@ of that together on random input:
    waits for the event it is about. A timeout only ends a hang, and only a
    test about time may sleep.
 8. What only tests call stands in a test module. Library files keep the
-   points where a test steps in.
+   points where a test steps in. A library test that needs `diagnostics` has
+   the word in its name, or no recipe runs that part.
 9. A default test takes about a second. Heavier work is a seeded model with
    a `long_` variant, which `just long` runs.
 

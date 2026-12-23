@@ -276,7 +276,7 @@ fn a_block_admitted_by_one_workspace_is_shared_with_another_without_decoding() {
 
 #[cfg(feature = "diagnostics")]
 #[test]
-fn lookup_observer_distinguishes_shared_hits_from_local_memo_hits() {
+fn diagnostics_tell_shared_hits_from_local_memo_hits() {
     use std::cell::RefCell;
     use std::rc::Rc;
 

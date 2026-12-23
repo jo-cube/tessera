@@ -421,25 +421,6 @@ fn shutdown_joins_a_claimed_piece_and_wakes_writers_before_it_finishes() {
 }
 
 #[test]
-fn a_full_output_is_split_at_its_middle_winner() {
-    let e = engine(1);
-    let mut flush = waiting::values::Flush::new(Codec::None, None);
-    // Four winners among five updates.
-    let inputs = [&[&b"a"[..], b"b", b"c"][..], &[b"a", b"d"]].map(|keys| {
-        let rows = keys.iter().map(|key| (*key, Value::Tombstone));
-        flush.file(&e.core.chunks, rows)
-    });
-    let parts = waiting::split_full(&inputs, waiting::Span::default(), &mut |span| {
-        if span.hi.is_none() && span.lo.is_empty() {
-            return Err(crate::block::BuildError::RunFull.into());
-        }
-        Ok(vec![span.lo.to_vec()])
-    })
-    .unwrap();
-    assert_eq!(parts, [&b""[..], b"c"]);
-}
-
-#[test]
 fn deleted_high_keys_prevent_an_ordered_extension() {
     let e = engine(2);
     let ks = e.keyspace("above").unwrap();

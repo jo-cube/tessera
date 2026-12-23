@@ -844,7 +844,7 @@ fn metadata_commits_with_its_checkpoint_and_carries_forward() {
 /// the committed blob, even after a commit whose outcome was unknown left
 /// the engine reporting the older one.
 #[test]
-fn metadata_follows_the_commit_point_at_each_fault() {
+fn metadata_and_diagnostics_follow_the_commit_point_at_each_fault() {
     #[derive(Clone, Copy, Debug)]
     enum Fault {
         Crash(Step),

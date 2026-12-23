@@ -588,6 +588,35 @@ fn fresh_waiting_cost_matches_run_charges_even_without_value_pages() {
 }
 
 #[test]
+fn a_full_output_is_split_at_its_middle_winner() {
+    let pool = ChunkPool::new(0);
+    let mut flush = Flush::new(Codec::None, None);
+    // Two files of one row, and an older file that shares a key.
+    let files = [&["a", "b"][..], &["c", "e"], &["a", "d"]].map(|keys| {
+        let rows = keys.iter().map(|key| (key.as_bytes(), Value::Tombstone));
+        flush.file(&pool, rows)
+    });
+    let mut merged = |span: Span<'_>| {
+        let out = merge(&pool, &files, span, u64::MAX, PrefixFilter::None)?;
+        if out.iter().any(|file| file.n > 2) {
+            return Err(BuildError::RunFull.into());
+        }
+        Ok(out)
+    };
+    let parts = split_full(&files, ALL, &mut merged).unwrap();
+    let keys = parts.iter().map(|part| {
+        let mut keys = String::new();
+        read(std::slice::from_ref(part), &mut Values::scan(), |key, _| {
+            keys.push_str(std::str::from_utf8(key).unwrap());
+        });
+        keys
+    });
+    assert_eq!(Vec::from_iter(keys), ["ab", "c", "de"]);
+    let above = Span { lo: b"f", hi: None };
+    assert!(merged(above).unwrap().is_empty());
+}
+
+#[test]
 fn three_billion_winners_split_in_half() {
     let winners = 3_000_000_000u64.try_into().unwrap();
     assert_eq!(split_middle(winners).unwrap(), 1_500_000_000);

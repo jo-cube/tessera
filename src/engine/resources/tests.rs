@@ -152,16 +152,17 @@ fn assert_formula(stats: EngineStats) {
     );
 }
 
-/// Reconstruct the former sum without using the ledger's memtable figure.
+/// The ledger holds what the statistics show for the tables, and at most
+/// `credit_bound` of credit that writers have not used.
 fn assert_memtable_ledger(core: &Core, credit_bound: usize) {
     let stats = core.stats();
-    let old_sum = stats.active.charged + stats.frozen.map_or(0, |frozen| frozen.charged);
+    let shown = stats.active.charged + stats.frozen.map_or(0, |frozen| frozen.charged);
     let ledger = core.chunks.ledger().held(Account::Memtables);
-    assert!(ledger >= old_sum, "ledger {ledger} < former sum {old_sum}");
+    assert!(ledger >= shown, "ledger {ledger} < shown {shown}");
     assert!(
-        ledger - old_sum <= credit_bound,
+        ledger - shown <= credit_bound,
         "unused credit {}",
-        ledger - old_sum
+        ledger - shown
     );
 }
 

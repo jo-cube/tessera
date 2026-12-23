@@ -559,8 +559,15 @@ fn oversized_records_occupy_their_own_blocks() {
 fn a_builder_refuses_disorder_and_over_limit_records_and_stays_usable() {
     let records = sample_records(300);
     let long_key = vec![b'k'; crate::block::MAX_KEY_LEN + 1];
+    let long_value = vec![0; crate::block::MAX_VALUE_LEN + 1];
     for codec in CODECS {
         let mut builder = RunBuilder::with_raw_block_target(codec, 1);
+        assert_eq!(
+            builder.add(b"k", 1, Value::Bytes(&long_value)),
+            Err(BuildError::ValueTooLong {
+                len: long_value.len()
+            })
+        );
         assert_eq!(
             builder.add(&long_key, 1, Value::Tombstone),
             Err(BuildError::KeyTooLong {

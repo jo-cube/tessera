@@ -800,8 +800,13 @@ fn ordered_streams_and_snapshots_match_a_sorted_map_across_splits() {
                 assert_eq!(got, want);
             }
         }
-        for cut in table.freeze().split_keys(64) {
-            assert!(written.contains_key(cut));
-        }
+        let table = table.freeze();
+        let [few, many] = [1, 64].map(|want| table.split_keys(want));
+        assert!(!few.is_empty() && few.len() < 64 && many.len() >= 64);
+        assert!(
+            few.iter()
+                .chain(&many)
+                .all(|cut| written.contains_key(*cut))
+        );
     }
 }

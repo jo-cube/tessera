@@ -465,8 +465,7 @@ fn a_leader_panic_fails_helpers_only_before_the_group_applies() {
 }
 
 #[test]
-fn a_parked_waiter_wakes_and_oversubscribed_writers_complete() {
-    // Deterministically exercise the park -> notify_one wake path on WaitSlot.
+fn a_parked_waiter_wakes_and_diagnostics_count_it() {
     let (sender, slot) = wait_pair();
     #[cfg(feature = "diagnostics")]
     let wakes_before = leader_wakes_this_thread();
@@ -478,9 +477,12 @@ fn a_parked_waiter_wakes_and_oversubscribed_writers_complete() {
     });
     #[cfg(feature = "diagnostics")]
     assert_eq!(leader_wakes_this_thread() - wakes_before, 1);
+}
 
-    // Oversubscribe with 3x more writers than cores across mixed small and
-    // helper-eligible multi-partition batches.
+/// Three times as many writers as cores mix small batches with ones that
+/// helpers can join.
+#[test]
+fn oversubscribed_writers_complete() {
     let (engine, ks, keys) = setup();
     let threads = (thread::available_parallelism().map_or(4, std::num::NonZero::get) * 3).max(16);
     let barrier = std::sync::Barrier::new(threads);

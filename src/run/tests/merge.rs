@@ -1,8 +1,8 @@
-//! The blocks a merge decodes. The records it yields are the picture model's
+//! The blocks a merge decodes, and its errors. The records it yields are the picture model's
 //! subject, in `src/engine/catalog/tests/pictures.rs`.
 
 use super::*;
-use crate::run::MergeWorkspace;
+use crate::run::{MergeWorkspace, RunCorruption};
 use std::ops::Bound;
 
 const SMALL_BLOCK: usize = 512;
@@ -116,4 +116,20 @@ fn a_prefix_scan_decodes_only_runs_its_interval_can_touch() {
             assert_eq!(workspace.blocks_loaded(), blocks as u64, "{prefix:?}");
         }
     }
+}
+
+/// A merge cannot order what it cannot read.
+#[test]
+fn a_merge_repeats_an_error_until_it_is_positioned_again() {
+    let mut runs = interleaved();
+    runs.0[1] = runs.0[1].damaged_at(runs.0[1].frame_bytes() / 2);
+    let mut workspace = MergeWorkspace::new();
+    let mut cursor = runs.merge([0..1, 1..2, 2..3], &mut workspace);
+    let read = (0..).take_while(|_| cursor.advance().is_ok()).count();
+    assert!(0 < read && read < 900, "{read}");
+    let error = cursor.advance().unwrap_err();
+    assert_eq!(error.kind, RunCorruption::ChecksumMismatch);
+    assert_eq!(cursor.advance(), Err(error));
+    cursor.seek_range(b"", Bound::Unbounded, None).unwrap();
+    assert_eq!(cursor.advance(), Ok(true));
 }
