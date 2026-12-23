@@ -949,3 +949,13 @@ fn reused_block_builder_handles_in_place_headroom_and_fallbacks() {
         }
     }
 }
+
+#[test]
+fn a_point_probe_rejects_a_prefix_longer_than_the_previous_key() {
+    let bytes = general(&[0, 1, 1, 5, 2, 0, 1, 1], b"a", b"", 2, &[[0, 0, 0]]);
+    let view = BlockView::open(&bytes).unwrap();
+    let mut pos = BlockPosition::new();
+    let expected = pos.seek(view, b"b").unwrap_err();
+    assert_eq!(expected.kind, Corruption::InvalidPrefix);
+    assert_eq!(view.locate(b"b").unwrap_err(), expected);
+}

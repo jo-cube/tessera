@@ -195,19 +195,10 @@ impl BlockPosition {
             self.state = block.series_seek(target)?.0;
             return Ok(());
         }
-        self.state = block.search_start(target)?;
-        while self.state.index < block.count {
-            let mut next = self.state;
-            let record = block.decode_meta(&mut next)?;
-            record
-                .check_key_len(self.key.len())
-                .map_err(|kind| block.error(self.state.meta, kind))?;
-            if cmp_joined(&self.key[..record.shared], record.suffix, target).is_ge() {
-                break;
-            }
-            self.key.truncate(record.shared);
-            self.key.extend_from_slice(record.suffix);
-            self.state = next;
+        if let Some((record, _)) = block.lower_bound(target, &mut self.state)? {
+            // The first record at or above the target can only inherit
+            // bytes matched by the target. Rebuild just those bytes.
+            self.key.extend_from_slice(&target[..record.shared]);
         }
         Ok(())
     }
@@ -601,7 +592,8 @@ impl<'a> BlockView<'a> {
         })
     }
     fn search_start(self, target: &[u8]) -> Result<State, CorruptBlock> {
-        let (mut lo, mut hi) = (0usize, self.count.div_ceil(RESTART_INTERVAL));
+        // Restart zero is the fallback even for targets below its key.
+        let (mut lo, mut hi) = (1usize, self.count.div_ceil(RESTART_INTERVAL));
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let mut state = self.restart(mid)?;
@@ -616,11 +608,45 @@ impl<'a> BlockView<'a> {
                 hi = mid;
             }
         }
-        if self.count == 0 {
+        if lo == 1 {
             return Ok(State::default());
         }
-        self.restart(lo.saturating_sub(1))
+        self.restart(lo - 1)
     }
+    /// Leave state before the first ordinary record at or above target,
+    /// or at the end. No skipped key needs to be materialized.
+    #[inline]
+    fn lower_bound(
+        self,
+        target: &[u8],
+        state: &mut State,
+    ) -> Result<Option<(DecodedMeta<'a>, Ordering)>, CorruptBlock> {
+        *state = self.search_start(target)?;
+        let mut previous_len = 0;
+        let mut matched = 0;
+        while state.index < self.count {
+            let mut next = *state;
+            let record = self.decode_meta(&mut next)?;
+            record
+                .check_key_len(previous_len)
+                .map_err(|kind| self.error(state.meta, kind))?;
+            previous_len = record.shared + record.suffix.len();
+            // Sharing past the first mismatch keeps the byte that made
+            // the preceding key smaller. Otherwise compare just the tail.
+            if record.shared <= matched {
+                let tail = &target[record.shared..];
+                let common = common_prefix_len(record.suffix, tail);
+                matched = record.shared + common;
+                let order = record.suffix.get(common).cmp(&tail.get(common));
+                if order.is_ge() {
+                    return Ok(Some((record, order)));
+                }
+            }
+            *state = next;
+        }
+        Ok(None)
+    }
+
     /// Locates the newest matching version without allocating, rebuilding keys
     /// or gathering byte planes.
     pub(crate) fn locate(
@@ -631,35 +657,21 @@ impl<'a> BlockView<'a> {
             let (state, found) = self.series_seek(target)?;
             return Ok(found.then_some((0, LocatedValue::Gather(state.index))));
         }
-        let mut state = self.search_start(target)?;
-        let mut matched = 0;
-        while state.index < self.count {
-            let index = state.index;
-            let value_start = state.value;
-            let r = self.decode_meta(&mut state)?;
-            if r.shared > matched {
-                continue;
-            }
-            let tail = &target[r.shared..];
-            let common = common_prefix_len(r.suffix, tail);
-            matched = r.shared + common;
-            match r.suffix.get(common).cmp(&tail.get(common)) {
-                Ordering::Less => {}
-                Ordering::Greater => return Ok(None),
-                Ordering::Equal => {
-                    let value = if r.tag == 0 {
-                        LocatedValue::Tombstone
-                    } else if needs_gather(self.flags) {
-                        LocatedValue::Gather(index)
-                    } else {
-                        LocatedValue::Bytes(&self.values[value_start..state.value])
-                    };
-                    return Ok(Some((r.seq, value)));
-                }
-            }
-        }
-        Ok(None)
+        let mut state = State::default();
+        let Some((record, Ordering::Equal)) = self.lower_bound(target, &mut state)? else {
+            return Ok(None);
+        };
+        let value = if record.tag == 0 {
+            LocatedValue::Tombstone
+        } else if needs_gather(self.flags) {
+            LocatedValue::Gather(state.index)
+        } else {
+            // decode_meta checked the end of this value.
+            LocatedValue::Bytes(&self.values[state.value..state.value + (record.tag as usize - 1)])
+        };
+        Ok(Some((record.seq, value)))
     }
+
     /// Returns the newest matching version without rebuilding keys.
     /// Values that cannot be borrowed are assembled in `scratch`.
     pub(crate) fn get<'b>(
@@ -701,10 +713,6 @@ fn take<'a>(rest: &mut &'a [u8], len: usize) -> Result<&'a [u8], CorruptBlock> {
         .ok_or(corrupt(0, Corruption::Truncated))?;
     *rest = tail;
     Ok(head)
-}
-fn cmp_joined(prefix: &[u8], suffix: &[u8], target: &[u8]) -> Ordering {
-    let (head, tail) = target.split_at(prefix.len().min(target.len()));
-    prefix.cmp(head).then_with(|| suffix.cmp(tail))
 }
 struct DecodedMeta<'a> {
     shared: usize,
