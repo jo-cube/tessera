@@ -168,6 +168,19 @@ impl PoolHooks {
         FlushPause(self)
     }
 
+    /// Stops the pool before its next job, which fails once released. A pool
+    /// that has come to this point needs no lock of a writer to fail.
+    pub(super) fn fail_next(&self) -> Stop {
+        let (come, came) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        self.before.once(move |_| {
+            let _ = come.send(());
+            let _ = wait.recv_timeout(HANG_GUARD);
+            Err(CompactionError::Stale)
+        });
+        Stop { came, _go: go }
+    }
+
     /// Called by the pool before it takes a slice of a table to flush.
     pub(super) fn pass_flush_pause(&self) {
         let paused = self.paused.lock().unwrap();

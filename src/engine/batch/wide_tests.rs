@@ -234,13 +234,10 @@ fn a_flush_failure_behind_a_small_batch_reaches_only_those_that_follow_it() {
         }
         batch
     });
-    let (fail, failing) = mpsc::channel::<()>();
-    hooks.1.before.once(move |_| {
-        let _ = failing.recv();
-        Err(CompactionError::Stale)
-    });
+    let flush = hooks.1.fail_next();
     ks.put(b"earlier", b"safe").unwrap();
     assert_eq!(engine.core.freeze_if(|_| true), Some(true));
+    flush.reached();
     let half = hooks.0.after_multi_batch_partition.stop();
     let (events, queued) = mpsc::channel();
     hooks.0.wide.set(move |event| {
@@ -255,7 +252,7 @@ fn a_flush_failure_behind_a_small_batch_reaches_only_those_that_follow_it() {
         for _ in &followers {
             expect(&queued, Event::Queued);
         }
-        drop(fail);
+        flush.release();
         crate::test_support::wait_until(|| engine.core.waves.failure().is_some());
         half.release();
         leader.join().unwrap().unwrap();

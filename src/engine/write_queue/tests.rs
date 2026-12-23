@@ -321,23 +321,15 @@ fn a_flush_that_fails_beside_a_group_refuses_the_writer_that_needs_its_room() {
     .unwrap();
     let ks = engine.ks();
     let core = &engine.core;
-    let (fail, proceed) = std::sync::mpsc::channel();
-    let proceed = Mutex::new(Some(proceed));
-    core.waves.hooks.before.set(move |_| {
-        if let Some(rx) = proceed.lock().unwrap().take() {
-            rx.recv().unwrap();
-            return Err(CompactionError::Stale);
-        }
-        Ok(())
-    });
+    let flush = core.waves.hooks.fail_next();
     ks.put(b"earlier", b"safe").unwrap();
     core.rotate_all(None, 0, true);
+    flush.reached();
     let weak = Arc::downgrade(core);
-    core.hooks.before_queue_write.set(move |()| {
+    core.hooks.before_queue_write.once(move |()| {
         let core = weak.upgrade().unwrap();
-        if fail.send(()).is_ok() {
-            wait_until(|| core.cohorts.failed());
-        }
+        flush.release();
+        wait_until(|| core.cohorts.failed());
     });
     let results = as_one_group(
         &engine,
