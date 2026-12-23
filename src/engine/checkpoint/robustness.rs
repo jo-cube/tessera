@@ -721,6 +721,22 @@ fn a_manifest_whose_fields_disagree_is_refused_with_the_reason() {
     fields(ORDER, &|m| m.runs[0].len = u64::MAX);
     fields(ORDER, &|m| m.runs.insert(1, m.runs[0].clone()));
 
+    // The manifest checks the identity of a shared file independently of
+    // its views' rows and bounds. The catalog checks which keys they cover.
+    let views = saved.with(|m| {
+        let mut last = m.runs[0].clone();
+        m.runs[0].bounds = Some((b"a".to_vec(), b"c".to_vec()));
+        m.runs[1].keyspace = last.keyspace;
+        m.runs[1].row = last.row + 1;
+        last.row += 2;
+        last.bounds = Some((b"x".to_vec(), b"z".to_vec()));
+        m.runs[2] = last;
+    });
+    let mut views = Manifest::decode(&views).unwrap();
+    views.runs[2].sum ^= 1;
+    let inconsistent = views.encode().unwrap();
+    assert_eq!(Manifest::decode(&inconsistent).unwrap_err(), Damage::ORDER);
+
     // The rest: no catalog, no next ID, a table with an empty range, another
     // generation or number of records.
     bytes(ORDER, &|b| {
@@ -729,6 +745,7 @@ fn a_manifest_whose_fields_disagree_is_refused_with_the_reason() {
         set(b, 92, 0);
     });
     fields(ORDER, &|m| m.next_run_id = 0);
+    fields(ORDER, &|m| m.previous = m.generation);
     fields(ORDER, &|m| m.tables[0].to = m.tables[0].from);
     fields("CURRENT names another generation", &|m| m.generation += 1);
     fields("the runs hold another number of records", &|m| {

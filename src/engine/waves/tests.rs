@@ -1595,7 +1595,7 @@ fn refusing_a_bulk_build_releases_all_its_unpublished_runs() {
 }
 
 #[test]
-fn an_invalid_catalog_cannot_replace_a_recoverable_checkpoint() {
+fn an_invalid_manifest_or_catalog_cannot_replace_a_recoverable_checkpoint() {
     let dir = crate::test_support::Scratch::new("catalog-before-commit");
     let e = engine(1);
     let ks = e.ks();
@@ -1605,6 +1605,13 @@ fn an_invalid_catalog_cannot_replace_a_recoverable_checkpoint() {
     ks.put(b"k", b"new").unwrap();
     e.flush().unwrap();
     e.wait_for_compaction().unwrap();
+    // A sound catalog cannot make an inconsistent manifest safe to commit.
+    let id = ks.id();
+    let next = e.core.read_shared().next_keyspace;
+    e.core.write_shared().next_keyspace = id;
+    assert!(e.checkpoint_to(&dir.0).is_err());
+    e.core.write_shared().next_keyspace = next;
+    drop(ks);
     // Simulate a publication that failed to raise the saved high key.
     let pool = &e.core.waves;
     let high = pool
@@ -1612,7 +1619,7 @@ fn an_invalid_catalog_cannot_replace_a_recoverable_checkpoint() {
         .lock()
         .unwrap()
         .spaces
-        .get_mut(&ks.id())
+        .get_mut(&id)
         .unwrap()
         .published_high
         .take();
@@ -1624,7 +1631,7 @@ fn an_invalid_catalog_cannot_replace_a_recoverable_checkpoint() {
         .lock()
         .unwrap()
         .spaces
-        .get_mut(&ks.id())
+        .get_mut(&id)
         .unwrap()
         .published_high = high;
     e.checkpoint_to(&dir.0).unwrap();
