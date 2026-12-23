@@ -35,10 +35,16 @@ fn text(salt: usize, len: usize) -> Vec<u8> {
     words.bytes().cycle().take(len).collect()
 }
 
+fn update(value: &Option<Vec<u8>>) -> Value<'_> {
+    value.as_deref().map_or(Value::Tombstone, Value::Bytes)
+}
+
 /// A prefix rule, which a keyspace keeps for life.
 fn rule(rng: &mut Rng) -> PrefixFilter {
     let up_to = |delim| PrefixFilter::SegmentsUpTo { delim, count: 2 };
     [
+        PrefixFilter::None,
+        PrefixFilter::None,
         PrefixFilter::None,
         PrefixFilter::Prefix(1),
         PrefixFilter::Prefix(3),
@@ -48,7 +54,7 @@ fn rule(rng: &mut Rng) -> PrefixFilter {
         },
         up_to(b'/'),
         up_to(0xff),
-    ][rng.below(6)]
+    ][rng.below(8)]
 }
 
 /// How files are written, which a new dictionary or another open changes.
@@ -104,6 +110,15 @@ struct Buffers {
     work: Scratch,
 }
 
+type Finished = BTreeMap<(Kind, bool, bool), usize>;
+
+/// A job, and the size its finished intervals reported.
+struct Job {
+    inputs: Vec<Id>,
+    bottom: bool,
+    size: u64,
+}
+
 /// A catalog, the updates it should show, and the jobs changing its files.
 struct Case<'a> {
     rng: Rng,
@@ -112,9 +127,14 @@ struct Case<'a> {
     keys: Vec<Vec<u8>>,
     catalog: Catalog,
     map: Map,
+    /// What each row should hold. Older ones have lower places in `current`.
+    rows: BTreeMap<Id, Map>,
     next: Id,
+    jobs: BTreeMap<Id, Job>,
     pieces: Vec<Piece>,
-    finished: BTreeSet<Kind>,
+    /// How many jobs of each kind ended, at the bottom or not, and over
+    /// several rows or one.
+    finished: Finished,
     pinned: Option<(Arc<Picture>, Map)>,
     /// The key range of the damaged file, once there is one.
     damaged: Option<(Vec<u8>, Vec<u8>)>,
@@ -135,9 +155,9 @@ impl Case<'_> {
             0..14 => return None,
             14..18 => 0,
             18..30 => 1 + rng.below(4),
-            30..58 => 5 + rng.below(60),
-            58..62 => 1000 + rng.below(9000),
-            62 => [32 << 10, 64 << 10][rng.below(2)] - 5 + rng.below(8),
+            30..57 => 5 + rng.below(60),
+            57..61 => 1000 + rng.below(9000),
+            61 => [32 << 10, 64 << 10][rng.below(2)] - 5 + rng.below(8),
             _ => 40_000 + rng.below(80_000),
         };
         Some(if rng.below(3) == 0 {
@@ -160,14 +180,14 @@ impl Case<'_> {
             }
         }
         let bottom = self.catalog.current.rows.is_empty();
-        let waiting = self.rng.below(3) != 0;
+        let waiting = self.rng.below(2) == 0;
         let mut encoder = Flush::new(self.policy.encoding, self.policy.dictionary);
         let mut files = Vec::new();
         for part in rows.chunks(rows.len().div_ceil(1 + self.rng.below(4))) {
             let records = part.iter().map(|(key, value)| Record {
                 key,
                 seq: 1,
-                value: value.as_deref().map_or(Value::Tombstone, Value::Bytes),
+                value: update(value),
             });
             if waiting {
                 let mut streams = Vec::new();
@@ -201,23 +221,32 @@ impl Case<'_> {
         let batch = Batch::from_data(self.pool, files.into_iter());
         let id = self.id();
         self.catalog.flush(1, id, None, batch).unwrap();
+        self.rows.insert(id, rows.iter().cloned().collect());
         self.map.extend(rows);
     }
 
-    /// Starts a job over neighbouring rows that one could take.
+    /// Starts a job over neighbouring rows that one could take, preferably
+    /// over several.
     fn start(&mut self) {
         let rows = &self.catalog.current.rows;
-        let at = self.rng.below(rows.len());
-        let form = rows[at].form;
-        let fits = |r: &&Row| r.form == form && r.owner.is_none();
-        let len = rows[at..].iter().take_while(fits).count();
-        if len == 0 || form == Form::Gathered {
+        let alike = |at: usize| {
+            let fits = |r: &&Row| r.form == rows[at].form && r.owner.is_none();
+            rows[at..].iter().take_while(fits).count()
+        };
+        let at = (0..4).map(|_| self.rng.below(rows.len()));
+        let at = at.max_by_key(|&at| alike(at).min(2)).unwrap();
+        let (form, len) = (rows[at].form, alike(at));
+        // Some rows gather at the bottom before the first job.
+        let few = rows.len() < 4 && self.rng.below(4) != 0;
+        if len == 0 || form == Form::Gathered || few {
             return;
         }
-        let end = at + 1 + self.rng.below(len);
+        let end = at + len.min(1 + self.rng.below(len + 1));
         let kind = match form {
             Form::Stripe => Kind::Fold,
-            _ => [Kind::Merge, Kind::Gather][self.rng.below(2)],
+            // A merge joins rows, and nothing else calls for one.
+            _ if end - at > 1 && self.rng.below(3) == 0 => Kind::Merge,
+            _ => Kind::Gather,
         };
         let (older, owned) = (&rows[..at], &rows[at..end]);
         let bottom = Coverage::Job { kind, older, owned }.may_forget();
@@ -232,6 +261,12 @@ impl Case<'_> {
             .unwrap();
         let of = prepared.active.done.len() as u32;
         self.catalog.begin(prepared).unwrap();
+        let job = Job {
+            inputs: ids,
+            bottom,
+            size: 0,
+        };
+        self.jobs.insert(piece.job, job);
         self.pieces
             .extend((0..of).map(|index| Piece { index, of, ..piece }));
     }
@@ -248,11 +283,55 @@ impl Case<'_> {
                 self.policy.builder(self.pool, bottom)
             })
             .unwrap();
-        if self.rng.below(8) != 0 {
-            self.catalog.apply(output).unwrap();
-            self.pieces.swap_remove(at);
-            self.finished.insert(piece.kind);
+        if self.rng.below(8) == 0 {
+            return;
         }
+        self.jobs.get_mut(&piece.job).unwrap().size += output.size;
+        let (_, finished) = self.catalog.apply(output).unwrap();
+        self.pieces.swap_remove(at);
+        if finished.is_some() {
+            self.check_output(piece);
+        }
+    }
+
+    /// The output of a finished job holds the newest update of each key in
+    /// its inputs, deletions too unless nothing lies below, and is as large
+    /// as its intervals said.
+    fn check_output(&mut self, piece: Piece) {
+        let job = self.jobs.remove(&piece.job).unwrap();
+        let several = job.inputs.len() > 1;
+        let shape = (piece.kind, job.bottom, several);
+        *self.finished.entry(shape).or_default() += 1;
+        let mut want = Map::new();
+        for id in job.inputs {
+            want.extend(self.rows.remove(&id).unwrap());
+        }
+        if job.bottom {
+            want.retain(|_, value| value.is_some());
+        }
+        let size: usize = want
+            .iter()
+            .map(|(key, value)| input_len(key, update(value)))
+            .sum();
+        assert_eq!(job.size, size as u64, "{piece:?}");
+        let rows = &self.catalog.current.rows;
+        let Some(row) = rows.iter().find(|row| row.id == piece.job) else {
+            assert!(want.is_empty(), "{piece:?}");
+            return;
+        };
+        let alone = Picture::new(self.pool.ledger(), 1, 0, vec![row.clone()]);
+        let (mut merge, mut spare) = (MergeWorkspace::default(), read::Scratch::default());
+        let end = End::Range(Bound::Unbounded);
+        let mut scan = Scan::new(&alone, &[], end, None, &mut merge, &mut spare).unwrap();
+        let mut held = Map::new();
+        while scan.advance().unwrap() {
+            let (key, delete) = scan.head().unwrap();
+            let key = key.to_vec();
+            let value = (!delete).then(|| live(scan.record().unwrap().value).unwrap());
+            held.insert(key, value);
+        }
+        assert!(held == want, "{piece:?} {:02x?}", held.keys());
+        self.rows.insert(piece.job, want);
     }
 
     /// Reads the current picture, and the one pinned some steps ago.
@@ -370,8 +449,8 @@ fn pictures(seed: u64, cases: usize) {
     let ledger = Ledger::new();
     let dictionary = dictionary(&ledger);
     let mut buffers = Buffers::default();
-    let mut finished = BTreeSet::new();
-    let mut failures = 0;
+    let mut finished = Finished::new();
+    let (mut failures, mut copied) = (0, 0);
     for number in 0..cases {
         let mut rng = Rng(seeds.next());
         let pool = ChunkPool::new(0);
@@ -391,23 +470,25 @@ fn pictures(seed: u64, cases: usize) {
             pool: &pool,
             catalog: Catalog::new(&pool, 1),
             map: Map::new(),
+            rows: BTreeMap::new(),
             next: 0,
+            jobs: BTreeMap::new(),
             pieces: Vec::new(),
-            finished: BTreeSet::new(),
+            finished: Finished::new(),
             pinned: None,
             damaged: None,
             failures: 0,
         };
-        for step in 0..40 {
+        for step in 0..60 {
             if case.rng.below(8) == 0 {
                 case.policy = Policy::new(&mut case.rng, &dictionary, rule);
             }
             let rows = case.catalog.current.rows.len();
             // A job that read the damaged file would fail.
             let work = case.damaged.is_none();
-            if step > 0 && (rows == 0 || rows < ROWS && case.rng.below(3) == 0) {
-                case.flush(damage && work && step >= 20);
-            } else if work && rows > 0 && case.catalog.jobs.len() < JOBS && case.rng.below(3) == 0 {
+            if step > 0 && (rows == 0 || rows < ROWS && case.rng.below(4) == 0) {
+                case.flush(damage && work && step >= 40);
+            } else if work && rows > 0 && case.catalog.jobs.len() < JOBS && case.rng.below(2) == 0 {
                 case.start();
             } else if work && !case.pieces.is_empty() {
                 case.work(&mut buffers);
@@ -418,22 +499,25 @@ fn pictures(seed: u64, cases: usize) {
             let context = format!("case {number} step {step} rows {rows:?} {policy:?}");
             case.check(&mut buffers, cache.as_ref(), &context);
         }
-        finished.append(&mut case.finished);
+        for (shape, jobs) in std::mem::take(&mut case.finished) {
+            *finished.entry(shape).or_default() += jobs;
+        }
         failures += case.failures;
+        copied += pool.counters().blocks_reused;
         drop((case, cache));
         buffers.work = Scratch::default();
         assert_eq!(pool.ledger().used(), 0, "case {number}");
     }
-    assert_eq!(
-        finished,
-        BTreeSet::from([Kind::Merge, Kind::Gather, Kind::Fold])
-    );
+    // A merge joins several rows and forgets nothing. One row alone is folded
+    // only at the bottom.
+    assert_eq!(finished.len(), 1 + 4 + 3, "{finished:?}");
     assert!(failures > 0);
+    assert!(copied > 0, "no fold copied a block as it was");
 }
 
 #[test]
 fn pictures_read_like_the_newest_updates_while_jobs_change_their_files() {
-    pictures(0x7069_6374, 32);
+    pictures(0x7069_6374, 24);
 }
 
 #[test]
