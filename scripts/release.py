@@ -23,8 +23,7 @@ from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent.parent
 NAME = 'tessera'
-LOCKFILES = ('Cargo.lock', 'tools/bench/Cargo.lock', 'tools/bench/replay/Cargo.lock',
-             'tools/entropy/Cargo.lock')
+LOCKFILES = ('Cargo.lock', 'tools/bench/Cargo.lock', 'tools/bench/replay/Cargo.lock')
 STABLE_SEMVER = r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
 SEMVER = STABLE_SEMVER + r'(?:-rc\.([1-9][0-9]*))?'
 CURATED = '<!-- curated -->'

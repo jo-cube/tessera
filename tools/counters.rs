@@ -6,13 +6,8 @@
 //!
 //! `counters [--variant LABEL] [--settle] [--scale SHIFT]
 //! [--write-only] [--memtable VALUE_LEN]
-//! [--memtable-key KEY_LEN] [--worst] [--zipf] [--read-shapes] [--reuse] [--keyspaces N]
-//! [--shared-writes] [--segment-levels] [SCENARIO...]`
-//!
-//! `--cache-trace OPLOG` exports settled live-key block probes and publication
-//! events; `--cache-mixed` also replays writes with ten read-back gets each.
-//! `--cache-requests CSV --cache-bytes BYTES --cache-readers COUNT` checks a
-//! serialized request stream against independent reader workspaces.
+//! [--memtable-key KEY_LEN] [--worst] [--read-shapes] [--keyspaces N]
+//! [--shared-writes] [SCENARIO...]`
 //!
 //! `--shared-writes` prints only the writes one operation makes, on an idle
 //! engine, to memory other threads share: engine-wide, per partition and
@@ -23,14 +18,11 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
-use tessera::diagnostics::{self, EngineDiagnostics, ReaderDiagnostics, SegmentSample};
+use tessera::diagnostics::{self, EngineDiagnostics, ReaderDiagnostics};
 use tessera::{Compression, Engine, Keyspace, Options, WriteBatch};
 
-mod cache_trace;
 #[cfg(all(feature = "tools-memory", target_os = "linux"))]
 mod memory;
-mod segment_levels;
-mod zipf;
 
 const MEMBERS: usize = 64;
 struct Rng(u64);
@@ -40,9 +32,6 @@ impl Rng {
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0
-    }
-    fn unit(&mut self) -> f64 {
-        (self.next() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
     }
     fn shuffle<T>(&mut self, values: &mut [T]) {
         for i in (1..values.len()).rev() {
@@ -192,15 +181,10 @@ struct Scenario {
 /// writers meet memory pressure while live data still fits.
 const TIGHT_LIMIT_PER_RECORD: usize = 1024;
 
-type SampleProbe = fn(&str, &[SegmentSample]);
-
 struct Flags {
-    sample_probe: Option<SampleProbe>,
     write_only: bool,
     worst: bool,
-    zipf: bool,
     read_shapes: bool,
-    reuse: bool,
     keyspaces: usize,
     compression: Compression,
 }
@@ -208,12 +192,9 @@ struct Flags {
 impl Default for Flags {
     fn default() -> Self {
         Self {
-            sample_probe: None,
             write_only: false,
             worst: false,
-            zipf: false,
             read_shapes: false,
-            reuse: false,
             keyspaces: 1,
             compression: Compression::Zstd,
         }
@@ -537,225 +518,6 @@ fn probe_read_shapes(
     }
 }
 
-/// Scrambled Zipfian gets at theta = 0.99 and 0.80, computing the exact
-/// block-reuse curve and S3-FIFO hit rate from decoded (run, block) identities.
-fn probe_zipf_reads(
-    engine: &Engine,
-    ks: &Keyspace,
-    s: &Scenario,
-    variant: &str,
-    phase: &str,
-    expect: &dyn Fn(usize) -> Vec<u8>,
-) {
-    let (name, kind, records) = (s.name, s.kind, s.records);
-    const ZIPF_GETS: usize = 50_000;
-    for theta in [0.99_f64, 0.80_f64] {
-        let zipf_gen = zipf::ScrambledZipfian::new(records, theta, 0x5a69_7066_0001);
-        let mut rng = Rng(0x7a69_7066_1234 ^ theta.to_bits());
-        let tracker = Rc::new(RefCell::new(zipf::ReuseTracker::new(ZIPF_GETS * 2)));
-        let sink = Rc::clone(&tracker);
-        let mut reader = engine.reader();
-        diagnostics::with_block_observer(
-            Box::new(move |ev| {
-                sink.borrow_mut()
-                    .record_block(ev.run_id, ev.block, ev.decoded_bytes);
-            }),
-            || {
-                for _ in 0..ZIPF_GETS {
-                    let i = zipf_gen.sample(rng.unit());
-                    tracker.borrow_mut().begin_get();
-                    assert_eq!(
-                        reader.get(ks, &key_bytes(i, kind)).unwrap().unwrap(),
-                        expect(i)
-                    );
-                    tracker.borrow_mut().end_get();
-                }
-            },
-        );
-        let c = reader.counters();
-        let t = tracker.borrow();
-        println!(
-            "zipf_get,{name},{variant},{phase},{theta:.2},{ZIPF_GETS},{:.3},{:.1},{:.1},{:.3},{:.4},{}",
-            c.blocks_loaded as f64 / ZIPF_GETS as f64,
-            c.decoded_bytes as f64 / ZIPF_GETS as f64,
-            c.crc_bytes as f64 / ZIPF_GETS as f64,
-            c.filter_probes as f64 / ZIPF_GETS as f64,
-            c.filter_false_positives as f64 / ZIPF_GETS as f64,
-            t.distinct_blocks(),
-        );
-        for p in t.curve() {
-            println!(
-                "zipf_reuse,{name},{variant},{phase},{theta:.2},{},{:.4},{:.4},{:.4},{},{}",
-                p.n_blocks,
-                p.get_hit_rate,
-                p.block_hit_rate,
-                p.s3fifo_hit_rate,
-                p.lru_bytes,
-                p.mean_n_bytes,
-            );
-        }
-    }
-}
-
-/// Per-entry charge of a simulated record cache beyond key and value bytes.
-const RECORD_OVERHEAD: usize = 64;
-
-/// On the settled tree: work per get for uniform hits and in-range misses and
-/// for Zipf hits and misses (absent keys drawn over a miss space as large as
-/// the live set), then byte-capacity cache curves. The block cache is charged
-/// decoded bytes; the record cache key + value + `RECORD_OVERHEAD`, and the
-/// negative cache key + `RECORD_OVERHEAD`. Each reuse stream holds ten times
-/// the largest capacity's entry count; the first half warms the caches.
-fn probe_reuse(
-    engine: &Engine,
-    ks: &Keyspace,
-    s: &Scenario,
-    variant: &str,
-    expect: &dyn Fn(usize) -> Vec<u8>,
-) {
-    settle_bottom(engine);
-    let (name, kind, records) = (s.name, s.kind, s.records);
-    let (depth, run_map) = diagnostics::run_stripes(engine);
-    let stored = engine.engine_stats().run_bytes as f64;
-    let charge = |i: usize, miss: bool| {
-        key_bytes(i, kind).len() + RECORD_OVERHEAD + if miss { 1 } else { expect(i).len() }
-    };
-    let mean = |miss| (0..1024).map(|i| charge(i, miss)).sum::<usize>() as f64 / 1024.0;
-    let length = |miss| 10 * (zipf::CAPACITY_MIB[4] * f64::from(1u32 << 20) / mean(miss)) as usize;
-    let long = length(false);
-    println!(
-        "reuse_meta,{name},{variant},{records},{:.1},{long},{stored}",
-        mean(false)
-    );
-    let emit = |cache: &str, workload: &str, theta: f64, curves: &zipf::Curves| {
-        for (policy, hits) in ["lru", "s3fifo"].iter().zip(&curves.hits) {
-            for (at, &mib) in zipf::CAPACITY_MIB.iter().enumerate() {
-                let pct = 100.0 * mib * f64::from(1u32 << 20) / stored;
-                let (rate, n) = (ratio(hits[at], curves.counted as u64), curves.counted);
-                println!(
-                    "reuse,{name},{variant},{cache},{workload},{theta:.2},{policy},{mib},{pct:.3},{rate:.4},{n}"
-                );
-            }
-        }
-    };
-    let seed = |theta: f64, miss: bool| 0x7265_7573_6500 ^ theta.to_bits() ^ u64::from(miss);
-    let seen = Rc::new(RefCell::new(Vec::new()));
-    let sink = Rc::clone(&seen);
-    let mut reader = engine.reader();
-    diagnostics::with_block_observer(Box::new(move |ev| sink.borrow_mut().push(ev)), || {
-        let streams = [
-            ("uniform_hit", 0.0, false),
-            ("uniform_miss", 0.0, true),
-            ("zipf_miss", 0.99, true),
-            ("zipf_hit", 0.99, false),
-            ("zipf_hit", 0.80, false),
-        ];
-        for (stream, theta, miss) in streams {
-            let reuse = stream == "zipf_hit";
-            let gets = if reuse { long } else { 50_000 };
-            let zipf = (theta > 0.0)
-                .then(|| zipf::ScrambledZipfian::new(records, theta, seed(theta, miss)));
-            let mut rng = Rng(seed(theta, miss));
-            let before = reader.counters();
-            let mut stripes = vec![(0u64, 0u64); depth + 1];
-            let mut curves = zipf::Curves::new(if reuse { gets * (depth + 1) } else { 0 });
-            for at in 0..gets {
-                let i = zipf
-                    .as_ref()
-                    .map_or(at * 7919 % (records - usize::from(miss)), |z| {
-                        z.sample(rng.unit())
-                    });
-                let mut key = key_bytes(i, kind);
-                if miss {
-                    key.push(0);
-                    assert!(reader.get(ks, &key).unwrap().is_none());
-                } else {
-                    assert_eq!(reader.get(ks, &key).unwrap().unwrap(), expect(i));
-                }
-                let mut all = [[true; 5]; 2];
-                for ev in seen.borrow_mut().drain(..) {
-                    let stripe = run_map.get(&ev.run_id).copied().unwrap_or(depth);
-                    stripes[stripe].0 += 1;
-                    stripes[stripe].1 += ev.decoded_bytes as u64;
-                    if reuse {
-                        let block = ((ev.run_id as u64) << 32) | ev.block as u64;
-                        let hit = curves.access(block, ev.decoded_bytes as u32);
-                        all.iter_mut()
-                            .flatten()
-                            .zip(hit.iter().flatten())
-                            .for_each(|(a, h)| *a &= h);
-                    }
-                }
-                curves.count(all, at >= gets / 2);
-            }
-            let c = reader.counters();
-            let per = |a: u64, b: u64| (a - b) as f64 / gets as f64;
-            println!(
-                "get_work,{name},{variant},{stream},{theta:.2},{gets},{:.4},{:.1},{:.1},{:.4}",
-                per(c.blocks_loaded, before.blocks_loaded),
-                per(c.decoded_bytes, before.decoded_bytes),
-                per(c.crc_bytes, before.crc_bytes),
-                per(c.filter_probes, before.filter_probes),
-            );
-            for (stripe, &(blocks, bytes)) in stripes.iter().enumerate() {
-                println!(
-                    "get_work_stripe,{name},{variant},{stream},{theta:.2},{},{:.4},{:.1},{:.1}",
-                    stripe_label(stripe, depth),
-                    blocks as f64 / gets as f64,
-                    bytes as f64 / gets as f64,
-                    ratio(bytes, blocks),
-                );
-            }
-            if reuse {
-                emit("block", "read", theta, &curves);
-            }
-        }
-    });
-    // Record and negative caches need only key indices and sizes. The read
-    // streams repeat the block-cache streams; an update removes the record.
-    for (workload, theta, write_pct, miss) in [
-        ("read", 0.99, 0, false),
-        ("read", 0.80, 0, false),
-        ("mix_95_5", 0.99, 5, false),
-        ("mix_50_50", 0.99, 50, false),
-        ("miss", 0.99, 0, true),
-    ] {
-        let draw = zipf::ScrambledZipfian::new(records, theta, seed(theta, miss));
-        let mut rng = Rng(seed(theta, miss));
-        let mut writes = Rng(0x7570_6461_7465 ^ write_pct);
-        let n = length(miss);
-        let mut curves = zipf::Curves::new(n);
-        for at in 0..n {
-            let i = draw.sample(rng.unit());
-            if writes.next() % 100 < write_pct {
-                curves.invalidate(i as u64);
-            } else {
-                let hit = curves.access(i as u64, charge(i, miss) as u32);
-                curves.count(hit, at >= n / 2);
-            }
-        }
-        emit(
-            if miss { "negative" } else { "record" },
-            workload,
-            theta,
-            &curves,
-        );
-    }
-}
-
-fn sample_bottom(engine: &Engine) -> Vec<SegmentSample> {
-    const RAW_TARGET: usize = 64 << 20;
-    let raw = diagnostics::bottom_raw(engine);
-    let every = (raw / RAW_TARGET).max(1);
-    let samples = diagnostics::bottom_segments(engine, every);
-    let sampled: usize = samples.iter().flat_map(|s| &s.blocks).map(Vec::len).sum();
-    if every > 1 && sampled < RAW_TARGET {
-        diagnostics::bottom_segments(engine, every - 1)
-    } else {
-        samples
-    }
-}
-
 fn wave_state(engine: &Engine, name: &str, variant: &str, phase: &str) {
     let status = engine.background_status();
     let stats = engine.engine_stats();
@@ -878,16 +640,6 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
         #[cfg(all(feature = "tools-memory", target_os = "linux"))]
         sampler.stop();
         std::sync::Arc::try_unwrap(engine).unwrap().close().unwrap();
-        return;
-    }
-
-    if let Some(probe) = flags.sample_probe {
-        settle_bottom(&engine);
-        let samples = sample_bottom(&engine);
-        #[cfg(all(feature = "tools-memory", target_os = "linux"))]
-        sampler.stop();
-        std::sync::Arc::try_unwrap(engine).unwrap().close().unwrap();
-        probe(name, &samples);
         return;
     }
 
@@ -1017,68 +769,13 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
             m.memory_wait_ns as f64 / 1e9,
         );
     }
-    // The probes, read shapes, zipf and worst point read one keyspace's key layout.
+    // The probes, read shapes and worst point read one keyspace's key layout.
     if single {
         probe_reads(&engine, ks, s, variant, "end", &expect);
         if flags.read_shapes {
             probe_read_shapes(&engine, ks, s, variant, &expect);
         }
-        if flags.zipf {
-            probe_zipf_reads(&engine, ks, s, variant, "post_update", &expect);
-        }
-        if flags.reuse {
-            probe_reuse(&engine, ks, s, variant, &expect);
-        }
     }
-    if flags.zipf && single {
-        let work_before = diagnostics::work(&engine);
-        let zipf_updates = (records / 4).max(1_024);
-        let zipf_gen = zipf::ScrambledZipfian::new(records, 0.99, 0x5a69_7066_0002);
-        let mut zrng = Rng(0x7a69_7066_9999);
-        for _ in 0..zipf_updates {
-            let i = zipf_gen.sample(zrng.unit());
-            let k = key_bytes(i, kind);
-            let v = value(i, 2, kind, len);
-            ks.put(&k, &v).unwrap();
-            version[i] = 2;
-        }
-        engine.flush().unwrap();
-        engine.wait_for_compaction().unwrap();
-        let work_after = diagnostics::work(&engine);
-        let raw_in_delta: u64 = work_after
-            .iter()
-            .zip(&work_before)
-            .map(|(a, b)| a.raw_in - b.raw_in)
-            .sum();
-        let raw_out_delta: u64 = work_after
-            .iter()
-            .zip(&work_before)
-            .map(|(a, b)| a.raw_out - b.raw_out)
-            .sum();
-        let stored_delta: u64 = work_after
-            .iter()
-            .zip(&work_before)
-            .map(|(a, b)| a.stored - b.stored)
-            .sum();
-        let expect_after = |i: usize| value(i, version[i], kind, len);
-        let mut check_r = engine.reader();
-        for at in 0..10_000 {
-            let i = at * 7919 % records;
-            assert_eq!(
-                check_r.get(ks, &key_bytes(i, kind)).unwrap().unwrap(),
-                expect_after(i)
-            );
-        }
-        let zstats = engine.engine_stats();
-        println!(
-            "zipf_update,{name},{variant},0.99,{zipf_updates},{raw_in_delta},{raw_out_delta},{stored_delta},{},{},{:.1}",
-            zstats.run_bytes,
-            zstats.held_bytes,
-            ratio(check_r.counters().decoded_bytes, 10_000),
-        );
-        probe_zipf_reads(&engine, ks, s, variant, "post_zipf_update", &expect_after);
-    }
-    let expect = |i: usize| value(i, version[i], kind, len);
     if settle {
         // Request eager compaction. A pinned budget can still leave work
         // parked, so report the observed state alongside the measurements.
@@ -1275,7 +972,7 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--tree") {
         return tree();
     }
-    entry(None);
+    entry();
 }
 
 /// The mean shared-memory writes of each kind of operation, on this thread,
@@ -1345,37 +1042,18 @@ fn shared_writes() {
     });
 }
 
-pub fn entry(sample_probe: Option<SampleProbe>) {
-    let mut cache_mixed = false;
-    let mut cache_trace = None;
-    let mut cache_requests = None;
-    let mut cache_bytes = 0;
-    let mut block_cache_bytes = 0;
-    let mut cache_kids = None;
-    let mut cache_readers = 1;
+fn entry() {
     let mut variant = String::from("default");
     let mut settle = false;
     let mut threads = 1;
     let mut scale = 0;
-    let mut flags = Flags {
-        sample_probe,
-        ..Flags::default()
-    };
+    let mut flags = Flags::default();
     let mut memtable = None;
     let mut memtable_key = 16usize;
     let mut names = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--cache-mixed" => cache_mixed = true,
-            "--cache-trace" => cache_trace = Some(args.next().expect("OPLOG")),
-            "--cache-requests" => cache_requests = Some(args.next().expect("CSV")),
-            "--cache-bytes" => cache_bytes = args.next().expect("BYTES").parse().unwrap(),
-            "--block-cache-bytes" => {
-                block_cache_bytes = args.next().expect("BYTES").parse().unwrap()
-            }
-            "--cache-kids" => cache_kids = Some(args.next().expect("CSV")),
-            "--cache-readers" => cache_readers = args.next().expect("COUNT").parse().unwrap(),
             "--variant" => variant = args.next().expect("LABEL"),
             "--settle" => settle = true,
             "--threads" => {
@@ -1389,15 +1067,9 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             "--scale" => scale = args.next().expect("SHIFT").parse().unwrap(),
             "--write-only" => flags.write_only = true,
             "--worst" => flags.worst = true,
-            "--zipf" => flags.zipf = true,
             "--read-shapes" => flags.read_shapes = true,
-            "--reuse" => flags.reuse = true,
             "--shared-writes" => {
                 shared_writes();
-                return;
-            }
-            "--segment-levels" => {
-                segment_levels::run();
                 return;
             }
             "--keyspaces" => {
@@ -1418,31 +1090,6 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
             _ => names.push(arg),
         }
     }
-    if let Some(path) = cache_trace {
-        cache_trace::run(
-            &path,
-            cache_trace::Replay {
-                requests: cache_requests.as_deref(),
-                kids: cache_kids.as_deref(),
-                bytes: cache_bytes,
-                block_bytes: block_cache_bytes,
-                readers: cache_readers,
-                mixed: cache_mixed,
-            },
-            threads,
-            flags.compression,
-        );
-        return;
-    }
-    assert!(
-        cache_requests.is_none()
-            && cache_kids.is_none()
-            && !cache_mixed
-            && cache_bytes == 0
-            && block_cache_bytes == 0
-            && cache_readers == 1,
-        "cache replay options require --cache-trace"
-    );
     let scenarios = [
         Scenario {
             name: "A",
@@ -1535,29 +1182,6 @@ pub fn entry(sample_probe: Option<SampleProbe>) {
         println!(
             "scan_shape_stripe,scenario,variant,shape,stripe,blocks_per_scan,decoded_per_scan"
         );
-    }
-    if flags.zipf {
-        println!(
-            "zipf_get,scenario,variant,phase,theta,gets,blocks_per_get,decoded_per_get,crc_per_get,filter_probes_per_get,filter_fp_per_get,distinct_blocks"
-        );
-        println!(
-            "zipf_reuse,scenario,variant,phase,theta,n_blocks,get_hit_rate,block_hit_rate,s3fifo_hit_rate,lru_bytes,mean_n_bytes"
-        );
-        println!(
-            "zipf_update,scenario,variant,theta,updates,raw_in_delta,raw_out_delta,stored_out_delta,run_bytes,held_bytes,hit_decoded_per_get"
-        );
-    }
-    if flags.reuse {
-        println!(
-            "get_work,scenario,variant,stream,theta,gets,blocks_per_get,decoded_per_get,crc_per_get,filter_probes_per_get"
-        );
-        println!(
-            "get_work_stripe,scenario,variant,stream,theta,stripe,blocks_per_get,decoded_per_get,mean_block_raw"
-        );
-        println!(
-            "reuse,scenario,variant,cache,workload,theta,policy,capacity_mib,pct_stored,hit_rate,accesses"
-        );
-        println!("reuse_meta,scenario,variant,records,mean_record_charge,stream_len,run_bytes");
     }
     if settle {
         println!(

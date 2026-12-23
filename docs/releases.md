@@ -97,7 +97,7 @@ Other Unix platforms are untested.
 1. On a clean, CI-green `dev`, preview with
    `just release-prep X.Y.Z --dry-run /tmp/tessera-notes.md`. Check the
    [notes](development.md#commits) and run `just release-prep X.Y.Z`.
-   This updates the manifest, four lockfiles and README install tag,
+   This updates the manifest, all lockfiles and README install tag,
    moves the notes into a dated section of `CHANGELOG.md` and commits
    `chore(ci): release X.Y.Z`. A missing or ambiguous install line stops
    preparation before any of these files change.

@@ -20,7 +20,7 @@ LOCK = ('version = 4\n\n[[package]]\nname = "crc32fast"\nversion = "1.5.0"\n'
         '[[package]]\nname = "tessera"\nversion = "0.1.0"\ndependencies = [\n "crc32fast",\n]\n')
 BENCH_LOCK = ('version = 4\n\n[[package]]\nname = "tessera"\nversion = "0.1.0"\n\n'
               '[[package]]\nname = "tessera-bench"\nversion = "0.1.0"\n')
-TOOL_LOCKS = ('tools/bench/Cargo.lock', 'tools/bench/replay/Cargo.lock', 'tools/entropy/Cargo.lock')
+TOOL_LOCKS = ('tools/bench/Cargo.lock', 'tools/bench/replay/Cargo.lock')
 
 
 class Repository(unittest.TestCase):
