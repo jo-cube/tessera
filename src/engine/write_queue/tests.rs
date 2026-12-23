@@ -480,15 +480,22 @@ struct Writer {
 }
 
 impl Writer {
+    /// Large batches that go through the queue, but are not copied into a
+    /// group. Beyond a table in size, or half of one and sorted, they would be
+    /// ingested beside the queue.
     fn draw(rng: &mut Rng) -> Self {
         let updates = [1, 1, 1, 2 + rng.below(3)][rng.below(4)];
-        let updates = (0..updates)
+        let longest = [64, 1024, 3900][rng.below(3)];
+        let mut updates: Vec<_> = (0..updates)
             .map(|_| {
-                let len = [rng.below(64), rng.below(1024), rng.below(5000)][rng.below(3)];
+                let len = rng.below(longest);
                 let value = (rng.below(4) != 0).then(|| vec![rng.next() as u8; len]);
                 (format!("k{}", rng.below(12)).into_bytes(), value)
             })
             .collect();
+        if updates.is_sorted_by(|a, b| a.0 < b.0) {
+            updates.reverse();
+        }
         let dropped = rng.below(6) == 0;
         Self { updates, dropped }
     }
@@ -541,8 +548,8 @@ fn queue_model(seed: u64, rounds: usize, memory_limit: Option<usize>) {
         assert_eq!(scan.next().unwrap(), None);
     };
     // Groups that filled the table, writers behind a group, writers in a
-    // dropped keyspace, writers that a panic failed, and with a memory limit
-    // writers that were not copied into a group.
+    // dropped keyspace, writers that a panic failed, and writers that a write
+    // too large to copy kept out of the group.
     let mut reached = [0; 5];
     for round in 0..rounds {
         let writers: Vec<_> = (0..2 + rng.below(6))
@@ -610,15 +617,14 @@ fn queue_model(seed: u64, rounds: usize, memory_limit: Option<usize>) {
         assert_eq!(core.partition_at(0).write_queue.phase(), Phase::Idle);
         holds(&map, seq);
     }
-    let expected = if memory_limit.is_some() { 5 } else { 4 };
-    assert!(reached[..expected].iter().all(|&n| n > 0), "{reached:?}");
+    assert!(reached.iter().all(|&n| n > 0), "{reached:?}");
     engine.close().unwrap();
 }
 
 #[test]
 fn queued_writers_land_in_their_order_with_the_replies_that_belong_to_them() {
-    queue_model(0x65_0001, 60, None);
-    queue_model(0x65_0002, 60, Some(64 << 20));
+    queue_model(0x65_0001, 200, None);
+    queue_model(0x65_0002, 200, Some(64 << 20));
 }
 
 #[test]
