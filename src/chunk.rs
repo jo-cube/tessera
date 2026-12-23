@@ -173,6 +173,9 @@ impl ChunkPool {
             .fetch_add(_bytes as u64, Ordering::Relaxed);
     }
     pub(crate) fn reused(&self, stored: usize) {
+        if !crate::COUNT_WORK {
+            return;
+        }
         self.0
             .counters
             .blocks_reused
@@ -187,6 +190,9 @@ impl ChunkPool {
     }
 
     pub(crate) fn compressed_many(&self, blocks: u64, raw: usize, stored: usize) {
+        if !crate::COUNT_WORK {
+            return;
+        }
         let counters = &self.0.counters;
         counters
             .blocks_compressed
