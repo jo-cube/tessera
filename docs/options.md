@@ -1,9 +1,11 @@
 # Options reference
 
 Start from `Options::default()` and set only the fields you want to change.
-Options are fixed when `Engine::open` or `Engine::in_memory` runs and validated
+Engine options are fixed when `Engine::open` or `Engine::in_memory` runs and validated
 before any worker starts or file is touched. Out-of-range values fail with
-`ErrorKind::Config`.
+`ErrorKind::Config`. On reopen you can change any engine option. Allow
+enough memory for [recovery](guide.md#memory-and-admission). The separate
+[keyspace options](#keyspace-options) persist in the checkpoint.
 
 | Option | Default | Valid range | Primary trade-off |
 | --- | --- | --- | --- |
@@ -12,9 +14,9 @@ before any worker starts or file is touched. Out-of-range values fail with
 | `background_threads` | half the available CPUs, rounded down, minimum 1 | `>= 1` | Parallel file builds and recovery vs CPU and scratch space |
 | `compression` | `Compression::Zstd` | `Zstd`, `ZstdFastDecode`, `Uncompressed` | Stored memory vs read/write CPU |
 | `block_size` | `1 KiB` (stored) | `1 B..=4 KiB` | Compression and index size vs point-read decoding |
-| `record_cache_size` | `0` (off) | `0..=usize::MAX / 2` | Less CPU for repeated reads of rarely updated keys vs memory and copy cost |
+| `record_cache_size` | `0` (off) | `0..=usize::MAX / 2` | Reuse of exact results vs memory for keys and values |
 | `block_cache_size` | `0` (off) | `0..=usize::MAX / 2` | Fewer decompressions when threads read neighbouring keys vs memory for whole raw blocks |
-| `partition_key` | `PartitionKey::WholeKey` | `WholeKey`, `Prefix(n)`, `Segments { delim, count }`, `Custom(fn)` | Writes spread evenly vs scans and batches of one key group locking one partition |
+| `partition_key` | `PartitionKey::WholeKey` | `WholeKey`, `Prefix(n)`, `Segments { delim, count }`, `Custom(fn)` | Distributing writes vs grouping related keys |
 
 ## Field details
 
@@ -30,107 +32,91 @@ ceiling, which deletes can still fit and what to do if a request fails.
 For example, a 2 MiB limit accepts the default 64 MiB `memtable_size`.
 The engine rotates earlier. A 2 MiB value passes the record size check
 but still fails admission with `MemoryLimit`. Each [cache](guide.md#caches)
-can use at most 128 KiB here, even if configured much larger. Tiny caches
-can admit no entries if a shard cannot fit a record or the block exceeds
-one eighth of a shard's capacity.
+has an effective capacity setting of at most 128 KiB here. An entry may
+still exceed the per-entry budget of its cache shard.
 
 ### `memtable_size`
 
-The combined charge of active partitions triggers rotation. A single record
-must fit this setting, including its key, value, keyspace prefix of 1–5 bytes
-and the [charge for a new key](guide.md#memory-and-admission), even if
-the key already exists. With a memory limit the rotation target falls to
-the smaller of this setting and one twenty-fourth of the limit. A single
-request can exceed that target. Larger tables combine more updates before
-flushing but keep more data uncompressed. This setting also influences the
-[partition count](#partition-count) and the
-[bulk ingestion threshold](guide.md#bulk-loading-and-write-heavy-tuning).
+The engine rotates active tables together based on their combined charge.
+With a limit, the target is `min(memtable_size, memory_limit / 24)`.
+This is a trigger. An individual write can exceed it. Validation still
+compares each [record charge](guide.md#limits) with `memtable_size`, even
+for a replacement or a bulk load. A value of exactly `MAX_VALUE_LEN`
+therefore needs a larger table than the default, even with an empty key.
+
+This setting also influences [partition count](#partition-count) and
+[bulk ingestion](guide.md#bulk-loading-and-write-heavy-tuning).
 
 ### `background_threads`
 
 One pool flushes frozen tables, merges waiting keys, gathers values, folds
-packed stripes and trains dictionaries. More workers can clear a backlog
-sooner when independent key ranges and memory are available. They also
-compete with foreground work for CPU and scratch space. Recovery validates
+packed stripes and trains dictionaries. Independent jobs can run
+concurrently when there is room for their outputs and scratch space. Recovery validates
 files on one thread with a memory limit. Otherwise its thread budget is
 `max(background_threads, min(available_cpus, 4))`. The worker count has
-no configured upper bound. If the system refuses to start a thread,
-opening fails with `ErrorKind::Io`.
+no configured upper bound. If a pool worker cannot start,
+opening fails with `ErrorKind::Io`. Failure to start an extra recovery
+thread leaves the work to the remaining threads.
 
 ### `compression`
 
-Selects how builders encode new packed blocks and waiting value pages.
-Waiting keys use their own encoding. Changing the option on reopen leaves
-existing files readable and affects future builds.
+This setting applies to newly encoded packed blocks and waiting value
+pages. Waiting keys have their own encoding. Existing files and frames
+copied intact during compaction keep their encoding.
 
-- `Zstd` compresses packed blocks and temporary pages. The engine tests
-  [candidate dictionaries](../ARCHITECTURE.md#dictionary-training)
-  against a held-out sample before adopting one for the keyspace.
-- `ZstdFastDecode` favours faster literal decoding at a potential cost in
-  stored bytes. It also supports dictionaries.
-- `Uncompressed` avoids codec work on new data and generally needs more
-  RAM. The engine skips training and dictionary refreshes. Reopening a
-  compressed store this way still requires the dictionaries of existing
-  files until those files are replaced or dropped.
+- `Zstd` uses level 3 for packed blocks and level 1 for waiting pages.
+  The engine can [train dictionaries](../ARCHITECTURE.md#dictionary-training)
+  for a keyspace.
+- `ZstdFastDecode` requests uncompressed literals in Zstandard frames.
+  Compare stored bytes and decode work with your own data.
+- `Uncompressed` uses raw blocks and pages and skips training. Old
+  compressed files can still need dictionaries and decompression.
 
 ### `block_size`
 
-A target for compressed packed blocks. Smaller targets reduce the data a
-random read has to decode. Larger ones can improve compression and amortize
-the index over more records. The normal raw cap is 64 times the target.
+A stored-size target for compressed packed blocks. Measure decoded bytes
+per read and space for the index together. The normal raw cap is 64 times
+the target.
 With a dictionary, [the builder](../ARCHITECTURE.md#runs) may cut blocks
 earlier to reduce the bytes decoded for a single value.
 [Workers building prefix-filtered files](../ARCHITECTURE.md#packed-files-and-filters)
-use a tighter bound. A single oversized record can occupy a block alone.
+use a raw cap of 24 times the target for compressed blocks. A single oversized record can occupy a block alone.
 Uncompressed blocks target 16 KiB raw. Waiting value pages have their own
 size policy. The target also affects workspace estimates.
 
 ### `record_cache_size`
 
-Keeps the latest values and misses for repeated exact-key reads, including
-multi-get. See [record cache](guide.md#record-cache) for invalidation, snapshot
-behaviour and charges.
+Sets the budget for [repeated exact-key reads](guide.md#record-cache),
+including latest-state multi-gets and absent keys.
 
 ### `block_cache_size`
 
-Shares decoded packed blocks across point readers, including snapshot
-readers. It helps when threads request nearby keys, at the cost of keeping
-whole blocks. See [caches](guide.md#caches) for admission and the independent caps.
+Sets the budget for [sharing decoded blocks](guide.md#block-cache) across
+single-key gets, including snapshot gets.
 
 ### `partition_key`
 
-Which bytes of a key pick its memtable partition, in every keyspace. The
-engine hashes those bytes, never the keyspace, so keys sharing them land in one
-partition across keyspaces. Only memtables use the rule; run prefix filters
-are set per keyspace (see [Keyspace options](#keyspace-options)).
+The engine hashes the selected key bytes across all keyspaces. The keyspace
+ID plays no part. A key that lacks the required bytes or delimiters routes
+by its whole key.
 
-- `PartitionKey::WholeKey` (default): hash the whole key. Point writes and
-  reads spread evenly; every prefix and range scan reads all partitions.
-- `PartitionKey::Prefix(n)` hashes the first `n` bytes. Zero sends all
-  keys to one partition. A length exceeding the [key limit](guide.md#limits)
-  falls back to hashing whole keys.
-- `PartitionKey::Segments { delim, count }`: hash the bytes before the
-  `count`-th occurrence of `delim` (`count >= 1`; `count == 0` fails with
-  `ErrorKind::Config`).
-- `PartitionKey::Custom(fn(&[u8]) -> Option<usize>)`: hash the first `n` bytes
-  when the function returns `Some(n)`. It must be a pure function of the key,
-  and if it returns `n` for a scan prefix it must return `n` for every key
-  starting with that prefix.
+- `WholeKey` hashes the whole key. Scans consider all partitions.
+- `Prefix(n)` hashes the first `n` bytes. Zero sends all keys to one partition.
+- `Segments { delim, count }` hashes the bytes before the `count`-th
+  delimiter. Zero count gives `Config`.
+- `Custom(fn(&[u8]) -> Option<usize>)` hashes the first `n` bytes for
+  `Some(n)`. `None` or a length beyond the input falls back to the whole
+  key. Use a pure function. If it selects a length for a scan prefix,
+  it must select the same length for every extension, or scans can miss keys.
 
-A key the rule does not fit (shorter than `n`, with fewer than `count`
-occurrences of `delim`, or `None` or a length past the key from `Custom`) is
-hashed whole, so it spreads like any other key. Such a key never starts with a
-prefix the rule fits, so routed scans still see every key.
+When the rule finds routing bytes in a scan prefix or in the common prefix
+of two range bounds, the scan needs only one memtable partition. A batch
+whose keys share routing bytes can use one write queue. Rotation and
+ingestion may still coordinate across partitions. See [scan
+examples](guide.md#keyspaces-and-partitioning).
 
-With a rule other than `WholeKey`, a `Reader::prefix` whose prefix contains a
-complete partition key reads one partition, and so does a `Reader::range`
-whose two bounds share one; a `WriteBatch` whose keys share one locks one
-partition. For workload guidance see
-[Keyspaces and partitioning](guide.md#keyspaces-and-partitioning).
-
-Reopening a directory with another rule changes only where memtable writes
-land: runs hold no partitions, so nothing stored moves and every read sees the
-same data.
+Recovery repartitions unflushed records by the new rule and partition
+count. Published runs have no memtable partitions.
 
 ### Keyspace options
 
@@ -168,8 +154,7 @@ budget. With `SegmentsUpTo`, the scan probes the deepest retained prefix
 shared by the bounds. A negative result skips the file before decoding a
 block. Keys that lack the requested prefix add nothing to its filter.
 
-The checkpoint saves the rule. Recovery can use it before the application
-opens the keyspace. A different rule passed to `keyspace_with` applies to
+A different rule passed to `keyspace_with` applies to
 future builds and scans. Existing files keep their filters for verification.
 Scans ignore filters built with a different rule.
 
@@ -177,5 +162,5 @@ Scans ignore filters built with a different rule.
 
 The engine picks the number of memtable partitions at open: one per CPU, at
 most 32, at most one per 2 MiB of `memtable_size` and one per 8 MiB of
-`memory_limit`, and at least one. `background_threads` plays no part. This limits slack from
-partially filled chunks when many partitions are active.
+`memory_limit` if set, and at least one. `background_threads` plays no part.
+This limits slack from partially filled chunks.
