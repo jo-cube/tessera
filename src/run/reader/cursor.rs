@@ -31,7 +31,7 @@ impl ReadWorkspace {
 
     /// The selected block's separator is at or above the seek key.
     /// If it passes the end, check individual keys in this block and stop
-    /// before the next. Equality at an inclusive end can span blocks.
+    /// before the next. Later blocks start strictly above the separator.
     fn ends_in(&self, view: RunView<'_>, index: usize) -> Result<bool, CorruptRun> {
         if !self.prefix.is_empty() {
             // The preceding separator was below the prefix or matched it.
@@ -46,11 +46,10 @@ impl ReadWorkspace {
             return Ok(false);
         }
         let separator = view.last_key(index)?;
-        Ok(view.slice.is_some_and(|r| separator.cmp(r.max).is_gt())
+        Ok(view.slice.is_some_and(|r| separator.cmp(r.max).is_ge())
             || match self.end_bound {
                 EndBound::Unbounded => false,
-                EndBound::Below => separator.cmp(&self.end).is_ge(),
-                EndBound::Through => separator.cmp(&self.end).is_gt(),
+                EndBound::Below | EndBound::Through => separator.cmp(&self.end).is_ge(),
             })
     }
 
@@ -69,8 +68,7 @@ impl ReadWorkspace {
 /// between steps. A keys-only decode can be upgraded once for a live value.
 ///
 /// [`seek`](Self::seek) and [`seek_prefix`](Self::seek_prefix) reposition a
-/// cursor any number of times, forward or backward. All stored versions and
-/// tombstones are yielded in internal order; a cursor applies no visibility.
+/// cursor any number of times, forward or backward. Records include tombstones.
 #[derive(Debug)]
 pub struct RunCursor<'a> {
     view: RunView<'a>,
@@ -114,8 +112,8 @@ impl<'a> LoadedBlock<'a> {
 }
 
 impl<'a> RunCursor<'a> {
-    /// Moves before the first record whose user key is at or above `target`,
-    /// which is the newest version of that key, and iterates without a bound.
+    /// Moves before the first record whose user key is at or above `target`
+    /// and iterates without a bound.
     ///
     /// Uses the sparse index and decodes at most one block, or none if the
     /// target is already in the block being walked or above every key. If this
@@ -326,10 +324,9 @@ impl<'a> RunCursor<'a> {
         self.fill_head()
     }
 
-    /// Returns the head's user key and sequence number, if a head is held.
-    pub(in crate::run) fn head_key(&self) -> Option<(&[u8], u64)> {
-        self.head
-            .map(|head| (self.workspace.position.key(), head.seq))
+    /// Returns the head's key, if a head is held.
+    pub(in crate::run) fn head_key(&self) -> Option<&[u8]> {
+        self.head.map(|_| self.workspace.position.key())
     }
 
     /// Whether the head, if one is held, is a tombstone.
@@ -414,7 +411,6 @@ impl<'a> RunCursor<'a> {
         };
         Record {
             key: workspace.position.key(),
-            seq: head.seq,
             value,
         }
     }

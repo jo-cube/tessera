@@ -15,7 +15,7 @@ fn restart_heads_search_equal_heads_and_short_zero_padded_keys() {
     for codec in [Codec::None, Codec::Zstd] {
         let mut builder = RunBuilder::with_raw_block_target(codec, 1);
         for key in &keys {
-            builder.add(key, 1, Value::Bytes(b"v")).unwrap();
+            builder.add(key, Value::Bytes(b"v")).unwrap();
         }
         let built = builder.finish();
         assert_eq!(built.block_count(), keys.len());
@@ -63,7 +63,7 @@ fn restart_heads_search_equal_heads_and_short_zero_padded_keys() {
 fn persisted_filters_cannot_hide_present_keys() {
     for codec in [Codec::None, Codec::Zstd] {
         let mut builder = RunBuilder::new(codec);
-        builder.add(b"key", 1, Value::Bytes(b"value")).unwrap();
+        builder.add(b"key", Value::Bytes(b"value")).unwrap();
         let bytes = builder.finish().as_bytes();
         let result = Run::recover_with(&bytes, &[0; 64], &ChunkPool::new(0), None);
         assert_eq!(result.unwrap_err().kind, RunCorruption::InvalidFilter);
@@ -90,12 +90,12 @@ fn every_frame_stays_in_one_allocation_including_oversized_frames() {
         let mut builder = RunBuilder::in_pool(codec, 1024, &pool);
         for i in 0..6000u32 {
             builder
-                .add(&i.to_be_bytes(), i as u64 + 1, Value::Bytes(&[3; 1024]))
+                .add(&i.to_be_bytes(), Value::Bytes(&[3; 1024]))
                 .unwrap();
         }
         let big = vec![7; CHUNK_BYTES + 211];
         builder
-            .add(&6000u32.to_be_bytes(), 6001, Value::Bytes(&big))
+            .add(&6000u32.to_be_bytes(), Value::Bytes(&big))
             .unwrap();
         let run = builder.finish();
         let storage = parts(&run);
@@ -129,8 +129,7 @@ fn every_frame_stays_in_one_allocation_including_oversized_frames() {
         assert_eq!(
             run.get(&6000u32.to_be_bytes(), &mut workspace)
                 .unwrap()
-                .unwrap()
-                .value,
+                .unwrap(),
             Value::Bytes(&big)
         );
         let bytes = run.as_bytes();
@@ -140,11 +139,11 @@ fn every_frame_stays_in_one_allocation_including_oversized_frames() {
     }
 }
 
-/// One record of [`bounded_views`]'s model: key, sequence and value, or
+/// One record of [`bounded_views`]'s model: key and value, or
 /// `None` for a tombstone.
-type Version = (Vec<u8>, u64, Option<Vec<u8>>);
+type Row = (Vec<u8>, Option<Vec<u8>>);
 
-fn versions_of(run: &Run, ws: &mut ReadWorkspace) -> Vec<Version> {
+fn records_of(run: &Run, ws: &mut ReadWorkspace) -> Vec<Row> {
     let mut cursor = run.cursor(ws);
     let mut out = Vec::new();
     while let Some(record) = cursor.next_record().unwrap() {
@@ -152,7 +151,7 @@ fn versions_of(run: &Run, ws: &mut ReadWorkspace) -> Vec<Version> {
             Value::Bytes(bytes) => Some(bytes.to_vec()),
             Value::Tombstone => None,
         };
-        out.push((record.key.to_vec(), record.seq, value));
+        out.push((record.key.to_vec(), value));
     }
     out
 }
@@ -184,19 +183,18 @@ fn bounded_views(seed: u64, cases: usize) {
         let mut builder = RunBuilder::with_raw_block_target(codec, target);
         let mut all = Vec::new();
         for key in &keys {
-            for seq in (1..=1 + rng.below(3) as u64).rev() {
-                let value = match rng.below(16) {
-                    0 => None,
-                    1 => Some(vec![seq as u8; 2 * target + rng.below(4 * target)]),
-                    _ => Some(vec![seq as u8; rng.below(12)]),
-                };
-                let stored = value.as_deref().map_or(Value::Tombstone, Value::Bytes);
-                builder.add(key, seq, stored).unwrap();
-                all.push((key.clone(), seq, value));
-            }
+            let byte = rng.next() as u8;
+            let value = match rng.below(16) {
+                0 => None,
+                1 => Some(vec![byte; 2 * target + rng.below(4 * target)]),
+                _ => Some(vec![byte; rng.below(12)]),
+            };
+            let stored = value.as_deref().map_or(Value::Tombstone, Value::Bytes);
+            builder.add(key, stored).unwrap();
+            all.push((key.clone(), value));
         }
         let run = builder.finish();
-        assert_eq!(versions_of(&run, &mut ws), all);
+        assert_eq!(records_of(&run, &mut ws), all);
         let mut views = vec![(run.clone(), all)];
         for _ in 0..16 {
             let (source, records) = views[rng.below(views.len())].clone();
@@ -204,7 +202,7 @@ fn bounded_views(seed: u64, cases: usize) {
             let within = |key: &[u8]| {
                 lo.as_deref().is_none_or(|lo| key >= lo) && hi.as_deref().is_none_or(|hi| key < hi)
             };
-            let expected: Vec<Version> = records.into_iter().filter(|r| within(&r.0)).collect();
+            let expected: Vec<Row> = records.into_iter().filter(|r| within(&r.0)).collect();
             let context = format!("case {case} {codec:?} {target} {lo:?}..{hi:?}");
             let Some(view) = source
                 .bounded(lo.as_deref(), hi.as_deref(), &mut ws)
@@ -214,24 +212,24 @@ fn bounded_views(seed: u64, cases: usize) {
                 continue;
             };
             assert!(Arc::ptr_eq(&run.backing, &view.backing));
-            assert_eq!(versions_of(&view, &mut ws), expected, "{context}");
+            assert_eq!(records_of(&view, &mut ws), expected, "{context}");
             let range = view.key_range().unwrap();
             let (min, max) = (range.min.to_vec(), range.max.to_vec());
             assert_eq!(min, expected[0].0, "{context}");
             assert_eq!(max, expected.last().unwrap().0, "{context}");
             let mut restored = run.clone();
             restored.restore_slice(min.clone(), max.clone()).unwrap();
-            assert_eq!(versions_of(&restored, &mut ws), expected, "{context}");
+            assert_eq!(records_of(&restored, &mut ws), expected, "{context}");
             for key in &keys {
-                let newest = expected.iter().find(|r| r.0 == *key).map(|r| r.1);
+                let wanted = expected
+                    .iter()
+                    .find(|r| r.0 == *key)
+                    .map(|r| r.1.as_deref().map_or(Value::Tombstone, Value::Bytes));
                 for read in [&view, &restored] {
-                    let found = read.get(key, &mut lookups).unwrap().map(|v| v.seq);
-                    assert_eq!(found, newest, "{context} {key:?}");
-                    assert_eq!(
-                        read.view().get(key, &mut lookups).unwrap().map(|v| v.seq),
-                        newest
-                    );
-                    assert_eq!(read.excludes(key, &mut None), newest.is_none());
+                    let found = read.get(key, &mut lookups).unwrap();
+                    assert_eq!(found, wanted, "{context} {key:?}");
+                    assert_eq!(read.view().get(key, &mut lookups).unwrap(), wanted);
+                    assert_eq!(read.excludes(key, &mut None), wanted.is_none());
                 }
             }
             let mut answered = 0;
@@ -239,8 +237,11 @@ fn bounded_views(seed: u64, cases: usize) {
             restored
                 .view()
                 .get_many(&keys, &order, &mut ws, |index, version| {
-                    let newest = expected.iter().find(|r| r.0 == keys[index]).map(|r| r.1);
-                    assert_eq!(version.map(|v| v.seq), newest, "{context}");
+                    let wanted = expected
+                        .iter()
+                        .find(|r| r.0 == keys[index])
+                        .map(|r| r.1.as_deref().map_or(Value::Tombstone, Value::Bytes));
+                    assert_eq!(version, wanted, "{context}");
                     answered += 1;
                 })
                 .unwrap();

@@ -38,17 +38,17 @@ fn contents(engine: &Engine) -> Model {
 }
 
 fn run_fields(bytes: &[u8]) -> Vec<(usize, usize)> {
-    let footer = bytes.len() - 48;
+    let footer = bytes.len() - 40;
     let mut fields = vec![
-        (footer, 8),
-        (footer + 8, 8),
+        (footer, 4),
+        (footer + 4, 8),
+        (footer + 12, 4),
         (footer + 16, 4),
-        (footer + 20, 4),
-        (footer + 24, 8),
-        (footer + 32, 4),
+        (footer + 20, 8),
+        (footer + 28, 4),
     ];
-    let table = u64::from_le_bytes(bytes[footer..footer + 8].try_into().unwrap()) as usize;
-    let count = u32::from_le_bytes(bytes[footer + 16..footer + 20].try_into().unwrap()) as usize;
+    let table = u32::from_le_bytes(bytes[footer..footer + 4].try_into().unwrap()) as usize;
+    let count = u32::from_le_bytes(bytes[footer + 12..footer + 16].try_into().unwrap()) as usize;
     for index in 0..count {
         let at = table + index * 8;
         fields.extend([(at, 4), (at + 4, 4)]);
@@ -59,7 +59,7 @@ fn run_fields(bytes: &[u8]) -> Vec<(usize, usize)> {
 }
 
 /// Accepted bytes must give identical cursor and point-lookup results, with
-/// ordered records, matching counts and sequence bounds. No declared count
+/// ordered records and matching counts. No declared count
 /// controls a test allocation or an unbounded traversal.
 fn validate_run(bytes: &[u8]) {
     let run = match Run::recover(bytes) {
@@ -79,20 +79,16 @@ fn validate_run(bytes: &[u8]) {
             Value::Bytes(v) => Some(v.to_vec()),
             Value::Tombstone => None,
         };
-        records.push((record.key.to_vec(), record.seq, value));
+        records.push((record.key.to_vec(), value));
     }
     assert_eq!(records.len(), run.len());
     for pair in records.windows(2) {
-        assert!(pair[0].0 < pair[1].0 || (pair[0].0 == pair[1].0 && pair[0].1 > pair[1].1));
+        assert!(pair[0].0 < pair[1].0);
     }
-    for (i, (key, seq, value)) in records.iter().enumerate() {
-        if i > 0 && records[i - 1].0 == *key {
-            continue;
-        }
+    for (key, value) in &records {
         let found = run.get(key, &mut lookups).unwrap().unwrap();
-        assert_eq!(found.seq, *seq);
         assert_eq!(
-            found.value,
+            found,
             value.as_deref().map_or(Value::Tombstone, Value::Bytes)
         );
     }
@@ -118,11 +114,10 @@ fn reseal(bytes: &mut [u8]) {
 
 // Use the valid seed's boundaries so broken offsets cannot guide this helper.
 fn reseal_run(bytes: &mut [u8], original: &[u8]) {
-    let footer = original.len() - 48;
+    let footer = original.len() - 40;
     let u32_at = |at| u32::from_le_bytes(original[at..at + 4].try_into().unwrap()) as usize;
-    let u64_at = |at| u64::from_le_bytes(original[at..at + 8].try_into().unwrap()) as usize;
-    let table = u64_at(footer);
-    let count = u32_at(footer + 16);
+    let table = u32_at(footer);
+    let count = u32_at(footer + 12);
     for i in 0..count {
         let start = u32_at(table + i * 8);
         let end = if i + 1 == count {
@@ -133,8 +128,8 @@ fn reseal_run(bytes: &mut [u8], original: &[u8]) {
         let sum = crc(&[&bytes[start..start + 4], &bytes[start + 8..end]]);
         bytes[start + 4..start + 8].copy_from_slice(&sum.to_le_bytes());
     }
-    let sum = crc(&[&bytes[footer + 24..footer + 32], &bytes[table..footer]]);
-    bytes[footer + 36..footer + 40].copy_from_slice(&sum.to_le_bytes());
+    let sum = crc(&[&bytes[footer + 20..footer + 28], &bytes[table..footer]]);
+    bytes[footer + 28..footer + 32].copy_from_slice(&sum.to_le_bytes());
 }
 
 /// The mutation stream's fixed seed. In the long campaign it derives from
@@ -431,8 +426,8 @@ fn mutations(iterations: usize, seed: u64) {
                     fs::write(&manifest_path, updated.encode().unwrap()).unwrap();
                 }
                 fs::write(path, &mutated).unwrap();
-                let footer = run_file[run_len - 48..].first_chunk().unwrap();
-                let frames = &run_file[..u64::from_le_bytes(*footer) as usize];
+                let footer = run_file[run_len - 40..].first_chunk().unwrap();
+                let frames = &run_file[..u32::from_le_bytes(*footer) as usize];
                 let in_frames = path == &run_path && !mutated.starts_with(frames);
                 let result = catch_unwind(AssertUnwindSafe(|| Engine::open(&scratch.0, options)));
                 fs::write(path, original).unwrap();
@@ -798,7 +793,7 @@ fn a_table_file_with_records_that_cannot_be_is_refused() {
         saved.refuses_table(bytes, listed, TABLE);
     }
 
-    let refuses = |records: &[crate::block::Record<'_>], message: &str| {
+    let refuses = |records: &[crate::memtable::Record<'_>], message: &str| {
         let mut bytes = Vec::new();
         let range = (0, last_seq);
         let entry = encode_table(&mut bytes, entry.id, entry.cohort, range, |write| {
@@ -806,8 +801,8 @@ fn a_table_file_with_records_that_cannot_be_is_refused() {
         });
         saved.refuses_table(bytes, |m| m.tables[0] = entry.unwrap(), message);
     };
-    fn record<'a>(key: &'a [u8], seq: u64, value: Value<'a>) -> crate::block::Record<'a> {
-        crate::block::Record { key, seq, value }
+    fn record<'a>(key: &'a [u8], seq: u64, value: Value<'a>) -> crate::memtable::Record<'a> {
+        crate::memtable::Record { key, seq, value }
     }
     // A key over the limit, also of a dropped keyspace.
     for keyspace in [0, 1] {
@@ -925,7 +920,7 @@ fn filters_that_disagree_with_their_run_or_rule_are_refused() {
 #[test]
 fn recovery_names_an_unsupported_manifest_version() {
     let saved = Saved::keyspaces("manifest-version");
-    for version in [0, 1, 2, 3, 4, 5, 7, u32::MAX] {
+    for version in [0, 1, 2, 3, 4, 5, 6, 8, u32::MAX] {
         let bytes = saved.with_bytes(|b| b[8..12].copy_from_slice(&version.to_le_bytes()));
         let message = format!("unsupported manifest version {version}");
         // Whatever its length.

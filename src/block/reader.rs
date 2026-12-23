@@ -3,29 +3,18 @@ mod series;
 
 use super::{
     BYTE_PLANES, FIXED_VALUE, HEADER_LEN, MAX_BLOCK_LEN, MAX_KEY_LEN, MAX_PLANE_WIDTH,
-    MAX_SHARED_WIDTH, MAX_VALUE_LEN, RESTART_INTERVAL, SERIES, SERIES_VALUES, SHARED_SUFFIX,
-    U8_META, Value, ZERO_SEQ, cmp_internal, common_prefix_len, plane_width, varint,
+    MAX_SHARED_WIDTH, MAX_VALUE_LEN, RESTART_INTERVAL, RESTARTS, SERIES, SERIES_VALUES,
+    SHARED_SUFFIX, U8_META, Value, common_prefix_len, plane_width, varint,
 };
 use std::cmp::Ordering;
 use std::fmt;
 use std::ops::Range;
 
-/// One stored version of a user key, yielded by [`BlockPosition::next_record`].
+/// One record, yielded by [`BlockPosition::next_record`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Record<'a> {
     /// The reconstructed user key.
     pub key: &'a [u8],
-    /// The record's sequence number.
-    pub seq: u64,
-    /// The record's value or tombstone.
-    pub value: Value<'a>,
-}
-
-/// The sequence number and payload of a record that a lookup found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Version<'a> {
-    /// The record's sequence number.
-    pub seq: u64,
     /// The record's value or tombstone.
     pub value: Value<'a>,
 }
@@ -161,10 +150,7 @@ impl BlockPosition {
         };
         self.gathered_len = 0;
         self.state = next;
-        Ok(Some(Head {
-            seq: record.seq,
-            tombstone,
-        }))
+        Ok(Some(Head { tombstone }))
     }
     /// Reconstructs the current value when it cannot be borrowed.
     pub(crate) fn fetch_value(&mut self, block: BlockView<'_>) {
@@ -188,7 +174,6 @@ impl BlockPosition {
         };
         Ok(Some(Record {
             key: &self.key,
-            seq: head.seq,
             value,
         }))
     }
@@ -197,7 +182,6 @@ impl BlockPosition {
 /// What a record says besides its key and value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Head {
-    pub(crate) seq: u64,
     pub(crate) tombstone: bool,
 }
 
@@ -282,13 +266,15 @@ impl<'a> BlockView<'a> {
             .get(..HEADER_LEN)
             .ok_or(corrupt(0, Corruption::Truncated))?;
         let flags = header[0];
+        let count = number(header, 1)?;
         if flags & SERIES != 0 {
             return Self::open_series(bytes);
         }
-        if flags & !(ZERO_SEQ | FIXED_VALUE | U8_META | BYTE_PLANES | SHARED_SUFFIX) != 0 {
+        if flags & !(RESTARTS | FIXED_VALUE | U8_META | BYTE_PLANES | SHARED_SUFFIX) != 0
+            || (count != 0 && flags & RESTARTS == 0)
+        {
             return Err(corrupt(0, Corruption::InvalidRestarts));
         }
-        let count = number(header, 1)?;
         let meta_len = number(header, 5)?;
         let suffix_len = number(header, 9)?;
         let mut rest = &bytes[HEADER_LEN..];
@@ -304,8 +290,7 @@ impl<'a> BlockView<'a> {
         if count > meta_len / 2 {
             return Err(corrupt(1, Corruption::Truncated));
         }
-        let direct_meta =
-            (flags & (ZERO_SEQ | FIXED_VALUE | U8_META)) == (ZERO_SEQ | FIXED_VALUE | U8_META);
+        let direct_meta = (flags & (FIXED_VALUE | U8_META)) == (FIXED_VALUE | U8_META);
         let stride = 4 + if direct_meta { 0 } else { 4 } + if common_tag.is_some() { 0 } else { 4 };
         let directory_len = count
             .div_ceil(RESTART_INTERVAL)
@@ -492,11 +477,6 @@ impl<'a> BlockView<'a> {
         } else {
             varint::read(&mut meta).map_err(err)?
         };
-        let seq = if self.flags & ZERO_SEQ != 0 {
-            0
-        } else {
-            varint::read(&mut meta).map_err(err)?
-        };
         if shared > MAX_KEY_LEN as u64 || suffix_len > MAX_KEY_LEN as u64 {
             return Err(err(Corruption::KeyTooLong));
         }
@@ -521,7 +501,6 @@ impl<'a> BlockView<'a> {
         Ok(DecodedMeta {
             shared: shared as usize,
             suffix,
-            seq,
             tag,
         })
     }
@@ -536,7 +515,7 @@ impl<'a> BlockView<'a> {
             if record.shared != 0 {
                 return Err(self.error(offset, Corruption::InvalidRestarts));
             }
-            if record.suffix < target {
+            if record.suffix <= target {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -581,12 +560,12 @@ impl<'a> BlockView<'a> {
         Ok(None)
     }
 
-    /// Locates the newest matching version without allocating, rebuilding keys
+    /// Locates the matching record without allocating, rebuilding keys
     /// or gathering byte planes.
-    pub(crate) fn locate(self, target: &[u8]) -> Result<Option<(u64, LocatedValue)>, CorruptBlock> {
+    pub(crate) fn locate(self, target: &[u8]) -> Result<Option<LocatedValue>, CorruptBlock> {
         if self.flags & SERIES != 0 {
             let (state, found) = self.series_seek(target)?;
-            return Ok(found.then_some((0, LocatedValue::Gather(state.index))));
+            return Ok(found.then_some(LocatedValue::Gather(state.index)));
         }
         let mut state = State::default();
         let Some((record, Ordering::Equal)) = self.lower_bound(target, &mut state)? else {
@@ -600,7 +579,7 @@ impl<'a> BlockView<'a> {
             // decode_meta checked the end of this value.
             LocatedValue::Bytes(state.value, state.value + (record.tag as usize - 1))
         };
-        Ok(Some((record.seq, value)))
+        Ok(Some(value))
     }
 
     /// Resolve a location after the values section is available.
@@ -639,7 +618,6 @@ fn take<'a>(rest: &mut &'a [u8], len: usize) -> Result<&'a [u8], CorruptBlock> {
 struct DecodedMeta<'a> {
     shared: usize,
     suffix: &'a [u8],
-    seq: u64,
     tag: u64,
 }
 impl DecodedMeta<'_> {
@@ -663,17 +641,13 @@ impl DecodedMeta<'_> {
 pub(crate) struct RecordWalk {
     /// The most recently walked user key.
     pub(crate) key: Vec<u8>,
-    seq: u64,
     /// Records walked so far, across every block.
     pub(crate) record_count: usize,
-    /// The smallest and largest sequence numbers walked so far.
-    pub(crate) max_seq: u64,
-    /// Tombstones or older versions that a complete merge could discard.
+    /// Tombstones that a complete merge could discard.
     pub(crate) reclaimable: bool,
     /// Total key and value payload bytes walked so far.
     pub(crate) payload_bytes: usize,
-    /// Whether every record of the last block walked has sequence 0 and a
-    /// value.
+    /// Whether every record of the last block walked has a value.
     pub(crate) block_settled: bool,
 }
 
@@ -703,7 +677,7 @@ impl RecordWalk {
             }
             let record = block.decode_meta(&mut state)?;
             let is_tombstone = record.tag == 0;
-            self.block_settled &= record.seq == 0 && !is_tombstone;
+            self.block_settled &= !is_tombstone;
 
             if (state.index - 1).is_multiple_of(RESTART_INTERVAL) && record.shared != 0 {
                 return Err(corrupt(offset, Corruption::InvalidRestarts));
@@ -714,28 +688,20 @@ impl RecordWalk {
             if self.record_count > 0 {
                 // Both keys share their first `shared` bytes, so comparing
                 // what follows orders the whole keys.
-                match cmp_internal(
-                    &self.key[record.shared..],
-                    self.seq,
-                    record.suffix,
-                    record.seq,
-                ) {
+                match self.key[record.shared..].cmp(record.suffix) {
                     Ordering::Less => {}
                     Ordering::Equal => return Err(corrupt(offset, Corruption::DuplicateKey)),
                     Ordering::Greater => return Err(corrupt(offset, Corruption::OutOfOrder)),
                 }
             }
 
-            self.reclaimable |= is_tombstone
-                || (self.record_count > 0 && self.key[record.shared..] == *record.suffix);
+            self.reclaimable |= is_tombstone;
             self.key.truncate(record.shared);
             self.key.extend_from_slice(record.suffix);
             visit(&self.key);
             let value_bytes = record.tag.saturating_sub(1) as usize;
             let payload = self.key.len() + value_bytes + block.shared_len();
             self.payload_bytes = self.payload_bytes.saturating_add(payload);
-            self.seq = record.seq;
-            self.max_seq = self.max_seq.max(record.seq);
             self.record_count += 1;
         }
 
@@ -778,7 +744,7 @@ pub(crate) enum Corruption {
     InvalidRestarts,
     /// A record sorts before its predecessor.
     OutOfOrder,
-    /// A record repeats its predecessor's user key and sequence number.
+    /// A record repeats its predecessor's key.
     DuplicateKey,
 }
 
@@ -793,7 +759,7 @@ impl fmt::Display for Corruption {
             Self::InvalidPrefix => "shared prefix exceeds previous key",
             Self::InvalidRestarts => "restart directory does not match records",
             Self::OutOfOrder => "record out of order",
-            Self::DuplicateKey => "duplicate user key and sequence number",
+            Self::DuplicateKey => "duplicate key",
         })
     }
 }

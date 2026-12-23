@@ -1,10 +1,10 @@
-//! Internal-key merging with one decoded block per disjoint run group.
+//! Key merging with one decoded block per disjoint run group.
 //! A heap orders active heads and range bounds delay unopened inputs; equal
-//! internal keys retain input order, for the reader to take the first.
+//! keys retain input order, for the reader to take the first.
 
 use std::ops::Range;
 
-use crate::block::{Record, cmp_internal};
+use crate::block::Record;
 
 use super::CorruptRun;
 use super::filter::PrefixProbe;
@@ -105,13 +105,8 @@ impl Groups {
 /// An ordered stream over several runs, which may overlap and may use
 /// different codecs and block sizes.
 ///
-/// Records are yielded in internal order: user key ascending, then sequence
-/// number descending. Every physical record is yielded, including all versions
-/// and tombstones; a merge applies no visibility rule.
-///
-/// Identical internal keys in different inputs are all yielded, ordered by
-/// input position, earliest first. A merge does not compare their values. The
-/// caller gives the inputs newest first and takes the first record of a key.
+/// Records are yielded in key order, including tombstones. Ties are
+/// ordered by input position, earliest first. The caller gives the inputs newest first and takes the first record of a key.
 ///
 /// This is a lending cursor like [`RunCursor`](super::reader::RunCursor).
 /// Each input holds its head, the next record it would yield, decoded in its
@@ -279,12 +274,12 @@ impl<'a> MergeCursor<'a> {
         Ok(self.cursors[input].head_record())
     }
 
-    /// The user key and sequence number of that record and whether it is a
+    /// The key of that record and whether it is a
     /// tombstone, without its value.
-    pub(crate) fn current_key(&self) -> Option<(&[u8], u64, bool)> {
+    pub(crate) fn current_key(&self) -> Option<(&[u8], bool)> {
         let cursor = &self.cursors[*self.heap.first()?];
-        let (key, seq) = cursor.head_key()?;
-        Some((key, seq, cursor.head_is_tombstone()))
+        let key = cursor.head_key()?;
+        Some((key, cursor.head_is_tombstone()))
     }
 
     fn load_value(&mut self, input: usize) -> Result<(), CorruptRun> {
@@ -346,7 +341,7 @@ impl<'a> MergeCursor<'a> {
             let first = self.cursors[input].deferred_key();
             let root = self.heap.first();
             let waits = root.is_some_and(|&root| {
-                let key = self.cursors[root].head_key().map(|(key, _)| key);
+                let key = self.cursors[root].head_key();
                 first > key
             });
             if waits {
@@ -405,11 +400,9 @@ fn sift_down(heap: &mut [usize], cursors: &[GroupCursor<'_>], mut at: usize) {
     }
 }
 
-/// Internal order, then input position, so identical keys have one order.
+/// Key order, then input position, so identical keys have one order.
 fn precedes(cursors: &[GroupCursor<'_>], a: usize, b: usize) -> bool {
-    let (a_key, a_seq) = cursors[a].head_key().expect("heap entries hold a head");
-    let (b_key, b_seq) = cursors[b].head_key().expect("heap entries hold a head");
-    cmp_internal(a_key, a_seq, b_key, b_seq)
-        .then(a.cmp(&b))
-        .is_lt()
+    let a_key = cursors[a].head_key().expect("heap entries hold a head");
+    let b_key = cursors[b].head_key().expect("heap entries hold a head");
+    a_key.cmp(b_key).then(a.cmp(&b)).is_lt()
 }

@@ -3,7 +3,7 @@
 
 use super::super::keyspaces::KeyPrefix;
 use super::*;
-use crate::block::Record;
+use crate::memtable::Record;
 use crate::memtable::{Key, TableView};
 use crate::run::waiting::persist::Object;
 

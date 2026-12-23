@@ -18,16 +18,14 @@ pub(super) const ABSENT_STREAK: u8 = 3;
 /// Reusable storage for point lookups across any number of runs, created
 /// once per reader: two decoded-block buffers and one decompression context.
 ///
-/// A lookup keeps the newest version found so far in one buffer and decodes
-/// the next run it reads into the other, so two suffice however many runs
-/// there are. The context serves both buffers and every codec and
-/// dictionary, since each call names its dictionary.
+/// A point lookup can keep the bottom block in one buffer while probing
+/// other rows in the second. The decoder serves both buffers.
 #[derive(Default)]
 pub(crate) struct LookupWorkspace {
     buffers: [DecodeSlot; 2],
     gathered: [ValueBuffer; 2],
     /// The common point get loads one block; the second buffer preserves a
-    /// winner while checking another run. Neither entry owns its source.
+    /// block while checking another run. Neither entry owns its source.
     memo: [Option<Memo>; 2],
     /// Consecutive keys absent from unfiltered runs. Once this reaches
     /// [`ABSENT_STREAK`], the next lookup starts with a split block's keys
@@ -95,7 +93,7 @@ impl DecodeSlot {
     }
 }
 
-/// A version [`LookupWorkspace::get`] found, located rather than borrowed so
+/// A record [`LookupWorkspace::get`] found, located rather than borrowed so
 /// that the workspace can decode into its other buffer while this is held.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Found<'a> {
@@ -159,7 +157,7 @@ impl LookupWorkspace {
         self.decoder.crc_bytes
     }
 
-    /// Returns the sequence number and location of the newest version of
+    /// Returns the location of
     /// `target` in `view`, decoding into `buffer`
     /// (0 or 1) and leaving the other buffer as it was. A block not
     /// memoized is looked up in `cache`, if given, before it is decoded.
@@ -169,7 +167,7 @@ impl LookupWorkspace {
         target: &[u8],
         buffer: usize,
         cache: Option<&BlockCache>,
-    ) -> Result<Option<(u64, Found<'a>)>, CorruptRun> {
+    ) -> Result<Option<Found<'a>>, CorruptRun> {
         let found = view.find_located(target, self, buffer, cache)?;
         if !view.filtered {
             if found.is_none() {
@@ -178,10 +176,10 @@ impl LookupWorkspace {
                 self.absent_streak = 0;
             }
         }
-        Ok(found.map(|(seq, value)| (seq, Found { buffer, value })))
+        Ok(found.map(|value| Found { buffer, value }))
     }
 
-    /// Returns the value of a version [`get`](Self::get) found. Its buffer
+    /// Returns the value of a record [`get`](Self::get) found. Its buffer
     /// must not have been decoded into since.
     pub(crate) fn value<'s, 'a: 's>(&'s self, found: Found<'a>) -> Value<'s> {
         match found.value {
@@ -222,7 +220,7 @@ impl<'a> RunView<'a> {
         keys: &[K],
         indices: &[usize],
         workspace: &mut ReadWorkspace,
-        mut found: impl FnMut(usize, Option<Version<'_>>),
+        mut found: impl FnMut(usize, Option<Value<'_>>),
     ) -> Result<(), CorruptRun> {
         let mut gathered = std::mem::take(&mut workspace.gathered);
         let mut next = 0;
@@ -262,8 +260,7 @@ impl<'a> RunView<'a> {
                     found(index, None);
                     continue;
                 }
-                let Some((seq, location)) = view.locate(key).map_err(|e| frame.block_error(e))?
-                else {
+                let Some(location) = view.locate(key).map_err(|e| frame.block_error(e))? else {
                     found(index, None);
                     continue;
                 };
@@ -277,7 +274,7 @@ impl<'a> RunView<'a> {
                     keys_only = false;
                 }
                 let value = view.value(location, &mut gathered);
-                found(index, Some(Version { seq, value }));
+                found(index, Some(value));
             }
             if !self.filtered {
                 if absent {
@@ -300,7 +297,7 @@ impl<'a> RunView<'a> {
         workspace: &mut LookupWorkspace,
         buffer: usize,
         cache: Option<&BlockCache>,
-    ) -> Result<Option<(u64, Located<'a>)>, CorruptRun> {
+    ) -> Result<Option<Located<'a>>, CorruptRun> {
         let scratch = &mut workspace.buffers[buffer];
         let memo = &mut workspace.memo[buffer];
         let gathered = &mut workspace.gathered[buffer];
@@ -396,7 +393,7 @@ impl<'a> RunView<'a> {
         if held.is_none() {
             *memo = retained.then_some(Memo { keys_only, ..whole });
         }
-        let Some((seq, value)) = view
+        let Some(value) = view
             .locate(target)
             .map_err(|error| frame.block_error(error))?
         else {
@@ -428,6 +425,6 @@ impl<'a> RunView<'a> {
                 Located::Gathered(view.gather_value(index, gathered) as u16)
             }
         };
-        Ok(Some((seq, located)))
+        Ok(Some(located))
     }
 }

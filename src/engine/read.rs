@@ -208,15 +208,16 @@ fn point_read<'r, 'p>(
     point: &mut Option<Box<catalog::read::Point>>,
     (blocks, latest): (Option<&BlockCache>, Option<&Core>),
 ) -> Result<Option<&'r [u8]>, CorruptRun> {
-    let copy = |v: Version<'_>, value: &mut Vec<u8>| {
-        let Value::Bytes(bytes) = v.value else {
+    let copy = |v: Value<'_>, value: &mut Vec<u8>| {
+        let Value::Bytes(bytes) = v else {
             return false;
         };
         value.clear();
         value.extend_from_slice(bytes);
         true
     };
-    let live = if let Some(hit) = tables::lookup(tables, prefix.key(key), |v| copy(v, value)) {
+    let live = if let Some(hit) = tables::lookup(tables, prefix.key(key), |v| copy(v.value, value))
+    {
         hit
     } else if let Some(picture) = picture() {
         let records = latest.and_then(|core| core.records.as_ref());
@@ -232,7 +233,7 @@ fn point_read<'r, 'p>(
         if let Some(records) = records {
             #[cfg(test)]
             latest.unwrap().hooks.before_record.run(());
-            let bytes = found.and_then(|v| match v.value {
+            let bytes = found.and_then(|v| match v {
                 Value::Bytes(bytes) => Some(bytes),
                 Value::Tombstone => None,
             });
@@ -1279,10 +1280,9 @@ impl Lower<'_> {
     fn live(&mut self) -> Result<Option<Live<'_>>, CorruptRun> {
         match self {
             Self::Picture(scan) => {
-                let Record {
+                let crate::block::Record {
                     key,
                     value: Value::Bytes(value),
-                    ..
                 } = scan.record()?
                 else {
                     unreachable!("deletions skipped")

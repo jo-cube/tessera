@@ -3,7 +3,7 @@
 //! loading its record so a table can hide it without fetching a value.
 use super::super::read::End;
 use super::*;
-use crate::block::{Record, Version};
+use crate::block::{Record, Value};
 use crate::run::{CorruptRun, LookupWorkspace, MergeCursor, MergeWorkspace, RunList};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -61,7 +61,7 @@ impl Point {
         picture: &'a Picture,
         key: &[u8],
         cache: Option<&crate::run::BlockCache>,
-    ) -> Result<Option<Version<'a>>, CorruptRun> {
+    ) -> Result<Option<Value<'a>>, CorruptRun> {
         let mut hash = None;
         for (rank, row) in picture.rows.iter().enumerate().rev() {
             #[cfg(test)]
@@ -85,10 +85,7 @@ impl Point {
                         self.key = pos.take_key();
                         if self.key == key {
                             self.waiting.reset();
-                            return Ok(Some(Version {
-                                seq: 0,
-                                value: self.waiting.load(&pos)?,
-                            }));
+                            return Ok(Some(self.waiting.load(&pos)?));
                         }
                     }
                     #[cfg(any(test, feature = "diagnostics"))]
@@ -109,11 +106,8 @@ impl Point {
                     // bottom block on every other key. Keep that block in
                     // the first slot while probing newer stripes.
                     let slot = usize::from(rank != 0);
-                    if let Some((seq, found)) = self.packed.get(run.view(), key, slot, cache)? {
-                        return Ok(Some(Version {
-                            seq,
-                            value: self.packed.value(found),
-                        }));
+                    if let Some(found) = self.packed.get(run.view(), key, slot, cache)? {
+                        return Ok(Some(self.packed.value(found)));
                     }
                     #[cfg(any(test, feature = "diagnostics"))]
                     {
@@ -330,8 +324,8 @@ impl<'a> Scan<'a> {
     }
 
     fn step(&mut self) -> Result<bool, CorruptRun> {
-        // Files in one packed row are disjoint and all sequences are
-        // zero. Once no waiting input remains, each key occurs once.
+        // Files in one packed row are disjoint. Once no waiting
+        // input remains, each key occurs once.
         // There is no need to copy it to suppress older versions.
         if self.scratch.groups.len() == 1 && self.waiting.is_empty() {
             return self.packed.advance();
@@ -389,8 +383,7 @@ impl<'a> Scan<'a> {
         if self.from_waiting {
             Some(self.waiting.peek()?.pos.head())
         } else {
-            let (key, _, delete) = self.packed.current_key()?;
-            Some((key, delete))
+            self.packed.current_key()
         }
     }
     pub(in crate::engine) fn record(&mut self) -> Result<Record<'_>, CorruptRun> {
@@ -406,7 +399,6 @@ impl<'a> Scan<'a> {
                 .inspect_err(|&e| self.failure = Some(e))?;
             Ok(Record {
                 key: pos.head().0,
-                seq: 0,
                 value,
             })
         } else {

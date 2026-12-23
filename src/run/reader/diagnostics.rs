@@ -26,7 +26,7 @@ pub struct LookupBlock {
     pub decoded_bytes: usize,
     /// Whether this frame needs decompression.
     pub compressed: bool,
-    /// The lookup buffer selected by latest-version resolution.
+    /// The lookup buffer selected for this row.
     pub buffer: usize,
     /// Whether this probe reused the buffer without loading the frame.
     pub memo_hit: bool,

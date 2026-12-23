@@ -45,15 +45,6 @@ const RULES: [PrefixFilter; 8] = [
     },
 ];
 
-/// The newest version of each key.
-fn newest(records: &[Owned]) -> BTreeMap<&[u8], &Owned> {
-    let mut newest = BTreeMap::new();
-    for record in records {
-        newest.entry(record.0.as_slice()).or_insert(record);
-    }
-    newest
-}
-
 fn value_of(value: Value<'_>) -> Option<Vec<u8>> {
     match value {
         Value::Bytes(bytes) => Some(bytes.to_vec()),
@@ -61,7 +52,7 @@ fn value_of(value: Value<'_>) -> Option<Vec<u8>> {
     }
 }
 
-fn versions(run: &Run, ws: &mut ReadWorkspace) -> Vec<Owned> {
+fn scan(run: &Run, ws: &mut ReadWorkspace) -> Vec<Owned> {
     let mut cursor = run.cursor(ws);
     let mut out = Vec::new();
     while let Some(record) = cursor.next_record().unwrap() {
@@ -71,15 +62,15 @@ fn versions(run: &Run, ws: &mut ReadWorkspace) -> Vec<Owned> {
     out
 }
 
-/// Builds single runs of every encoding over edge keys, version chains,
-/// tombstones, empty and oversized values and extreme sequence numbers,
+/// Builds single runs of every encoding over edge keys, tombstones,
+/// empty and oversized values,
 /// with a partition rule drawn per run. One workspace serves every read, so
 /// stale state from a differently encoded block would show. Building the
 /// same records again gives the same bytes. Each run, and
 /// its bytes reloaded with its filters under the rule that built them,
 /// under another rule and with no filters:
 /// - iterates exactly the records, and reports their count and key range;
-/// - finds the newest version of every key, by lookup, view and batch, and
+/// - finds every key, by lookup, view and batch, and
 ///   nothing for probes near them, at every block boundary;
 /// - never has a key or partition filter rule out a present key, and never
 ///   probes a partition filter another rule built;
@@ -90,7 +81,7 @@ fn runs(seed: u64, cases: usize) {
     let mut rng = Rng(seed);
     let mut ws = ReadWorkspace::new();
     let mut lookups = LookupWorkspace::default();
-    // Runs with a usable partition filter, with a key spanning blocks, with
+    // Runs with a usable partition filter, with several blocks, with
     // a key at the limit, and with no records.
     let mut reach = [0; 4];
     // Absent keys, and those a key filter ruled out.
@@ -118,7 +109,7 @@ fn runs(seed: u64, cases: usize) {
             keys.dedup();
         }
         let share = 1 + rng.below(4);
-        let mut records = edge_records(&mut rng, &keys, u64::MAX, |rng| rng.below(share) == 0);
+        let mut records = edge_records(&mut rng, &keys, |rng| rng.below(share) == 0);
         if case % 16 == 15 {
             records.clear();
         }
@@ -133,9 +124,9 @@ fn runs(seed: u64, cases: usize) {
         builder.prefix_filter(rule, bottom);
         let rebuilt = build_with(builder, &records);
         assert_eq!(rebuilt.as_bytes(), run.as_bytes(), "{context}");
-        let newest = newest(&records);
+        let by_key: BTreeMap<_, _> = records.iter().map(|(k, v)| (k.as_slice(), v)).collect();
         reach[0] += usize::from(run.prefix_filter().is_some());
-        reach[1] += usize::from(run.block_count() > newest.len());
+        reach[1] += usize::from(run.block_count() > 1);
         reach[2] += usize::from(
             keys.iter()
                 .any(|key| key.len() == crate::block::MAX_KEY_LEN),
@@ -149,9 +140,7 @@ fn runs(seed: u64, cases: usize) {
         let reload = |keys: &[u8], prefix: &[u8], tag| {
             let filters = PersistedFilters { keys, prefix, tag };
             let bytes = run.as_bytes();
-            Run::recover_persisted(bytes, filters, &ChunkPool::new(0), dict.clone())
-                .unwrap()
-                .0
+            Run::recover_persisted(bytes, filters, &ChunkPool::new(0), dict.clone()).unwrap()
         };
         let other = RULES[(RULES.iter().position(|r| *r == rule).unwrap() + 1) % RULES.len()];
         let reloaded = [reload(&key_words, &prefix_words, tag), reload(&[], &[], 0)];
@@ -172,10 +161,8 @@ fn runs(seed: u64, cases: usize) {
         for (index, read) in [&run].into_iter().chain(&reloaded).enumerate() {
             let context = format!("{context} read {index}");
             assert_eq!(read.len(), records.len(), "{context}");
-            let last = records.iter().map(|r| r.1).max().unwrap_or(0);
-            assert_eq!(read.max_seq(), last, "{context}");
             if index > 0 {
-                assert_eq!(versions(read, &mut ws), records, "{context}");
+                assert_eq!(scan(read, &mut ws), records, "{context}");
             }
             let range = read.key_range().map(|r| (r.min.to_vec(), r.max.to_vec()));
             let expected = records
@@ -194,14 +181,11 @@ fn runs(seed: u64, cases: usize) {
                 );
             }
             for probe in &probes {
-                let want = newest.get(probe.as_slice()).map(|r| (r.1, r.2.clone()));
-                let found = read
-                    .get(probe, &mut lookups)
-                    .unwrap()
-                    .map(|v| (v.seq, value_of(v.value)));
+                let want = by_key.get(probe.as_slice()).copied().cloned();
+                let found = read.get(probe, &mut lookups).unwrap().map(value_of);
                 assert_eq!(found, want, "{context} {probe:02x?}");
-                let viewed = read.view().get(probe, &mut lookups).unwrap().map(|v| v.seq);
-                assert_eq!(viewed, want.as_ref().map(|w| w.0), "{context}");
+                let viewed = read.view().get(probe, &mut lookups).unwrap().map(value_of);
+                assert_eq!(viewed, want, "{context}");
                 let excluded = read.excludes(probe, &mut None);
                 if want.is_none() && read.filter_bytes() > 0 {
                     absent[0] += 1;
@@ -248,16 +232,16 @@ fn runs(seed: u64, cases: usize) {
             let mut batch = vec![None; probes.len()];
             read.view()
                 .get_many(&probes, &order, &mut ws, |at, version| {
-                    batch[at] = version.map(|v| v.seq);
+                    batch[at] = version.map(value_of);
                 })
                 .unwrap();
             for (probe, found) in probes.iter().zip(batch) {
-                let want = newest.get(probe.as_slice()).map(|r| r.1);
+                let want = by_key.get(probe.as_slice()).copied().cloned();
                 assert_eq!(found, want, "{context} batch {probe:02x?}");
             }
         }
 
-        assert_eq!(versions(&run, &mut ws), records, "{context}");
+        assert_eq!(scan(&run, &mut ws), records, "{context}");
         let mut cursor = run.cursor(&mut ws);
         // A seek to every key, peeked twice and read or left peeked, so
         // the next seek discards a peeked record.

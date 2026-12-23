@@ -194,7 +194,7 @@ fn prepared_waiting_pages_and_packed_blocks_share_a_decoder_dictionary() {
         for (key, value) in &model {
             assert_eq!(get(&files, key, &mut values), Some(update(value)));
             let found = run.get(key, &mut blocks).unwrap().unwrap();
-            assert_eq!(found.value, update(value));
+            assert_eq!(found, update(value));
         }
     }
     drop(dict);
@@ -667,4 +667,26 @@ fn three_billion_winners_split_in_half() {
     let winners = 3_000_000_000u64.try_into().unwrap();
     assert_eq!(split_middle(winners).unwrap(), 1_500_000_000);
     assert!(matches!(split_middle(1), Err(BuildError::RunFull)));
+}
+
+#[test]
+fn a_flush_refuses_repeated_keys_even_with_distinct_sequences() {
+    let pool = ChunkPool::new(0);
+    let rows = [2, 1].map(|seq| Record {
+        key: b"k",
+        seq,
+        value: Value::Tombstone,
+    });
+    let mut files = Vec::new();
+    let result = Flush::new(Codec::None, None).flush_streams(
+        &pool,
+        PrefixFilter::None,
+        rows.into_iter(),
+        &mut files,
+    );
+    assert!(matches!(
+        result,
+        Err(Error::Build(BuildError::DuplicateKey))
+    ));
+    assert!(files.is_empty());
 }

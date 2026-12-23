@@ -200,7 +200,7 @@ impl Case<'_> {
             } else {
                 let mut builder = self.policy.builder(self.pool, bottom);
                 for r in records {
-                    builder.add_catalog(r.key, r.value).unwrap();
+                    builder.add(r.key, r.value).unwrap();
                 }
                 files.push(Data::Packed(builder.finish()));
             }
@@ -379,7 +379,7 @@ impl Case<'_> {
         for key in keys.iter().chain(&probes) {
             match point.lookup(&picture, key, cache) {
                 Ok(found) => {
-                    let found = found.and_then(|version| live(version.value));
+                    let found = found.and_then(live);
                     let want = map.get(key).cloned().flatten();
                     assert_eq!(found, want, "{context} {key:02x?}");
                 }
@@ -454,9 +454,7 @@ impl Case<'_> {
                             assert_eq!(cursor.advance(), Err(error));
                             return Err(error);
                         }
-                        let Record {
-                            key, value: got, ..
-                        } = record?;
+                        let crate::block::Record { key, value: got } = record?;
                         let want = (&expected[..], Value::Bytes(value));
                         assert_eq!((key, got), want, "{context}");
                     }
@@ -582,7 +580,7 @@ fn a_scan_decodes_no_value_of_a_replaced_update() {
         let mut builder = policy.builder(&pool, id == 1);
         for i in keys {
             builder
-                .add_catalog(&i.to_be_bytes(), Value::Bytes(&value(i, id)))
+                .add(&i.to_be_bytes(), Value::Bytes(&value(i, id)))
                 .unwrap();
         }
         let run = builder.finish();

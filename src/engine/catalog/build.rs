@@ -77,10 +77,10 @@ impl<'a, B: Fn() -> RunBuilder<'a>> FoldOutput<'a, B> {
         if weight > self.room() {
             self.seal();
         }
-        match self.out.add_catalog(r.key, r.value) {
+        match self.out.add(r.key, r.value) {
             Err(crate::block::BuildError::RunFull) if self.bytes != 0 => {
                 self.seal();
-                self.out.add_catalog(r.key, r.value)?;
+                self.out.add(r.key, r.value)?;
             }
             result => result?,
         }
@@ -235,7 +235,7 @@ impl Work {
             };
             let run = file.run();
             if run.filter_matches(&mut hash, key) != Some(false)
-                && let Ok(Some((_, found))) = sample.get(run.view(), key, 0, None)
+                && let Ok(Some(found)) = sample.get(run.view(), key, 0, None)
             {
                 return match sample.value(found) {
                     Value::Tombstone => 0,
@@ -284,7 +284,7 @@ impl Work {
         while cursor.advance()? {
             // Equal keys are different ages. The first input wins, even
             // for a tombstone that is itself discarded at the bottom.
-            let (key, _, delete) = cursor.current_key().unwrap();
+            let (key, delete) = cursor.current_key().unwrap();
             if previous.as_deref() == Some(key) {
                 continue;
             }
@@ -339,7 +339,7 @@ impl Work {
                 MergeCursor::grouped(&stripes, std::iter::once(0..1), &mut scratch.fold);
             cursor.seek_range(span.lo, hi, None)?;
             while cursor.advance()? {
-                let (_, _, delete) = cursor.current_key().unwrap();
+                let (_, delete) = cursor.current_key().unwrap();
                 if !delete {
                     output.add(cursor.current()?.unwrap())?;
                 }

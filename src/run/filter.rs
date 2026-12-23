@@ -3,9 +3,9 @@
 //!
 //! Filters accompany checkpoint run bytes with their own checksum. Hashing
 //! is fixed: FNV-1a followed by the MurmurHash3 finalizer. The checkpoint
-//! format fixes the blocked layout and probe sequence below. Every version
-//! and tombstone contributes its key and its extracted prefix; a negative is
-//! exact.
+//! format fixes the blocked layout and probe sequence below. Every record,
+//! including a tombstone, contributes its key and extracted prefix. A negative
+//! is exact.
 
 use crate::PrefixFilter;
 use std::fmt;
@@ -232,9 +232,7 @@ impl KeyHashes {
         self.hashes = Vec::new();
     }
 
-    /// Notes a record's key. Keys arrive in order, so versions of one key are
-    /// adjacent and hash alike. Two adjacent distinct keys with one hash are
-    /// also kept once, which sets the same bits.
+    /// Notes a record's key. Adjacent equal hashes set the same bits.
     pub(crate) fn add(&mut self, key: &[u8]) {
         if !self.disabled() {
             self.add_hash(hash(key));

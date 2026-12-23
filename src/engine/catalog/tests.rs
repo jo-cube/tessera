@@ -1,7 +1,8 @@
 use super::super::planner::{Flushed, Limits, Planner, Writers};
 use super::super::read::End;
 use super::*;
-use crate::block::{Record, Value};
+use crate::block::Value;
+use crate::memtable::Record;
 use crate::run::{
     Codec, MergeWorkspace, RunBuilder, TARGET_BLOCK_COMPRESSED, input_len, waiting::values::Flush,
 };
@@ -97,7 +98,7 @@ fn records(data: &Records) -> impl Iterator<Item = ([u8; 4], Value<'_>)> {
 fn packed(pool: &ChunkPool, data: &Records) -> Packed {
     let mut b = RunBuilder::in_pool(Codec::Zstd, TARGET_BLOCK_COMPRESSED, pool);
     for (key, value) in records(data) {
-        b.add_catalog(&key, value).unwrap();
+        b.add(&key, value).unwrap();
     }
     b.finish()
 }
@@ -119,7 +120,7 @@ fn check(pic: &Picture, model: &Records, start: u32) {
     let mut point = Point::default();
     for (&key, (s, v)) in model {
         let found = point.lookup(pic, &key.to_be_bytes(), None).unwrap();
-        let got = found.and_then(|r| live(r.value));
+        let got = found.and_then(live);
         assert_eq!(&got, v, "point {key}, expected update {s}, {pic:?}");
     }
     assert!(point.lookup(pic, b"missing", None).unwrap().is_none());
@@ -637,7 +638,7 @@ fn alternating_stripes_keep_both_decoded_blocks() {
         let found = point.lookup(&c.current, &key, None).unwrap().unwrap();
         // The newer stripe has the odd key.
         let value = [[1; 128], [3; 128]][i as usize % 2];
-        assert_eq!(found.value, Value::Bytes(&value));
+        assert_eq!(found, Value::Bytes(&value));
     }
     assert_eq!(point.loads().0, 2);
 }

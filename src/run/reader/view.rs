@@ -14,14 +14,14 @@ impl<'a> RunView<'a> {
     }
 
     /// The `(records, payload_bytes)` of `block` if every record has
-    /// sequence 0 and a value, or `None`. Views of borrowed bytes report
+    /// a value, or `None`. Views of borrowed bytes report
     /// `None` for every block.
     pub(in crate::run) fn settled_block(self, block: usize) -> Option<(usize, usize)> {
         self.settled.and_then(|counts| counts.block(block))
     }
 
     /// Whether whole blocks of this view may be copied into a merge's
-    /// output: it shows the whole run with its stored sequences, and some
+    /// output: it shows the whole run and some
     /// block is settled.
     pub(in crate::run) fn copies_forward(self) -> bool {
         self.settled.is_some() && self.slice.is_none()
@@ -76,10 +76,10 @@ impl<'a> RunView<'a> {
     ///
     /// This is the first block whose upper separator is at or above `target`.
     /// An earlier block ends below `target`, so it cannot hold the key, and
-    /// any later block holds only older versions.
+    /// every later block starts above the separator.
     pub fn locate(self, target: &[u8]) -> Result<Option<usize>, CorruptRun> {
         // Find the first restart key >= target. Its preceding interval may
-        // already hold the key, including versions spanning restart points.
+        // already hold the key. An equal restart settles the search.
         let restarts = self.table.len().div_ceil(RESTART_INTERVAL);
         let target_head = head(target);
         let (mut low, mut high) = (0, restarts);
@@ -87,7 +87,10 @@ impl<'a> RunView<'a> {
             let middle = low + (high - low) / 2;
             let before = match self.restart_heads {
                 Some(heads) if heads[middle] != target_head => heads[middle] < target_head,
-                _ => self.unshared_key(middle * RESTART_INTERVAL)? < target,
+                _ => match self.unshared_key(middle * RESTART_INTERVAL)?.cmp(target) {
+                    std::cmp::Ordering::Equal => return Ok(Some(middle * RESTART_INTERVAL)),
+                    order => order.is_lt(),
+                },
             };
             if before {
                 low = middle + 1;

@@ -1,4 +1,4 @@
-//! A block is settled when every record has sequence zero and a value.
+//! A block is settled when every record has a value.
 //! A fold can copy it into the bottom stripe without decoding. Counts
 //! beside the run keep the output totals exact and stay out of the format.
 

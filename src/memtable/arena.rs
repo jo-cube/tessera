@@ -18,10 +18,11 @@ use std::sync::{OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
 use super::Key;
 use super::slots::Slots;
-use crate::block::{Record, Value};
+use crate::block::Value;
 #[cfg(test)]
 use crate::chunk::CHUNK_BYTES;
 use crate::chunk::{Chunk, ChunkPool};
+use crate::memtable::Record;
 
 /// A record's place: its page, counted from 1, and its offset.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

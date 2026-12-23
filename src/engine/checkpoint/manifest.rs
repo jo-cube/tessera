@@ -5,7 +5,7 @@ use super::*;
 const CURRENT_MAGIC: [u8; 8] = *b"TSRCUR\0\x01";
 pub(super) const CURRENT_LEN: usize = 20;
 const MANIFEST_MAGIC: [u8; 8] = *b"TSRCKPT\x01";
-pub(super) const MANIFEST_VERSION: u32 = 6;
+pub(super) const MANIFEST_VERSION: u32 = 7;
 /// The manifest flag for application metadata, which may be empty.
 const MANIFEST_METADATA: u32 = 1;
 pub(super) const MANIFEST_HEADER_LEN: usize = 96;
@@ -77,12 +77,12 @@ pub(super) struct WaitingEntry {
     pub sum: u32,
 }
 
-/// A checkpoint's manifest, version 6. Little-endian throughout:
+/// A checkpoint's manifest, version 7. Little-endian throughout:
 ///
 /// | Offset | Field |
 /// | --- | --- |
 /// | 0 | magic `TSRCKPT\x01` |
-/// | 8 | version `u32`, 6 |
+/// | 8 | version `u32`, 7 |
 /// | 12 | flags `u32`: bit 0, application metadata present |
 /// | 16 | generation, ceiling, run records, next run ID, previous generation, `u64` each |
 /// | 56 | next keyspace ID `u32` |

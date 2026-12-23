@@ -164,7 +164,7 @@ fn table_headers_preserve_the_full_sequence_and_length_ranges() {
         (1, 1, distance + 1, 16),
     ] {
         let mut bytes = vec![];
-        let record = crate::block::Record {
+        let record = crate::memtable::Record {
             key: &key[..k],
             seq: u64::MAX - back,
             value: crate::block::Value::Bytes(&value[..v]),
@@ -295,7 +295,7 @@ fn table_files_stay_below_the_next_id_after_the_counter_rolls_over() {
 fn the_table_count_must_fit_the_records_before_allocation() {
     let mut bytes = vec![];
     let mut entry = encode_table(&mut bytes, 1, 2, (0, u64::MAX), |write| {
-        write(crate::block::Record {
+        write(crate::memtable::Record {
             key: b"\0k",
             seq: 1,
             value: crate::block::Value::Tombstone,

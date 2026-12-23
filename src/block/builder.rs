@@ -2,8 +2,8 @@
 
 use super::{
     BYTE_PLANES, FIXED_VALUE, HEADER_LEN, MAX_BLOCK_LEN, MAX_KEY_LEN, MAX_PLANE_WIDTH,
-    MAX_SHARED_WIDTH, MAX_VALUE_LEN, RESTART_INTERVAL, SERIES, SERIES_VALUES, SHARED_SUFFIX,
-    U8_META, Value, ZERO_SEQ, common_prefix_len, low_word, plane_width, varint,
+    MAX_SHARED_WIDTH, MAX_VALUE_LEN, RESTART_INTERVAL, RESTARTS, SERIES, SERIES_VALUES,
+    SHARED_SUFFIX, U8_META, Value, common_prefix_len, low_word, plane_width, varint,
 };
 use std::fmt;
 
@@ -12,7 +12,6 @@ struct Entry {
     shared: u32,
     suffix: u32,
     tag: u32,
-    seq: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -20,12 +19,10 @@ struct Shape {
     count: usize,
     key_meta: usize,
     tags: usize,
-    seqs: usize,
     suffixes: usize,
     values: usize,
     common_tag: Option<u64>,
     small: bool,
-    zero: bool,
 }
 fn write_planes(out: &mut Vec<u8>, values: &[u8], count: usize, width: usize) {
     debug_assert_eq!(values.len(), count * width);
@@ -39,7 +36,7 @@ fn write_planes(out: &mut Vec<u8>, values: &[u8], count: usize, width: usize) {
     }
 }
 impl Shape {
-    fn with(mut self, shared: usize, suffix: usize, seq: u64, value: Value<'_>) -> Self {
+    fn with(mut self, shared: usize, suffix: usize, value: Value<'_>) -> Self {
         let tag = match value {
             Value::Tombstone => 0,
             Value::Bytes(v) => v.len() as u64 + 1,
@@ -50,11 +47,9 @@ impl Shape {
             self.common_tag.filter(|&t| t == tag)
         };
         self.small = (self.count == 0 || self.small) && shared < 256 && suffix < 256;
-        self.zero = (self.count == 0 || self.zero) && seq == 0;
         self.count += 1;
         self.key_meta += varint::encoded_len(shared as u64) + varint::encoded_len(suffix as u64);
         self.tags += varint::encoded_len(tag);
-        self.seqs += varint::encoded_len(seq);
         self.suffixes += suffix;
         self.values += tag.saturating_sub(1) as usize;
         self
@@ -63,13 +58,13 @@ impl Shape {
         plane_width(self.common_tag, self.count)
     }
     fn flags(self) -> u8 {
-        (u8::from(self.zero) * ZERO_SEQ)
+        (u8::from(self.count != 0) * RESTARTS)
             | (u8::from(self.common_tag.is_some()) * FIXED_VALUE)
             | (u8::from(self.small) * U8_META)
             | (u8::from(self.plane_width().is_some()) * BYTE_PLANES)
     }
     fn stride(self) -> usize {
-        4 + if self.small && self.zero && self.common_tag.is_some() {
+        4 + if self.small && self.common_tag.is_some() {
             0
         } else {
             4
@@ -84,7 +79,7 @@ impl Shape {
             self.tags
         } else {
             0
-        } + if self.zero { 0 } else { self.seqs }
+        }
     }
     fn len(self) -> usize {
         HEADER_LEN
@@ -100,7 +95,7 @@ impl Shape {
 /// key suffixes directly in front of the values without copying them again.
 const HEADROOM: usize = 2048;
 
-/// Encodes internally sorted records into a split block.
+/// Encodes strictly increasing records into a split block.
 #[derive(Debug, Default)]
 pub struct BlockBuilder {
     entries: Vec<Entry>,
@@ -113,7 +108,6 @@ pub struct BlockBuilder {
     /// Bytes of `sealed` before its values.
     sealed_keys_len: usize,
     last_key: Vec<u8>,
-    last_seq: u64,
     shape: Shape,
 }
 impl BlockBuilder {
@@ -138,22 +132,21 @@ impl BlockBuilder {
     }
 
     /// Size reserved for the next record if it starts a block.
-    pub(crate) fn single_len(key: &[u8], seq: u64, value: Value<'_>) -> usize {
-        Shape::default().with(0, key.len(), seq, value).len()
+    pub(crate) fn single_len(key: &[u8], value: Value<'_>) -> usize {
+        Shape::default().with(0, key.len(), value).len()
     }
 
-    pub(crate) fn project(&self, key: &[u8], seq: u64, value: Value<'_>) -> Projection {
+    pub(crate) fn project(&self, key: &[u8], value: Value<'_>) -> Projection {
         let common = if self.is_empty() {
             0
         } else {
             common_prefix_len(&self.last_key, key)
         };
-        self.project_with_common(key, seq, value, common)
+        self.project_with_common(key, value, common)
     }
     pub(crate) fn project_with_common(
         &self,
         key: &[u8],
-        seq: u64,
         value: Value<'_>,
         common: usize,
     ) -> Projection {
@@ -162,25 +155,19 @@ impl BlockBuilder {
         } else {
             common
         };
-        let shape = self.shape.with(shared, key.len() - shared, seq, value);
+        let shape = self.shape.with(shared, key.len() - shared, value);
         Projection {
             shared,
             shape,
             after: shape.len(),
         }
     }
-    pub(crate) fn append(
-        &mut self,
-        key: &[u8],
-        seq: u64,
-        value: Value<'_>,
-    ) -> Result<(), BuildError> {
-        self.append_projected(key, seq, value, self.project(key, seq, value))
+    pub(crate) fn append(&mut self, key: &[u8], value: Value<'_>) -> Result<(), BuildError> {
+        self.append_projected(key, value, self.project(key, value))
     }
     pub(crate) fn append_projected(
         &mut self,
         key: &[u8],
-        seq: u64,
         value: Value<'_>,
         p: Projection,
     ) -> Result<(), BuildError> {
@@ -196,7 +183,6 @@ impl BlockBuilder {
             shared: p.shared as u32,
             suffix: (key.len() - p.shared) as u32,
             tag,
-            seq,
         });
         self.suffixes.extend_from_slice(&key[p.shared..]);
         if let Value::Bytes(v) = value
@@ -209,7 +195,6 @@ impl BlockBuilder {
         }
         self.last_key.clear();
         self.last_key.extend_from_slice(key);
-        self.last_seq = seq;
         Ok(())
     }
     /// Open-block metadata scratch: at least two encoded bytes per record,
@@ -292,8 +277,7 @@ impl BlockBuilder {
             return false;
         };
         let key_len = self.last_key.len();
-        if !s.zero
-            || !s.small
+        if !s.small
             || !(4..=255).contains(&key_len)
             || width < 4
             || !(RESTART_INTERVAL..=u16::MAX as usize).contains(&s.count)
@@ -403,7 +387,7 @@ impl BlockBuilder {
                     at += 4;
                 };
                 put(suffix);
-                if !(s.small && s.zero && s.common_tag.is_some()) {
+                if !(s.small && s.common_tag.is_some()) {
                     put(meta_offset);
                 }
                 if s.common_tag.is_none() {
@@ -418,9 +402,6 @@ impl BlockBuilder {
             }
             if s.common_tag.is_none() {
                 varint::write(out, u64::from(e.tag));
-            }
-            if !s.zero {
-                varint::write(out, e.seq);
             }
             suffix += e.suffix as usize;
             value += e.tag.saturating_sub(1) as usize;
@@ -522,7 +503,6 @@ impl BlockBuilder {
         debug_assert!(self.is_empty());
         self.last_key.clear();
         self.last_key.extend_from_slice(key);
-        self.last_seq = 0;
     }
 }
 
@@ -549,8 +529,7 @@ pub enum BuildError {
     },
     /// The record sorts before the preceding record.
     OutOfOrder,
-    /// The record has the same user key and sequence number as the previous
-    /// record. An internal key may appear at most once in a block.
+    /// The record has the same key as the previous record.
     DuplicateKey,
     /// Accepting the record would exceed [`MAX_BLOCK_LEN`].
     BlockFull,
@@ -568,7 +547,7 @@ impl fmt::Display for BuildError {
                 write!(f, "value of {len} bytes exceeds limit of {MAX_VALUE_LEN}")
             }
             Self::OutOfOrder => f.write_str("record sorts before the previous record"),
-            Self::DuplicateKey => f.write_str("duplicate user key and sequence number"),
+            Self::DuplicateKey => f.write_str("duplicate key"),
             Self::BlockFull => write!(f, "record would exceed block limit of {MAX_BLOCK_LEN}"),
             Self::RunFull => f.write_str("run would exceed its 32-bit size or index limits"),
         }

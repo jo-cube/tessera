@@ -18,7 +18,7 @@ pub(crate) trait RunList: fmt::Debug + Sync {
 }
 
 /// A lending cursor over a group of key-disjoint runs: the records of each run
-/// in turn, which is the group's internal order because no key appears in two
+/// in turn, which is the group's key order because no key appears in two
 /// of its runs.
 ///
 /// It holds one [`RunCursor`] and so one decoded block and one decompression
@@ -173,7 +173,7 @@ impl<'a> GroupCursor<'a> {
         self.fill_head()
     }
 
-    pub(super) fn head_key(&self) -> Option<(&[u8], u64)> {
+    pub(super) fn head_key(&self) -> Option<&[u8]> {
         self.cursor.head_key()
     }
 

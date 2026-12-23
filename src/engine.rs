@@ -82,9 +82,10 @@ use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
 };
 
-use crate::block::{Record, Value, Version};
+use crate::block::Value;
 use crate::chunk::{ChunkPool, free_reserve};
 use crate::memtable::{FrozenMemtable, Key, Memtable, TableView};
+use crate::memtable::{Record, Version};
 use crate::run::{
     BlockCache, Codec, Encoding, MAX_BLOCK_SIZE, MergeWorkspace, TARGET_BLOCK_COMPRESSED,
 };

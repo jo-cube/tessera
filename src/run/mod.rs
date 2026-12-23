@@ -1,8 +1,8 @@
 //! Self-contained, immutable sorted runs of independently compressed blocks.
 //!
-//! A run stores versioned records across many [`block`](crate::block)s, with a
+//! A run stores unique keys and their values or tombstones across many [`block`](crate::block)s, with a
 //! sparse index holding upper separators between blocks. [`RunBuilder`] consumes
-//! records in internal-key order and compresses each block as it is cut.
+//! records in strictly increasing key order and compresses each block as it is cut.
 //!
 //! # Reading and ownership
 //!
@@ -52,8 +52,8 @@
 //! frame := decoded_len_and_layout:u32 checksum:u32 stored
 //! entry := frame_offset:u32 key_end:u32
 //! index_key := shared_prefix:u16 suffix (length delimited by key_end)
-//! footer := index_offset:u64 record_count:u64 block_count:u32 min_key_len:u32
-//!           dictionary_id:u64 reserved_zero:u32 index_crc:u32 version:u32 magic:u32
+//! footer := index_offset:u32 record_count:u64 block_count:u32 min_key_len:u32
+//!           dictionary_id:u64 index_crc:u32 version:u32 magic:u32
 //! ```
 //!
 //! The frame's low two bits are its layout, the third marks a split payload
@@ -88,8 +88,7 @@
 //! Prepared compression and decompression tables live in the shared dictionary.
 //!
 //! The key area starts with the minimum key, then prefix-compressed separators.
-//! Each separator is at least its block maximum and below the next first key,
-//! except when a version chain crosses the boundary. The final key is the exact
+//! Each separator is at least its block maximum and below the next first key. The final key is the exact
 //! run maximum. Every sixteenth key and the final key have zero shared prefix. Shared lengths
 //! refer to the previous key and are capped at 65,535. The index CRC is
 //! verified during full validation, while trusted reads check the entries they
@@ -97,7 +96,7 @@
 //!
 //! Validation checks all regions, checksums, record ordering, index keys,
 //! the minimum key and record count. Empty runs contain only the footer.
-//! Internal keys increase across blocks; versions of one key may span blocks.
+//! Keys strictly increase across blocks.
 //! A lookup chooses the first block whose separator is at least the target.
 
 mod builder;
@@ -202,9 +201,9 @@ pub(crate) fn input_len(key: &[u8], value: crate::block::Value<'_>) -> usize {
 }
 
 const MAGIC: u32 = u32::from_le_bytes(*b"TSRA");
-const FORMAT_VERSION: u32 = 7;
+const FORMAT_VERSION: u32 = 8;
 const TABLE_ENTRY_LEN: usize = 8;
-const FOOTER_LEN: usize = 48;
+const FOOTER_LEN: usize = 40;
 
 /// Reads a little-endian `u32` from a fixed-size structure.
 fn read_u32<const N: usize>(bytes: &[u8; N], at: usize) -> u32 {

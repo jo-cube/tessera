@@ -28,7 +28,7 @@ pub(crate) fn build(
         }
         sample(key, delete);
         let value = decoder.value(inputs, input, m)?;
-        out.add_catalog(key, value)?;
+        out.add(key, value)?;
     }
     Ok((out.finish(), decoder.loads))
 }

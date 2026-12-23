@@ -14,8 +14,9 @@
 
 use super::super::keyspaces::KeyPrefix;
 use super::*;
-use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Record, Value};
+use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Value};
 use crate::memtable::FrozenMemtable;
+use crate::memtable::Record;
 
 const TABLE_MAGIC: [u8; 8] = *b"TSRTBL\0\x02";
 const HEADER_LEN: usize = 56;

@@ -53,7 +53,7 @@ fn every_key_added_is_reported_present() {
 }
 
 #[test]
-fn versions_of_a_key_count_once() {
+fn adjacent_equal_hashes_count_once() {
     let mut hashes = KeyHashes::new();
     for key in [&b"a"[..], b"a", b"a", b"b", b"b"] {
         hashes.add(key);
@@ -63,7 +63,7 @@ fn versions_of_a_key_count_once() {
     assert_eq!(hashes.finish().unwrap().bytes(), 64);
 }
 
-/// Over edge keys with repeated versions, key limits drawn below and
+/// Over edge keys with key limits drawn below and
 /// above the keys seen, and prefix filter rules of every kind: a key filter
 /// exists only for some keys within its limit and holds every key, as
 /// does the same filter decoded from its words; a bottom prefix filter
@@ -131,16 +131,12 @@ fn a_key_filter_never_hides_a_present_key_built_or_reloaded() {
         let limit = [distinct_keys / 2, distinct_keys, MAX_FILTER_KEYS][rng.below(3)];
         let rule = rules[rng.below(rules.len())];
         let bottom = rng.below(2) == 0;
-        let max_versions = [3, 40][rng.below(2)];
         let mut hashes = KeyHashes::with_limit(limit);
         let mut prefixes = PrefixHashes::new(rule, bottom).unwrap();
-        let mut records = 0;
+        let records = keys.len();
         for key in &keys {
-            for _ in 0..1 + rng.below(max_versions) {
-                hashes.add(key);
-                prefixes.add(key);
-                records += 1;
-            }
+            hashes.add(key);
+            prefixes.add(key);
         }
         let context = format!("case {case} {rule:?} bottom={bottom} limit {limit}");
 

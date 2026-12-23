@@ -309,7 +309,7 @@ fn fold_start_work_counts() {
             keys.sort_unstable();
             for key in keys {
                 let value = std::array::from_fn::<_, 13, _>(|_| load.rng.next().to_le_bytes());
-                b.add(&key.to_be_bytes(), 0, Value::Bytes(value.as_flattened()))
+                b.add(&key.to_be_bytes(), Value::Bytes(value.as_flattened()))
                     .unwrap();
             }
             b.finish()

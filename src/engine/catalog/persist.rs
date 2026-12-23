@@ -239,7 +239,7 @@ impl Schedule {
                             Some(stream.weight)
                         }
                     }
-                    Data::Packed(run) if row.form != Form::Waiting && run.max_seq() == 0 => {
+                    Data::Packed(run) if row.form != Form::Waiting => {
                         run.slice().is_none().then(|| run.logical_len() as u64)
                     }
                     _ => return None,

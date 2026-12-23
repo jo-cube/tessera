@@ -198,7 +198,7 @@ impl Generation<'_> {
         }
         let (keys, prefix) = filters.split_at(key_filter_len);
         let filters = crate::run::PersistedFilters { keys, prefix, tag };
-        let (run, _) = Run::recover_persisted(data, filters, &self.pool, dictionary.cloned())
+        let run = Run::recover_persisted(data, filters, &self.pool, dictionary.cloned())
             .map_err(|error| damaged(Damage::Run(error)))?;
         // The schedule is checked by the bounds of its files.
         if run.key_range().is_none() {

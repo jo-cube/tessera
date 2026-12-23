@@ -744,9 +744,7 @@ fn bottom_stripes_omit_key_filters() {
     for count in [1_000u32, 10_000] {
         let mut builder = packed(&e.core, None, false, crate::PrefixFilter::None);
         for i in 0..count {
-            builder
-                .add_catalog(&i.to_be_bytes(), Value::Tombstone)
-                .unwrap();
+            builder.add(&i.to_be_bytes(), Value::Tombstone).unwrap();
         }
         let run = builder.finish();
         assert_eq!(run.filter().is_some(), count == 1_000);
@@ -1167,7 +1165,7 @@ fn diagnostics_waiting_and_packed_files_account_for_their_storage_and_work() {
     let mut builder = packed(&e.core, None, true, crate::PrefixFilter::Prefix(1));
     for i in 0..2048u32 {
         builder
-            .add_catalog(&i.to_be_bytes(), Value::Bytes(&[0; 128]))
+            .add(&i.to_be_bytes(), Value::Bytes(&[0; 128]))
             .unwrap();
     }
     let run = builder.finish();

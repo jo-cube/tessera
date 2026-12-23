@@ -17,9 +17,10 @@ mod tests;
 pub(crate) mod values;
 
 use super::{Codec, CorruptRun, RunCorruption, dictionary::SharedDictionary};
-use crate::block::{BuildError, Record, Value, cmp_internal};
+use crate::block::{BuildError, Value};
 use crate::chunk::ChunkPool;
 use crate::ledger::{Account, Charge};
+use crate::memtable::Record;
 use keys::{Cursor, Encoder, InlineKey, key_head};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
@@ -320,8 +321,7 @@ fn split_middle(winners: usize) -> Result<usize, BuildError> {
     Ok(winners / 2)
 }
 
-/// Split only on overflow. Counting distinct winners keeps a version chain
-/// together and guarantees both children are strictly smaller.
+/// Split only on overflow. Counting distinct winners guarantees both children are strictly smaller.
 pub(crate) fn split_full<T>(
     inputs: &[Stream],
     span: Span<'_>,

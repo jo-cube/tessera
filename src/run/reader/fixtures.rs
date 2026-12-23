@@ -23,7 +23,7 @@ impl Run {
             tag: 0,
         };
         let bytes = bytes.as_ref().to_vec();
-        Ok(Self::recover_persisted(bytes, filters, pool, dictionary)?.0)
+        Self::recover_persisted(bytes, filters, pool, dictionary)
     }
 
     /// Independent count of uncompressed key and value bytes decoded from
@@ -44,7 +44,7 @@ impl Run {
         total
     }
 
-    /// Whether the run provably holds no version of `key`: the key is outside
+    /// Whether the run provably holds no record for `key`: the key is outside
     /// its range, or its filter rules the key out. This opens nothing, and
     /// `hash` caches the key's hash across runs.
     pub(crate) fn excludes(&self, key: &[u8], hash: &mut Option<u64>) -> bool {
@@ -57,7 +57,7 @@ impl Run {
         self.filter_matches(hash, key) == Some(false)
     }
 
-    /// Returns the newest version of `user_key`, which may be a tombstone, or
+    /// Returns the record for `user_key`, which may be a tombstone, or
     /// `None` if the run has no record for that key.
     ///
     /// Decodes at most one block, and none for a key outside the run's range
@@ -67,7 +67,7 @@ impl Run {
         &'r self,
         user_key: &[u8],
         workspace: &'r mut LookupWorkspace,
-    ) -> Result<Option<Version<'r>>, CorruptRun> {
+    ) -> Result<Option<Value<'r>>, CorruptRun> {
         if self.excludes(user_key, &mut None) {
             return Ok(None);
         }
@@ -92,7 +92,7 @@ impl Run {
         };
         let (pool, dictionary) = (ChunkPool::new(0), self.dictionary().cloned());
         let run = Self::recover_persisted(self.as_bytes(), filters, &pool, dictionary);
-        let mut run = run.unwrap().0;
+        let mut run = run.unwrap();
         run.slice.clone_from(&self.slice);
         let data = &mut Arc::get_mut(&mut run.backing).unwrap().data;
         let mut frames = data.frames.iter();
@@ -114,19 +114,19 @@ impl Run {
 }
 
 impl<'a> RunView<'a> {
-    /// The newest version of `target`, looked up as a reader does.
+    /// The record for `target`, looked up as a reader does.
     pub fn get<'r>(
         self,
         target: &[u8],
         workspace: &'r mut LookupWorkspace,
-    ) -> Result<Option<Version<'r>>, CorruptRun>
+    ) -> Result<Option<Value<'r>>, CorruptRun>
     where
         'a: 'r,
     {
-        let Some((seq, found)) = workspace.get(self, target, 0, None)? else {
+        let Some(found) = workspace.get(self, target, 0, None)? else {
             return Ok(None);
         };
         let value = workspace.value(found);
-        Ok(Some(Version { seq, value }))
+        Ok(Some(value))
     }
 }

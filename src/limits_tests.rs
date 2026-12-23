@@ -23,9 +23,7 @@ fn largest_allowed_record_round_trips() {
     let key = vec![b'k'; MAX_KEY_LEN];
     let value = vec![7; MAX_VALUE_LEN];
     let mut builder = BlockBuilder::new();
-    builder
-        .append(&key, u64::MAX, Value::Bytes(&value))
-        .unwrap();
+    builder.append(&key, Value::Bytes(&value)).unwrap();
 
     builder.seal();
     let block = checked(builder.sealed()).unwrap();
@@ -40,16 +38,16 @@ fn largest_allowed_record_round_trips() {
 fn full_builder_rejects_the_record_and_can_still_finish() {
     let value = vec![0; MAX_VALUE_LEN];
     let mut builder = BlockBuilder::new();
-    builder.append(b"a", 1, Value::Bytes(&value)).unwrap();
+    builder.append(b"a", Value::Bytes(&value)).unwrap();
     // A second full value needs slightly more than the remaining half.
     let before = builder.encoded_len();
     assert_eq!(
-        builder.append(b"b", 1, Value::Bytes(&value)),
+        builder.append(b"b", Value::Bytes(&value)),
         Err(BuildError::BlockFull)
     );
     assert_eq!(builder.encoded_len(), before);
 
-    builder.append(b"b", 1, Value::Bytes(b"small")).unwrap();
+    builder.append(b"b", Value::Bytes(b"small")).unwrap();
     builder.seal();
     assert!(builder.sealed().len() <= MAX_BLOCK_LEN);
     assert_eq!(records(builder.sealed()), 2);
@@ -63,25 +61,25 @@ fn block_may_fill_exactly_to_the_length_limit() {
     for (small_records, directory_growth) in [(0, 0), (RESTART_INTERVAL - 1, 12)] {
         let mut builder = BlockBuilder::new();
         let value = vec![0; MAX_VALUE_LEN];
-        builder.append(b"a", 1, Value::Bytes(&value)).unwrap();
+        builder.append(b"a", Value::Bytes(&value)).unwrap();
         for i in 0..small_records {
             let key = format!("a{i:02}");
-            builder.append(key.as_bytes(), 1, Value::Tombstone).unwrap();
+            builder.append(key.as_bytes(), Value::Tombstone).unwrap();
         }
 
-        // Two key-length bytes, a four-byte tag, sequence and one-byte suffix.
-        // Converting the singleton's common tag to per-record tags costs four
-        // additional metadata bytes; its header and directory changes cancel.
+        // Two key-length bytes, a four-byte tag and one-byte suffix.
+        // The singleton switches to a full directory entry. Its common tag
+        // moves from the header into the metadata.
         let remaining = MAX_BLOCK_LEN - builder.encoded_len();
-        let tag_expansion = if small_records == 0 { 4 } else { 0 };
-        let filler_len = remaining - 8 - directory_growth - tag_expansion;
+        let tag_expansion = if small_records == 0 { 8 } else { 0 };
+        let filler_len = remaining - 7 - directory_growth - tag_expansion;
         let filler = vec![0; filler_len + 1];
         assert_eq!(
-            builder.append(b"b", 1, Value::Bytes(&filler)),
+            builder.append(b"b", Value::Bytes(&filler)),
             Err(BuildError::BlockFull)
         );
         builder
-            .append(b"b", 1, Value::Bytes(&filler[..filler_len]))
+            .append(b"b", Value::Bytes(&filler[..filler_len]))
             .unwrap();
         assert_eq!(builder.encoded_len(), MAX_BLOCK_LEN);
 
@@ -102,10 +100,10 @@ fn run_never_reports_a_full_block() {
 
     for codec in [Codec::None, Codec::Zstd] {
         let mut builder = RunBuilder::with_raw_block_target(codec, usize::MAX);
-        builder.add(b"a", 2, Value::Bytes(&largest)).unwrap();
-        builder.add(b"a", 1, Value::Bytes(&largest)).unwrap();
-        for seq in (0..3).rev() {
-            builder.add(b"b", seq, Value::Bytes(&near_target)).unwrap();
+        builder.add(b"a", Value::Bytes(&largest)).unwrap();
+        builder.add(b"aa", Value::Bytes(&largest)).unwrap();
+        for key in [b"b", b"c", b"d"] {
+            builder.add(key, Value::Bytes(&near_target)).unwrap();
         }
 
         let run = builder.finish();
@@ -113,7 +111,10 @@ fn run_never_reports_a_full_block() {
         let validated = Run::recover(run.as_bytes()).unwrap();
         let mut workspace = LookupWorkspace::default();
         let found = validated.get(b"a", &mut workspace).unwrap().unwrap();
-        assert_eq!((found.seq, found.value), (2, Value::Bytes(&largest)));
-        assert_eq!(validated.get(b"b", &mut workspace).unwrap().unwrap().seq, 2);
+        assert_eq!(found, Value::Bytes(&largest));
+        assert_eq!(
+            validated.get(b"b", &mut workspace).unwrap().unwrap(),
+            Value::Bytes(&near_target)
+        );
     }
 }

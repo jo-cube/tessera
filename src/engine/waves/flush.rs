@@ -400,13 +400,13 @@ impl Plan {
                     builder = packed(core, dictionary, bottom, target.prefix);
                     bytes = 0;
                 }
-                match builder.add_catalog(r.key, r.value) {
+                match builder.add(r.key, r.value) {
                     Ok(()) => {}
                     Err(crate::block::BuildError::RunFull) if bytes != 0 => {
                         slice.push((id, catalog::Data::Packed(builder.finish())));
                         builder = packed(core, dictionary, bottom, target.prefix);
                         bytes = 0;
-                        builder.add_catalog(r.key, r.value)?;
+                        builder.add(r.key, r.value)?;
                     }
                     Err(err) => return Err(err.into()),
                 }

@@ -84,7 +84,6 @@ pub struct RunBuilder<'d> {
     block: BlockBuilder,
     /// The recent blocks that decide where the next one is cut.
     recent: Seen,
-    last_seq: u64,
     /// Key bytes of the records in the open block.
     pending_key_bytes: usize,
     frames: Vec<u8>,
@@ -100,14 +99,13 @@ pub struct RunBuilder<'d> {
     largest_block: usize,
     sample_weight: u64,
     raw_block_bytes: u64,
-    max_seq: u64,
     key_hashes: KeyHashes,
     /// The key prefixes' hashes, if the run gets a prefix filter.
     prefix_hashes: Option<PrefixHashes>,
     /// Per indexed block, its `(records, payload_bytes)` if all have
-    /// sequence 0 and a value, otherwise `(0, 0)`.
+    /// a value, otherwise `(0, 0)`.
     settled: Vec<(u32, usize)>,
-    /// Whether every record of the open block has sequence 0 and a value.
+    /// Whether every record of the open block has a value.
     open_settled: bool,
     /// Key and value bytes of the records in the open block.
     open_payload_bytes: usize,
@@ -142,7 +140,6 @@ impl<'d> RunBuilder<'d> {
             compressor,
             block: BlockBuilder::new(),
             recent: Seen::default(),
-            last_seq: 0,
             pending_key_bytes: 0,
             frames: Vec::new(),
             storage: Packing::new(pool),
@@ -157,7 +154,6 @@ impl<'d> RunBuilder<'d> {
             largest_block: 0,
             sample_weight: 0,
             raw_block_bytes: 0,
-            max_seq: 0,
             key_hashes: KeyHashes::new(),
             prefix_hashes: None,
             settled: Vec::new(),
@@ -224,25 +220,20 @@ impl<'d> RunBuilder<'d> {
             values,
         }
     }
-    /// Adds an update to a catalog file. Its row in the catalog gives its
-    /// age, so the file stores no sequence number.
-    pub(crate) fn add_catalog(&mut self, key: &[u8], value: Value<'_>) -> Result<(), BuildError> {
-        self.add(key, 0, value)
-    }
-
-    pub fn add(&mut self, key: &[u8], seq: u64, value: Value<'_>) -> Result<(), BuildError> {
+    /// Adds one record in strictly increasing key order.
+    pub fn add(&mut self, key: &[u8], value: Value<'_>) -> Result<(), BuildError> {
         BlockBuilder::check_limits(key, value)?;
-        let (common, duplicate) = if self.record_count > 0 {
+        let common = if self.record_count > 0 {
             let last_key = self.block.last_key();
             let common = common_prefix_len(last_key, key);
             let key_ord = last_key.get(common).cmp(&key.get(common));
-            match key_ord.then(seq.cmp(&self.last_seq)) {
-                std::cmp::Ordering::Less => (common, key_ord.is_eq()),
+            match key_ord {
+                std::cmp::Ordering::Less => common,
                 std::cmp::Ordering::Equal => return Err(BuildError::DuplicateKey),
                 std::cmp::Ordering::Greater => return Err(BuildError::OutOfOrder),
             }
         } else {
-            (0, false)
+            0
         };
         // Reserve index room even if the open block is re-cut into singletons.
         let buffered_records = self.block.len();
@@ -268,25 +259,25 @@ impl<'d> RunBuilder<'d> {
             stored,
             self.block
                 .encoded_len()
-                .saturating_add(BlockBuilder::single_len(key, seq, value)),
+                .saturating_add(BlockBuilder::single_len(key, value)),
             buffered_records + 1,
             buffered_keys.saturating_add(key.len() + 2),
         ) {
             return Err(BuildError::RunFull);
         }
-        let mut projection = self.block.project_with_common(key, seq, value, common);
+        let mut projection = self.block.project_with_common(key, value, common);
         if !self.block.is_empty() && self.cuts_before(key, value, projection.after) {
             self.flush_open_block(true);
-            projection = self.block.project_with_common(key, seq, value, common);
+            projection = self.block.project_with_common(key, value, common);
             if !self.block.is_empty() && self.cuts_before(key, value, projection.after) {
                 self.emit_open_block(true);
-                projection = self.block.project_with_common(key, seq, value, 0);
+                projection = self.block.project_with_common(key, value, 0);
             }
         }
         if self.block.is_empty() {
             self.shorten_index(key);
         }
-        self.block.append_projected(key, seq, value, projection)?;
+        self.block.append_projected(key, value, projection)?;
         self.charge_oversized();
         if self.record_count == 0 {
             self.keys.extend_from_slice(key);
@@ -299,12 +290,10 @@ impl<'d> RunBuilder<'d> {
         self.logical_len = self
             .logical_len
             .saturating_add(payload.saturating_add(super::RECORD_INPUT_OVERHEAD));
-        self.reclaimable |= value == Value::Tombstone || duplicate;
-        self.open_settled &= seq == 0 && value != Value::Tombstone;
-        self.last_seq = seq;
+        self.reclaimable |= value == Value::Tombstone;
+        self.open_settled &= value != Value::Tombstone;
         self.pending_key_bytes += key.len();
         self.record_count += 1;
-        self.max_seq = self.max_seq.max(seq);
         self.key_hashes.add(key);
         if let Some(prefixes) = &mut self.prefix_hashes {
             prefixes.add(key);
@@ -334,13 +323,8 @@ impl<'d> RunBuilder<'d> {
                     Value::Bytes(v) => v.len(),
                     Value::Tombstone => 0,
                 };
-            let limit = if self.block.last_key() == key {
-                2 * target
-            } else {
-                target
-            };
             record_len >= target
-                || self.block.encoded_len() + record_len / 2 >= limit
+                || self.block.encoded_len() + record_len / 2 >= target
                 || projected > self.raw_cap
         } else {
             projected > target
@@ -392,7 +376,7 @@ impl<'d> RunBuilder<'d> {
         {
             return Ok(None);
         }
-        let (key, _, _) = merge.current_key().unwrap();
+        let (key, _) = merge.current_key().unwrap();
         // Repeated copies can interrupt every block before it reaches the
         // initial raw cap. Calibrate and re-cut the first substantial prefix.
         // Short tails compress poorly and must not shrink an established target.
@@ -434,7 +418,6 @@ impl<'d> RunBuilder<'d> {
         self.settled.push((1, payload));
         self.record_count += 1;
         self.block.set_last_key(key);
-        self.last_seq = 0;
         self.largest_block = self.largest_block.max(frame.decoded_len);
         self.sample_weight += frame.decoded_len.min(SAMPLE_CHUNK) as u64;
         self.raw_block_bytes += frame.decoded_len as u64;
@@ -500,12 +483,11 @@ impl<'d> RunBuilder<'d> {
         data.reserve_exact(self.keys.len() + FOOTER_LEN);
         data.extend_from_slice(&self.keys);
         drop(self.keys);
-        data.extend_from_slice(&(index_offset as u64).to_le_bytes());
+        data.extend_from_slice(&(index_offset as u32).to_le_bytes());
         data.extend_from_slice(&(self.record_count as u64).to_le_bytes());
         data.extend_from_slice(&blocks.to_le_bytes());
         data.extend_from_slice(&(self.min_key_len as u32).to_le_bytes());
         data.extend_from_slice(&dictionary_id.to_le_bytes());
-        data.extend_from_slice(&0u32.to_le_bytes());
         data.extend_from_slice(&index_crc.to_le_bytes());
         data.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         data.extend_from_slice(&MAGIC.to_le_bytes());
@@ -518,7 +500,6 @@ impl<'d> RunBuilder<'d> {
                 self.key_hashes.finish(),
                 (self.prefix_hashes).and_then(|hashes| hashes.finish(self.record_count)),
             ),
-            self.max_seq,
             self.reclaimable,
             BlockSizes {
                 logical_len: self.logical_len,
@@ -541,23 +522,23 @@ impl<'d> RunBuilder<'d> {
         let mut cursor = BlockPosition::new();
         let mut first_record = true;
         while let Some(record) = cursor.next_record(view).expect("built record") {
-            let mut p = self.block.project(record.key, record.seq, record.value);
+            let mut p = self.block.project(record.key, record.value);
             if !self.block.is_empty() && self.cuts_before(record.key, record.value, p.after) {
                 self.emit_open_block(true);
-                p = self.block.project(record.key, record.seq, record.value);
+                p = self.block.project(record.key, record.value);
             }
             if !first_record && self.block.is_empty() {
                 self.shorten_index(record.key);
             }
             first_record = false;
             self.block
-                .append_projected(record.key, record.seq, record.value, p)
+                .append_projected(record.key, record.value, p)
                 .expect("one record fits");
             self.pending_key_bytes += record.key.len();
             self.open_payload_bytes = self
                 .open_payload_bytes
                 .saturating_add(super::payload_len(record.key, record.value));
-            self.open_settled &= record.seq == 0 && record.value != Value::Tombstone;
+            self.open_settled &= record.value != Value::Tombstone;
         }
     }
 
@@ -820,7 +801,7 @@ mod tests {
             let mut builder = RunBuilder::new(codec);
             builder.storage.frames_len = LIMIT - 1;
             assert_eq!(
-                builder.add(b"key", 1, Value::Bytes(b"v")),
+                builder.add(b"key", Value::Bytes(b"v")),
                 Err(BuildError::RunFull)
             );
             assert_eq!(builder.len(), 0);
@@ -844,7 +825,7 @@ mod tests {
         for i in 0..250u32 {
             let mut key = vec![b'k'; 96];
             key.extend_from_slice(&i.to_be_bytes());
-            builder.add(&key, 0, Value::Bytes(&value)).unwrap();
+            builder.add(&key, Value::Bytes(&value)).unwrap();
         }
         assert_eq!(builder.block.len(), 250);
         // Leave room for the raw bytes and key bytes without the 2-byte index
@@ -860,12 +841,12 @@ mod tests {
         let mut next = vec![b'k'; 96];
         next.extend_from_slice(&250u32.to_be_bytes());
         assert_eq!(
-            builder.add(&next, 0, Value::Bytes(&value)),
+            builder.add(&next, Value::Bytes(&value)),
             Err(BuildError::RunFull)
         );
     }
 
-    /// Record sets covering prefix sharing, tombstones, versions, oversized
+    /// Record sets covering prefix sharing, tombstones, oversized
     /// records and every target mode, with the length and CRC of the run
     /// each builds.
     fn fingerprints() -> Vec<(usize, u32)> {
@@ -890,8 +871,7 @@ mod tests {
                 let mut builder = make();
                 let count = [20_000, 3_000, 1, 300][shape as usize];
                 for i in 0..count {
-                    let key = format!("k{:07}", i / 2).into_bytes();
-                    let seq = u64::MAX / 2 - i;
+                    let key = format!("k{i:07}").into_bytes();
                     let len = match shape {
                         0 => (next() % 120) as usize,
                         1 => 600,
@@ -907,7 +887,7 @@ mod tests {
                     } else {
                         Value::Bytes(&value)
                     };
-                    builder.add(&key, seq, value).unwrap();
+                    builder.add(&key, value).unwrap();
                 }
                 let run = builder.finish();
                 let bytes = run.as_bytes();
@@ -925,30 +905,30 @@ mod tests {
     /// The length and CRC-32 of each run `fingerprints` builds. Any change
     /// to the bytes the builder writes shows here.
     const EXPECTED: &[(usize, u32)] = &[
-        (274386, 532494698),
-        (107426, 4118018429),
-        (116, 4179795577),
-        (33863, 565932349),
-        (1343413, 4192008440),
-        (1643154, 886101861),
-        (123, 2548938947),
-        (18047657, 2827884619),
-        (2104692, 2851792111),
-        (507345, 1739940496),
-        (116, 4179795577),
-        (33752, 3054698601),
-        (212170, 2575246534),
-        (51512, 2199115792),
-        (116, 4179795577),
-        (32001, 1814317537),
-        (929783, 435814064),
-        (507840, 2995168412),
-        (116, 4179795577),
-        (33905, 1049134005),
-        (274083, 1749971037),
-        (111259, 748342853),
-        (116, 4179795577),
-        (34119, 181164706),
+        (210743, 2691760579),
+        (101465, 2929317475),
+        (105, 3095853023),
+        (32363, 565979544),
+        (1173112, 939657753),
+        (1617718, 1578139047),
+        (102, 3529091182),
+        (18044061, 920782830),
+        (1916438, 1162983233),
+        (481825, 2184832514),
+        (105, 3095853023),
+        (31473, 3704640904),
+        (160886, 1799648086),
+        (42353, 3639158354),
+        (105, 3095853023),
+        (30336, 1093392819),
+        (840217, 1200019447),
+        (482057, 2790603389),
+        (105, 3095853023),
+        (32383, 912108012),
+        (210805, 4085355502),
+        (98315, 2225546208),
+        (105, 3095853023),
+        (32619, 1595226765),
     ];
 
     #[test]
@@ -957,7 +937,7 @@ mod tests {
         let mut builder = RunBuilder::in_pool(Codec::None, TARGET_BLOCK_COMPRESSED, &pool);
         for key in 0..256u32 {
             builder
-                .add(&key.to_be_bytes(), 0, Value::Bytes(&[1; 8192]))
+                .add(&key.to_be_bytes(), Value::Bytes(&[1; 8192]))
                 .unwrap();
         }
         let metadata = builder.table.capacity()

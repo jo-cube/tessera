@@ -234,7 +234,7 @@ impl Core {
                     self.ingest_room(target.saturating_add(record.saturating_mul(3)))?;
                 }
                 builder
-                    .add(key, 0, value)
+                    .add(key, value)
                     .expect("validated unique sorted records");
                 bytes += record;
                 if bytes >= target {

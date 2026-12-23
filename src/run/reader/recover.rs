@@ -11,16 +11,16 @@ impl Run {
         filters: PersistedFilters<'_>,
         pool: &ChunkPool,
         dictionary: Option<Arc<SharedDictionary>>,
-    ) -> Result<(Self, u64), CorruptRun> {
+    ) -> Result<Self, CorruptRun> {
         let (filter, prefix_filter, rule) = filters.decode(data.len())?;
         let checked = prefix_filter
             .as_ref()
             .zip(rule)
             .map(|(pf, rule)| (pf.filter(), rule, pf.levels()));
-        let (max_seq, reclaimable, sizes) =
+        let (reclaimable, sizes) =
             validate(&data, filter.as_ref(), checked, dictionary.as_deref())?;
         let filters = (filter, prefix_filter);
-        Self::pack_recovered(data, pool, dictionary, filters, max_seq, reclaimable, sizes)
+        Self::pack_recovered(data, pool, dictionary, filters, reclaimable, sizes)
     }
 
     fn pack_recovered(
@@ -28,10 +28,9 @@ impl Run {
         pool: &ChunkPool,
         dictionary: Option<Arc<SharedDictionary>>,
         filter: (Option<KeyFilter>, Option<RunPrefixFilter>),
-        max_seq: u64,
         reclaimable: bool,
         sizes: BlockSizes,
-    ) -> Result<(Self, u64), CorruptRun> {
+    ) -> Result<Self, CorruptRun> {
         let view = RunView::open(&data)?;
         let mut packing = Packing::new(pool);
         for block in 0..view.block_count() {
@@ -44,16 +43,8 @@ impl Run {
         }
         let tail_start = view.frames.len();
         let (parts, charge) = packing.finish(data[tail_start..].into());
-        let run = Self::from_builder(
-            parts,
-            charge,
-            dictionary,
-            filter,
-            max_seq,
-            reclaimable,
-            sizes,
-        );
-        Ok((run, max_seq))
+        let run = Self::from_builder(parts, charge, dictionary, filter, reclaimable, sizes);
+        Ok(run)
     }
 }
 
@@ -137,22 +128,19 @@ impl<'a> RunView<'a> {
             return Err(corrupt(0, RunCorruption::Truncated));
         };
         let offset = body.len() + physical.map_or(0, |p| p.frames_len);
-        if read_u32(footer, 44) != MAGIC {
+        if read_u32(footer, 36) != MAGIC {
             return Err(corrupt(offset, RunCorruption::InvalidMagic));
         }
-        if read_u32(footer, 40) != FORMAT_VERSION {
+        if read_u32(footer, 32) != FORMAT_VERSION {
             return Err(corrupt(offset, RunCorruption::UnsupportedVersion));
         }
         let invalid = corrupt(offset, RunCorruption::InvalidFooter);
         if offset.saturating_add(FOOTER_LEN) > u32::MAX as usize {
             return Err(invalid);
         }
-        let record_count = usize::try_from(read_u64(footer, 8)).map_err(|_| invalid)?;
-        let index_offset = usize::try_from(read_u64(footer, 0)).map_err(|_| invalid)?;
-        let dictionary_id = read_u64(footer, 24);
-        if read_u32(footer, 32) != 0 {
-            return Err(invalid);
-        }
+        let record_count = usize::try_from(read_u64(footer, 4)).map_err(|_| invalid)?;
+        let index_offset = read_u32(footer, 0) as usize;
+        let dictionary_id = read_u64(footer, 20);
         let (frames, index) = if let Some(data) = physical {
             if index_offset != data.frames_len {
                 return Err(invalid);
@@ -162,11 +150,11 @@ impl<'a> RunView<'a> {
             let (frames, index) = body.split_at_checked(index_offset).ok_or(invalid)?;
             (Region::Contiguous(frames), index)
         };
-        let table_len = (read_u32(footer, 16) as usize)
+        let table_len = (read_u32(footer, 12) as usize)
             .checked_mul(TABLE_ENTRY_LEN)
             .ok_or(invalid)?;
         let (table, keys) = index.split_at_checked(table_len).ok_or(invalid)?;
-        let min_key = Some(read_u32(footer, 20) as usize)
+        let min_key = Some(read_u32(footer, 16) as usize)
             .filter(|&n| n <= MAX_KEY_LEN)
             .and_then(|n| keys.get(..n))
             .ok_or(invalid)?;
@@ -220,7 +208,7 @@ pub(super) fn validate(
     filter: Option<&KeyFilter>,
     prefix_filter: Option<(&KeyFilter, crate::PrefixFilter, u64)>,
     dictionary: Option<&SharedDictionary>,
-) -> Result<(u64, bool, BlockSizes), CorruptRun> {
+) -> Result<(bool, BlockSizes), CorruptRun> {
     let view = RunView {
         dictionary,
         ..RunView::open(bytes)?
@@ -229,7 +217,7 @@ pub(super) fn validate(
         return Err(corrupt(0, RunCorruption::MissingDictionary));
     }
     let footer_at = bytes.len() - FOOTER_LEN;
-    let expected = u32::from_le_bytes(bytes[footer_at + 36..footer_at + 40].try_into().unwrap());
+    let expected = u32::from_le_bytes(bytes[footer_at + 28..footer_at + 32].try_into().unwrap());
     let mut crc = crc32fast::Hasher::new();
     crc.update(&view.dictionary_id.to_le_bytes());
     crc.update(&bytes[view.table_offset()..footer_at]);
@@ -244,9 +232,6 @@ pub(super) fn validate(
     let mut sizes = BlockSizes::default();
     let mut settled = Vec::with_capacity(view.table.len());
     let mut index_key = IndexKey::new();
-    // Equality with the next block's first key is legal only for a key
-    // spanning both blocks. Remember whether the separator was exact.
-    let mut exact_separator = false;
     let mut prefix_changes = prefix_filter.and_then(|(_, rule, _)| PrefixChanges::new(rule));
     for block in 0..view.table.len() {
         let frame = view.frame(block)?;
@@ -271,7 +256,6 @@ pub(super) fn validate(
         let payload_before = walk.payload_bytes;
         let mut min_key_mismatch = false;
         let mut filter_mismatch = false;
-        let mut last_hashed: Option<u64> = None;
         if let Some(changes) = &mut prefix_changes {
             changes.reset();
         }
@@ -284,18 +268,11 @@ pub(super) fn validate(
                     min_key_mismatch = key != view.min_key;
                 } else {
                     let order = index_key.cmp(key);
-                    separator_mismatch = order.is_gt() || (order.is_eq() && !exact_separator);
+                    separator_mismatch = order.is_ge();
                 }
             }
             if !filter_mismatch && let Some(filter) = filter {
-                let hash = crate::run::filter::hash(key);
-                if last_hashed != Some(hash) {
-                    if !filter.may_contain(hash) {
-                        filter_mismatch = true;
-                    } else {
-                        last_hashed = Some(hash);
-                    }
-                }
+                filter_mismatch = !filter.may_contain(crate::run::filter::hash(key));
             }
             if !filter_mismatch
                 && let Some((filter, _, levels)) = prefix_filter
@@ -331,7 +308,6 @@ pub(super) fn validate(
         });
         view.append_index_key(block, &mut index_key)?;
         let order = index_key.cmp(&walk.key);
-        exact_separator = order.is_eq();
         if separator_mismatch
             || order.is_lt()
             || (block + 1 == view.block_count() && !order.is_eq())
@@ -351,5 +327,5 @@ pub(super) fn validate(
     );
     sizes.payload_bytes = walk.payload_bytes;
     sizes.settled = SettledCounts::from_blocks(&settled);
-    Ok((walk.max_seq, walk.reclaimable, sizes))
+    Ok((walk.reclaimable, sizes))
 }

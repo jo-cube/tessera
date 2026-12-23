@@ -1,7 +1,6 @@
 //! Compact, immutable, sorted data blocks.
 //!
-//! A block stores versioned records ordered by user key ascending, then
-//! sequence number descending. [`BlockBuilder`] encodes records supplied in
+//! A block stores one record per key in strictly increasing key order. [`BlockBuilder`] encodes records supplied in
 //! that order. [`RecordWalk`] validates every record during run recovery.
 //!
 //! # Reading
@@ -18,15 +17,16 @@
 //!
 //! # Format
 //!
-//! Flags, record count, metadata length and suffix length form a 13-byte
-//! header. A common value tag follows when flagged. The restart directory,
+//! The layout byte, record count, metadata length and suffix length form
+//! a 13-byte header. Bit 0 selects restarts, bit 4 a series. An empty block
+//! has layout zero. A common value tag follows when flagged. The restart directory,
 //! record metadata, key suffixes and values follow in that order. When every
 //! record holds a value of the same width in `2..=64` bytes and the block has
 //! at least 4 records, the values section is flagged and stored as byte
 //! planes: byte 0 of every value, then byte 1, and so on; otherwise values
 //! are stored contiguously. Integers are canonical unsigned LEB128 or
 //! little-endian u32. Metadata stores shared/suffix lengths (one byte each
-//! when flagged), value tags unless common, and sequences unless all zero.
+//! when flagged), and value tags unless common.
 //! Tag 0 means a tombstone; other tags mean value length plus one. Restart
 //! records have shared=0. Each restart stores a suffix offset, a metadata
 //! offset unless metadata has a fixed two-byte stride, and a value offset
@@ -39,7 +39,7 @@
 //! common ending once. Removing one full width leaves one front for
 //! each remaining record, so no extra length is stored.
 //!
-//! A series block holds fixed-width, sequence-zero rows in consecutive
+//! A series block holds fixed-width rows in consecutive
 //! ranges. Its header is a flag byte, row count, key width and range count
 //! (three u32s), then one byte of value width. Each range starts with a
 //! u16 row ordinal and a full key. The last four key bytes advance as a
@@ -53,13 +53,11 @@ mod varint;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::cmp::Ordering;
-
 pub use builder::{BlockBuilder, BuildError};
 #[cfg(test)]
 pub(crate) use reader::opens as block_view_opens;
 pub(crate) use reader::{BlockLayout, Corruption, Head, LocatedValue, RecordWalk, ValueBuffer};
-pub use reader::{BlockPosition, BlockView, CorruptBlock, Record, Version};
+pub use reader::{BlockPosition, BlockView, CorruptBlock, Record};
 
 /// Number of records between restart points written by [`BlockBuilder`].
 pub const RESTART_INTERVAL: usize = 16;
@@ -84,7 +82,7 @@ const SERIES_VALUES: u8 = 32;
 pub(crate) const SHARED_SUFFIX: u8 = 64;
 /// Bound each reader's scratch for assembling one value.
 const MAX_SHARED_WIDTH: usize = 4096;
-const ZERO_SEQ: u8 = 1;
+const RESTARTS: u8 = 1;
 
 /// The low word of a fixed-width, big-endian counter.
 fn low_word(bytes: &[u8]) -> u32 {
@@ -112,7 +110,7 @@ pub(crate) fn plane_width(common_tag: Option<u64>, count: usize) -> Option<usize
 /// Any record within the key and value limits fits in an empty block, so
 /// [`BuildError::BlockFull`] always means "start a new block".
 const _: () =
-    assert!(MAX_KEY_LEN + MAX_VALUE_LEN + 4 * varint::MAX_LEN + HEADER_LEN + 12 <= MAX_BLOCK_LEN);
+    assert!(MAX_KEY_LEN + MAX_VALUE_LEN + 3 * varint::MAX_LEN + HEADER_LEN + 12 <= MAX_BLOCK_LEN);
 
 /// The payload of a record: either value bytes or a deletion marker.
 ///
@@ -123,12 +121,6 @@ pub enum Value<'a> {
     Bytes(&'a [u8]),
     /// The record marks its user key as deleted.
     Tombstone,
-}
-
-/// Compares internal keys: user key ascending, then sequence number
-/// descending. This is the single definition of block order.
-pub(crate) fn cmp_internal(a_key: &[u8], a_seq: u64, b_key: &[u8], b_seq: u64) -> Ordering {
-    a_key.cmp(b_key).then(b_seq.cmp(&a_seq))
 }
 
 pub(crate) fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {

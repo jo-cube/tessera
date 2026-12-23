@@ -19,8 +19,8 @@ const RETAINED_BOUND: usize = 64 << 20;
 /// of them take several blocks.
 const SMALL_BLOCK: usize = 512;
 
-fn rec(key: &[u8], seq: u64, value: Option<&[u8]>) -> Owned {
-    (key.to_vec(), seq, value.map(<[u8]>::to_vec))
+fn rec(key: &[u8], value: Option<&[u8]>) -> Owned {
+    (key.to_vec(), value.map(<[u8]>::to_vec))
 }
 
 fn rest(cursor: &mut RunCursor<'_>) -> Result<Vec<Owned>, CorruptRun> {
@@ -252,9 +252,9 @@ fn seeking_to_the_first_key_reuses_a_first_block_already_held() {
 fn a_shortened_separator_finishes_a_scan_even_in_a_gap() {
     for codec in CODECS {
         let records = [
-            rec(b"aa/0", 1, Some(b"a")),
-            rec(b"aa/1", 1, Some(b"b")),
-            rec(b"ac/0", 1, Some(b"c")),
+            rec(b"aa/0", Some(b"a")),
+            rec(b"aa/1", Some(b"b")),
+            rec(b"ac/0", Some(b"c")),
         ];
         let run = build(codec, &records, 1);
         assert_eq!(run.separator(1).unwrap(), b"ab");
@@ -280,17 +280,15 @@ fn a_shortened_separator_finishes_a_scan_even_in_a_gap() {
 }
 
 #[test]
-fn a_fence_equal_to_an_inclusive_end_can_have_more_versions() {
-    let records = [
-        rec(b"a", 2, Some(b"new")),
-        rec(b"a", 1, None),
-        rec(b"ab", 0, Some(b"extension")),
-    ];
+fn an_equal_separator_finishes_an_inclusive_range_but_can_extend_a_prefix() {
+    let records = [rec(b"a", Some(b"new")), rec(b"ab", Some(b"extension"))];
     let run = build(Codec::Zstd, &records, 1);
     let mut ws = ReadWorkspace::new();
     let mut c = run.cursor(&mut ws);
     c.seek_range(b"", Bound::Included(b"a")).unwrap();
-    assert_eq!(rest(&mut c).unwrap(), records[..2]);
+    assert_eq!(rest(&mut c).unwrap(), records[..1]);
+    assert_eq!(ws.blocks_loaded(), 1);
+    let mut c = run.cursor(&mut ws);
     c.seek_prefix(b"a").unwrap();
     assert_eq!(rest(&mut c).unwrap(), records);
 }

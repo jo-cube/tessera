@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::block::{
     BlockLayout, BlockPosition, BlockView, Head, LocatedValue, MAX_KEY_LEN, RESTART_INTERVAL,
-    Record, RecordWalk, Value, ValueBuffer, Version, common_prefix_len,
+    Record, RecordWalk, Value, ValueBuffer, common_prefix_len,
 };
 
 use super::cache::{BlockCache, CachedBlock, Probe, Residency};
@@ -74,7 +74,6 @@ pub struct Run {
     backing: Arc<RunBacking>,
     /// Exact inclusive keys visible through this view, if restricted.
     slice: Option<Box<(Vec<u8>, Vec<u8>)>>,
-    max_seq: u64,
     reclaimable: bool,
 }
 
@@ -215,7 +214,6 @@ impl Run {
         mut charge: crate::ledger::Charge,
         dictionary: Option<Arc<SharedDictionary>>,
         (filter, prefix_filter): (Option<KeyFilter>, Option<RunPrefixFilter>),
-        max_seq: u64,
         reclaimable: bool,
         sizes: BlockSizes,
     ) -> Self {
@@ -244,7 +242,6 @@ impl Run {
                 settled: sizes.settled,
             }),
             slice: None,
-            max_seq,
             reclaimable,
         };
         charge.resize(run.stored_len() + run.held_bytes());
@@ -290,12 +287,6 @@ impl Run {
     /// through a bottom fold would count the entire file again.
     pub(crate) fn reclaimable(&self) -> bool {
         self.reclaimable || self.slice.is_some()
-    }
-
-    /// Returns the largest sequence number of any record in the run, or 0
-    /// if it has none. No record in the run is newer.
-    pub fn max_seq(&self) -> u64 {
-        self.max_seq
     }
 
     /// Returns the bytes of the run's key filter, held beside the stored
@@ -369,7 +360,7 @@ impl Run {
             + size_of_val(&self.backing.cache_id)
     }
 
-    /// Returns the number of stored records, counting every version.
+    /// Returns the number of stored records.
     pub fn len(&self) -> usize {
         self.backing.layout.record_count
     }
@@ -456,7 +447,7 @@ impl Run {
             let mut cursor = view.cursor(workspace);
             cursor.seek(lo)?;
             cursor.fill_head()?;
-            let Some((first, _)) = cursor.head_key() else {
+            let Some(first) = cursor.head_key() else {
                 return Ok(None);
             };
             if hi.is_some_and(|hi| first >= hi) {
@@ -473,7 +464,7 @@ impl Run {
             let mut last = first.clone();
             loop {
                 cursor.fill_head()?;
-                let Some((key, _)) = cursor.head_key() else {
+                let Some(key) = cursor.head_key() else {
                     break;
                 };
                 if key >= hi {
@@ -497,7 +488,6 @@ impl Run {
         Self {
             backing: Arc::clone(&self.backing),
             slice: Some(Box::new((first, last))),
-            max_seq: self.max_seq,
             reclaimable: self.reclaimable,
         }
     }
@@ -521,7 +511,7 @@ impl Run {
         for edge in [&min, &max] {
             cursor.seek(edge)?;
             cursor.fill_head()?;
-            if cursor.head_key().is_none_or(|(key, _)| key != edge) {
+            if cursor.head_key().is_none_or(|key| key != edge) {
                 return Err(corrupt(0, RunCorruption::InvalidIndex));
             }
         }

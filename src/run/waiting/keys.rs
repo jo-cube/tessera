@@ -344,11 +344,9 @@ impl<'a> Cursor<'a> {
         if &*run.last < key {
             return Ok(None);
         }
-        // Start one group earlier on equality: a version chain may
-        // already have begun at the end of that group.
         let page = run
             .index
-            .partition_point(|r| run.head(r) < key)
+            .partition_point(|r| run.head(r) <= key)
             .saturating_sub(1);
         let mut c = Self::at(run, page * INTERVAL);
         c.key.adopt_spare(spare);

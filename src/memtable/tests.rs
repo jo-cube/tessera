@@ -5,9 +5,10 @@
 
 use std::collections::HashMap;
 
-use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Record, Value};
+use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Value};
 use crate::chunk::ChunkPool;
 use crate::ledger::Account;
+use crate::memtable::Record;
 use crate::memtable::credit::STEP;
 use crate::memtable::{
     ENTRY_OVERHEAD, FrozenMemtable, Key, MemoryUsage, Memtable, TableError, TableView, arena,

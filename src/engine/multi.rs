@@ -259,7 +259,7 @@ impl Workspace {
                     run.view()
                         .get_many(keys, &self.probes, &mut self.read, |i, found| {
                             if let Some(version) = found {
-                                self.hits[i].set(version.value, Source::Catalog, &mut self.values);
+                                self.hits[i].set(version, Source::Catalog, &mut self.values);
                                 self.unresolved -= 1;
                             }
                         })?;

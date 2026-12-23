@@ -8,7 +8,7 @@ use crate::block::{
 };
 use crate::test_support::Rng;
 
-pub(crate) type Owned = (Vec<u8>, u64, Option<Vec<u8>>);
+pub(crate) type Owned = (Vec<u8>, Option<Vec<u8>>);
 
 fn value_of(value: &Option<Vec<u8>>) -> Value<'_> {
     match value {
@@ -17,8 +17,8 @@ fn value_of(value: &Option<Vec<u8>>) -> Value<'_> {
     }
 }
 
-fn owned(key: &[u8], seq: u64, value: Option<&[u8]>) -> Owned {
-    (key.to_vec(), seq, value.map(<[u8]>::to_vec))
+fn owned(key: &[u8], value: Option<&[u8]>) -> Owned {
+    (key.to_vec(), value.map(<[u8]>::to_vec))
 }
 
 fn owned_record(record: Record<'_>) -> Owned {
@@ -26,14 +26,14 @@ fn owned_record(record: Record<'_>) -> Owned {
         Value::Bytes(bytes) => Some(bytes.to_vec()),
         Value::Tombstone => None,
     };
-    (record.key.to_vec(), record.seq, value)
+    (record.key.to_vec(), value)
 }
 
 /// The block `builder` makes of `records`: in the ordinary layout, or in the
 /// one it picks for compression, with or without a dictionary.
 fn seal(builder: &mut BlockBuilder, records: &[Owned], dictionary: Option<bool>) -> Vec<u8> {
-    for (key, seq, value) in records {
-        builder.append(key, *seq, value_of(value)).unwrap();
+    for (key, value) in records {
+        builder.append(key, value_of(value)).unwrap();
     }
     assert_eq!(builder.len(), records.len());
     let announced = builder.encoded_len();
@@ -96,7 +96,7 @@ fn assert_reads_are_safe(bytes: &[u8], probes: &[&[u8]]) {
     for probe in probes {
         let found = view.locate(probe);
         assert!(!valid || found.is_ok());
-        if let Ok(Some((_, located))) = found {
+        if let Ok(Some(located)) = found {
             view.value(located, &mut scratch);
         }
     }
@@ -104,12 +104,7 @@ fn assert_reads_are_safe(bytes: &[u8], probes: &[&[u8]]) {
     assert!(!valid || records.is_ok());
 }
 
-/// Records for one block over edge keys, in internal order, in one of the
-/// shapes that select the flags of the ordinary layout: every sequence 0 (one version per
-/// key), every value one width (including byte-plane width and record-count
-/// bounds), every key and shared prefix under 256 bytes, deletions mixed into
-/// fixed-width values, or mixed widths. Chains may span several restart
-/// intervals, and sequence numbers reach both ends of their range.
+/// Rising keys with mixed widths, fixed-width values or deletions.
 fn edge_block(rng: &mut Rng) -> Vec<Owned> {
     let max_len = [12, 96, 600, MAX_KEY_LEN][rng.below(4)];
     let count = match rng.below(5) {
@@ -121,7 +116,6 @@ fn edge_block(rng: &mut Rng) -> Vec<Owned> {
         keys.push(vec![0xff; MAX_KEY_LEN]);
         keys.dedup();
     }
-    let zero = rng.below(3) == 0;
     enum ValueShape {
         AllTombstones,
         Fixed(usize),
@@ -135,49 +129,31 @@ fn edge_block(rng: &mut Rng) -> Vec<Owned> {
         _ => ValueShape::Mixed,
     };
     let mut records = Vec::new();
-    let mut ordinal = 0usize;
-    for key in keys {
-        let versions = match (zero, rng.below(16)) {
-            (true, _) => 1,
-            (_, 0) => RESTART_INTERVAL * 2 + rng.below(RESTART_INTERVAL * 2),
-            (_, 1..5) => 2 + rng.below(3),
-            _ => 1,
-        };
-        let mut seqs = std::collections::BTreeSet::new();
-        while seqs.len() < versions {
-            seqs.insert(match (zero, rng.below(6)) {
-                (true, _) => 0,
-                (_, 0) => [0, 1, 1 << 63, u64::MAX][rng.below(4)],
-                _ => rng.next() >> rng.below(64),
-            });
-        }
-        for seq in seqs.into_iter().rev() {
-            let value = match shape {
-                ValueShape::AllTombstones => None,
-                ValueShape::Fixed(len) => Some(crate::test_support::edge_value(rng, ordinal, len)),
-                ValueShape::FixedWithDeletion(len) => {
-                    if rng.below(6) == 0 {
-                        None
-                    } else {
-                        Some(crate::test_support::edge_value(rng, ordinal, len))
-                    }
+    for (ordinal, key) in keys.into_iter().enumerate() {
+        let value = match shape {
+            ValueShape::AllTombstones => None,
+            ValueShape::Fixed(len) => Some(crate::test_support::edge_value(rng, ordinal, len)),
+            ValueShape::FixedWithDeletion(len) => {
+                if rng.below(6) == 0 {
+                    None
+                } else {
+                    Some(crate::test_support::edge_value(rng, ordinal, len))
                 }
-                ValueShape::Mixed => match rng.below(8) {
-                    0 => None,
-                    1 => Some(Vec::new()),
-                    2 => {
-                        let len = 300 + rng.below(3000);
-                        Some(crate::test_support::edge_value(rng, ordinal, len))
-                    }
-                    _ => {
-                        let len = rng.below(70);
-                        Some(crate::test_support::edge_value(rng, ordinal, len))
-                    }
-                },
-            };
-            ordinal += 1;
-            records.push((key.clone(), seq, value));
-        }
+            }
+            ValueShape::Mixed => match rng.below(8) {
+                0 => None,
+                1 => Some(Vec::new()),
+                2 => {
+                    let len = 300 + rng.below(3000);
+                    Some(crate::test_support::edge_value(rng, ordinal, len))
+                }
+                _ => {
+                    let len = rng.below(70);
+                    Some(crate::test_support::edge_value(rng, ordinal, len))
+                }
+            },
+        };
+        records.push((key, value));
     }
     records
 }
@@ -200,7 +176,6 @@ fn series_block(rng: &mut Rng) -> Vec<Owned> {
     let second = (!prefix.is_empty() && rng.below(3) == 0).then(|| rng.below(words.len()));
     let width = [4, 5, 8, 63, 64][rng.below(5)];
     let counting = rng.below(3) != 0;
-    let zero = rng.below(5) != 0;
     let odd = (rng.below(4) == 0).then(|| rng.below(words.len()));
     let rows = words.into_iter().enumerate().map(|(i, word)| {
         let mut key = prefix.clone();
@@ -215,7 +190,7 @@ fn series_block(rng: &mut Rng) -> Vec<Owned> {
         } else if odd == Some(i) {
             value[rng.below(width)] ^= 1;
         }
-        (key, if zero { 0 } else { 3 }, Some(value))
+        (key, Some(value))
     });
     rows.collect()
 }
@@ -230,27 +205,24 @@ fn shared_ending_block(rng: &mut Rng) -> Vec<Owned> {
     let count = 1 + rng.below(40);
     let max_len = [12, 600][rng.below(2)];
     let keys = crate::test_support::edge_keys(rng, count, max_len);
-    let zero = rng.below(2) == 0;
     let rows = keys.into_iter().enumerate().map(|(i, key)| {
         let mut value = ending.clone();
         value[rng.below(front)] ^= 1 + i as u8;
         value[front - 1] ^= i as u8;
-        (key, if zero { 0 } else { rng.next() }, Some(value))
+        (key, Some(value))
     });
     rows.collect()
 }
 
-/// The flags the ordinary layout calls for: sequences only if one is not
-/// zero, a common value tag if every record has one, one-byte key lengths if
+/// The flags the ordinary layout calls for: a common value tag if every record has one, one-byte key lengths if
 /// every shared prefix and suffix is under 256 bytes, and byte planes when at
 /// least 4 records all hold a value of one width in `2..=64`.
 fn expected_flags(records: &[Owned]) -> u8 {
-    let Some((_, _, first)) = records.first() else {
+    let Some((_, first)) = records.first() else {
         return 0;
     };
     let width = |value: &Option<Vec<u8>>| value.as_ref().map(Vec::len);
-    let zero = records.iter().all(|r| r.1 == 0);
-    let fixed = records.iter().all(|r| width(&r.2) == width(first));
+    let fixed = records.iter().all(|r| width(&r.1) == width(first));
     let planes = fixed && records.len() >= 4 && width(first).is_some_and(|w| (2..=64).contains(&w));
     let mut small = true;
     for (at, record) in records.iter().enumerate() {
@@ -260,7 +232,7 @@ fn expected_flags(records: &[Owned]) -> u8 {
         };
         small &= shared < 256 && record.0.len() - shared < 256;
     }
-    (u8::from(zero) * super::ZERO_SEQ)
+    super::RESTARTS
         | (u8::from(fixed) * super::FIXED_VALUE)
         | (u8::from(small) * super::U8_META)
         | (u8::from(planes) * super::BYTE_PLANES)
@@ -273,25 +245,24 @@ struct Reader {
     scratch: ValueBuffer,
 }
 
-/// Validated `bytes` iterate exactly `records`, and a lookup finds the newest
-/// version of every key and nothing near them; one position, reused in any
+/// Validated `bytes` iterate exactly `records`, and a lookup finds every key and nothing near them; one position, reused in any
 /// direction, seeks to the first record at or above every key and probe.
 fn assert_reads_like(bytes: &[u8], records: &[Owned], reader: &mut Reader, rng: &mut Rng) {
     let Reader { position, scratch } = reader;
     let view = checked(bytes).unwrap();
     assert_eq!(walk(view).as_deref(), Ok(records));
 
-    let mut newest = BTreeMap::new();
-    for (key, seq, value) in records.iter().rev() {
-        newest.insert(key.clone(), (*seq, value_of(value)));
+    let mut by_key = BTreeMap::new();
+    for (key, value) in records {
+        by_key.insert(key.clone(), value_of(value));
     }
-    let mut probes: Vec<Vec<u8>> = newest.keys().cloned().collect();
+    let mut probes: Vec<Vec<u8>> = by_key.keys().cloned().collect();
     let keys = probes.clone();
     probes.extend((0..100).map(|_| crate::test_support::near(rng, &keys)));
     for probe in &probes {
-        let expected = newest.get(probe).copied();
+        let expected = by_key.get(probe).copied();
         let found = view.locate(probe).unwrap();
-        let found = found.map(|(seq, located)| (seq, view.value(located, scratch)));
+        let found = found.map(|located| view.value(located, scratch));
         assert_eq!(found, expected, "{probe:02x?}");
 
         position.seek(view, probe).unwrap();
@@ -307,9 +278,8 @@ fn assert_reads_like(bytes: &[u8], records: &[Owned], reader: &mut Reader, rng: 
     }
 }
 
-/// Builds blocks over edge keys in every layout, with chains across restart
-/// intervals, tombstones, empty and large values and extreme sequence
-/// numbers. Each takes the flags its records call for, and packed for
+/// Builds blocks over edge keys in every layout, with multiple restart
+/// intervals, tombstones, empty and large values. Each takes the flags its records call for, and packed for
 /// compression it is never longer. Both forms read like the records. One
 /// builder and one reader serve every block, as they do in a run.
 fn blocks(seed: u64, cases: usize) {
@@ -339,7 +309,9 @@ fn blocks(seed: u64, cases: usize) {
             builder.trim_empty(64);
         }
     }
-    let valid = (0..16).filter(|f| f & super::BYTE_PLANES == 0 || f & super::FIXED_VALUE != 0);
+    let valid = std::iter::once(0)
+        .chain((1..16).step_by(2))
+        .filter(|f| f & super::BYTE_PLANES == 0 || f & super::FIXED_VALUE != 0);
     assert!(seen.iter().copied().eq(valid), "{seen:x?}");
     assert_eq!(packed.len(), 3, "{packed:x?}");
 }
@@ -358,13 +330,13 @@ fn long_blocks_read_like_their_records_in_every_layout() {
 fn counting_rows(words: impl IntoIterator<Item = u32>, step: u32) -> Vec<Owned> {
     let row = |i: u32| {
         let value = [&[1; 4][..], &i.wrapping_mul(step).to_be_bytes()].concat();
-        (i.to_be_bytes().to_vec(), 0, Some(value))
+        (i.to_be_bytes().to_vec(), Some(value))
     };
     words.into_iter().map(row).collect()
 }
 
 fn shared_ending_rows() -> Vec<Owned> {
-    let row = |i: u8| owned(&[i], 0, Some(&[&[i][..], &[9; 64]].concat()));
+    let row = |i: u8| owned(&[i], Some(&[&[i][..], &[9; 64]].concat()));
     (0..4).map(row).collect()
 }
 
@@ -378,21 +350,21 @@ fn each_layout_is_the_documented_bytes() {
         |numbers: &[u32]| -> Vec<u8> { numbers.iter().flat_map(|n| n.to_le_bytes()).collect() };
     assert_eq!(build(&[]), [0; super::HEADER_LEN]);
 
-    let versions = [
-        owned(b"apple", 9, Some(b"red")),
-        owned(b"apple", 7, None),
-        owned(b"apricot", 3, Some(b"")),
+    let records = [
+        owned(b"apple", Some(b"red")),
+        owned(b"apply", None),
+        owned(b"apricot", Some(b"")),
     ];
     let expected = [
-        &[super::U8_META][..],
-        &numbers(&[3, 12, 10, 0, 0, 0]),
-        &[0, 5, 4, 9, 5, 0, 0, 7, 2, 5, 1, 3],
-        b"applericotred",
+        &[super::U8_META | super::RESTARTS][..],
+        &numbers(&[3, 9, 11, 0, 0, 0]),
+        &[0, 5, 4, 4, 1, 0, 2, 5, 1],
+        b"appleyricotred",
     ];
-    assert_eq!(build(&versions), expected.concat());
+    assert_eq!(build(&records), expected.concat());
 
-    let planes: Vec<Owned> = (0..4).map(|i| owned(&[i], 0, Some(&[i, 5]))).collect();
-    let flags = super::U8_META | super::ZERO_SEQ | super::FIXED_VALUE | super::BYTE_PLANES;
+    let planes: Vec<Owned> = (0..4).map(|i| owned(&[i], Some(&[i, 5]))).collect();
+    let flags = super::U8_META | super::RESTARTS | super::FIXED_VALUE | super::BYTE_PLANES;
     let expected = [
         &[flags][..],
         &numbers(&[4, 8, 4]),
@@ -404,7 +376,7 @@ fn each_layout_is_the_documented_bytes() {
     ];
     assert_eq!(build(&planes), expected.concat());
 
-    let flags = super::U8_META | super::ZERO_SEQ | super::FIXED_VALUE | super::SHARED_SUFFIX;
+    let flags = super::U8_META | super::RESTARTS | super::FIXED_VALUE | super::SHARED_SUFFIX;
     let expected = [
         &[flags][..],
         &numbers(&[4, 8, 4]),
@@ -449,7 +421,7 @@ fn each_layout_is_the_documented_bytes() {
 #[test]
 fn repeated_text_is_shared_only_beside_a_dictionary() {
     let text: Vec<u8> = (0..64).collect();
-    let row = |i: u8| owned(&[i], 0, Some(&[&[i][..], &text].concat()));
+    let row = |i: u8| owned(&[i], Some(&[&[i][..], &text].concat()));
     let rows: Vec<Owned> = (0..4).map(row).collect();
     let mut builder = BlockBuilder::new();
     let flags = |bytes: Vec<u8>| bytes[0] & super::SHARED_SUFFIX;
@@ -462,13 +434,13 @@ fn truncation_and_bit_flips_never_panic_in_any_layout() {
     let general: Vec<Owned> = (0..40u32)
         .map(|i| {
             let value = (i % 3 != 0).then(|| vec![i as u8; (i % 5) as usize]);
-            let key = format!("key{:03}", i / 2).into_bytes();
-            (key, 100 - u64::from(i), value)
+            let key = format!("key{i:03}").into_bytes();
+            (key, value)
         })
         .collect();
     let blocks = [
         build(&general),
-        build(&fixed_records(24, 8, 0)),
+        build(&fixed_records(24, 8)),
         packed(&shared_ending_rows()),
         packed(&counting_rows((0..16).chain(300..316), 1)),
         packed(&counting_rows((0..16).chain(300..316), 3)),
@@ -509,6 +481,11 @@ fn damaged_series_are_rejected() {
         ("a first range past the first row", 14, &[1]),
         ("a second range at the first row", 20, &[0]),
         ("a third range past the last row", 26, &[255]),
+        (
+            "a key repeated at the next range",
+            22,
+            &271u32.to_be_bytes(),
+        ),
         ("a key that wraps inside its range", 16, &last),
         (
             "a value that wraps inside its range",
@@ -556,7 +533,7 @@ fn general(
     count: u32,
     directory: &[[u32; 3]],
 ) -> Vec<u8> {
-    let mut b = vec![0];
+    let mut b = vec![super::RESTARTS];
     for n in [count, metadata.len() as u32, suffixes.len() as u32] {
         b.extend_from_slice(&n.to_le_bytes());
     }
@@ -573,8 +550,8 @@ fn general(
 
 #[test]
 fn general_metadata_accepts_nonmaximal_prefixes() {
-    let bytes = general(&[0, 3, 2, 9, 1, 2, 1, 7], b"abcbd", b"v", 2, &[[0, 0, 0]]);
-    let records = [owned(b"abc", 9, Some(b"v")), owned(b"abd", 7, Some(b""))];
+    let bytes = general(&[0, 3, 2, 1, 2, 1], b"abcbd", b"v", 2, &[[0, 0, 0]]);
+    let records = [owned(b"abc", Some(b"v")), owned(b"abd", Some(b""))];
     assert_reads_like(&bytes, &records, &mut Reader::default(), &mut Rng(4));
 }
 
@@ -585,55 +562,54 @@ fn malformed_regions_metadata_and_restarts_are_rejected() {
     }
     let cases = [
         (
-            general(&[1, 1, 1, 1], b"a", b"", 1, &[[0, 0, 0]]),
+            general(&[1, 1, 1], b"a", b"", 1, &[[0, 0, 0]]),
             Corruption::InvalidRestarts,
         ),
         (
-            general(&[0, 1, 1, 5, 2, 0, 1, 1], b"a", b"", 2, &[[0, 0, 0]]),
+            general(&[0, 1, 1, 2, 0, 1], b"a", b"", 2, &[[0, 0, 0]]),
             Corruption::InvalidPrefix,
         ),
         (
-            general(&[0, 1, 1, 5, 0, 1, 1, 1], b"ba", b"", 2, &[[0, 0, 0]]),
+            general(&[0, 1, 1, 0, 1, 1], b"ba", b"", 2, &[[0, 0, 0]]),
             Corruption::OutOfOrder,
         ),
         (
-            general(&[0, 1, 1, 5, 1, 0, 1, 5], b"a", b"", 2, &[[0, 0, 0]]),
+            general(&[0, 1, 1, 1, 0, 1], b"a", b"", 2, &[[0, 0, 0]]),
             Corruption::DuplicateKey,
         ),
         (
-            general(&[0, 1, 1, 5, 1, 0, 1, 6], b"a", b"", 2, &[[0, 0, 0]]),
-            Corruption::OutOfOrder,
-        ),
-        (
-            general(&[0x80, 0, 1, 1, 1], b"a", b"", 1, &[[0, 0, 0]]),
+            general(&[0x80, 0, 1, 1], b"a", b"", 1, &[[0, 0, 0]]),
             Corruption::InvalidVarint,
         ),
         (
-            general(&[0, 9, 1, 1], b"a", b"", 1, &[[0, 0, 0]]),
+            general(&[0, 9, 1], b"a", b"", 1, &[[0, 0, 0]]),
             Corruption::Truncated,
         ),
         (
-            general(&[0, 1, 9, 1], b"a", b"v", 1, &[[0, 0, 0]]),
+            general(&[0, 1, 9], b"a", b"v", 1, &[[0, 0, 0]]),
             Corruption::Truncated,
         ),
         (
-            general(&[0, 1, 1, 1], b"a", b"", 1, &[[1, 0, 0]]),
+            general(&[0, 1, 1], b"a", b"", 1, &[[1, 0, 0]]),
             Corruption::InvalidRestarts,
         ),
         (
-            general(&[0, 1, 1, 1], b"a", b"extra", 1, &[[0, 0, 0]]),
+            general(&[0, 1, 1], b"a", b"extra", 1, &[[0, 0, 0]]),
             Corruption::InvalidRestarts,
         ),
     ];
+    let mut missing = build(&[owned(b"a", None)]);
+    missing[0] &= !super::RESTARTS;
+    assert_eq!(corruption(&missing), Corruption::InvalidRestarts);
     let mut flagged = vec![0; super::HEADER_LEN];
-    flagged[0] = super::ZERO_SEQ;
+    flagged[0] = super::RESTARTS;
     let flagged = (flagged, Corruption::InvalidRestarts);
     for (bytes, kind) in cases.into_iter().chain([flagged]) {
         assert_eq!(corruption(&bytes), kind);
         assert_reads_are_safe(&bytes, &[b"a", b"zzz"]);
     }
     let records: Vec<_> = (0..33u32)
-        .map(|i| owned(&i.to_be_bytes(), 0, Some(b"x")))
+        .map(|i| owned(&i.to_be_bytes(), Some(b"x")))
         .collect();
     let mut bytes = build(&records);
     bytes[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -660,26 +636,26 @@ fn arbitrary_headers_and_regions_never_panic() {
 
 #[test]
 fn record_errors_use_physical_metadata_offsets() {
-    let bytes = general(&[0, 1, 1, 5, 0, 1, 1, 1], b"ba", b"", 2, &[[0, 0, 0]]);
+    let bytes = general(&[0, 1, 1, 0, 1, 1], b"ba", b"", 2, &[[0, 0, 0]]);
     let error = checked(&bytes).unwrap_err();
     assert_eq!(error.kind, Corruption::OutOfOrder);
-    assert_eq!(error.offset, 13 + 12 + 4);
-    let bytes = general(&[0, 1, 1, 5, 2, 0, 1, 1], b"a", b"", 2, &[[0, 0, 0]]);
+    assert_eq!(error.offset, 13 + 12 + 3);
+    let bytes = general(&[0, 1, 1, 2, 0, 1], b"a", b"", 2, &[[0, 0, 0]]);
     let mut position = BlockPosition::new();
     let view = BlockView::open(&bytes).unwrap();
     position.next_record(view).unwrap().unwrap();
     let error = position.next_record(view).unwrap_err();
     assert_eq!(error.kind, Corruption::InvalidPrefix);
-    assert_eq!(error.offset, 13 + 12 + 4);
+    assert_eq!(error.offset, 13 + 12 + 3);
 }
 
-fn fixed_records(count: usize, width: usize, seq: u64) -> Vec<Owned> {
+fn fixed_records(count: usize, width: usize) -> Vec<Owned> {
     let mut rng = Rng(0x706c_616e ^ ((count as u64) << 16) ^ width as u64);
     (0..count)
         .map(|i| {
             let key = format!("k{i:04}").into_bytes();
             let val = crate::test_support::edge_value(&mut rng, i, width);
-            (key, seq, Some(val))
+            (key, Some(val))
         })
         .collect()
 }
@@ -693,7 +669,7 @@ fn byte_planes_apply_at_width_and_record_count_bounds() {
         (1, 4, false),
         (65, 4, false),
     ] {
-        let bytes = build(&fixed_records(count, width, 0));
+        let bytes = build(&fixed_records(count, width));
         assert_eq!(
             bytes[0] & super::BYTE_PLANES != 0,
             planes,
@@ -704,7 +680,7 @@ fn byte_planes_apply_at_width_and_record_count_bounds() {
 
 #[test]
 fn damaged_byte_planes_are_rejected() {
-    let records = fixed_records(6, 8, 0);
+    let records = fixed_records(6, 8);
     let valid = build(&records);
     assert_ne!(valid[0] & super::BYTE_PLANES, 0);
     assert_eq!(read(&valid), Ok(records));
@@ -753,7 +729,7 @@ fn damaged_byte_planes_are_rejected() {
     assert_reads_are_safe(&extra, &[b"k0000", b"k0005"]);
 
     // BYTE_PLANES set on fewer than MIN_PLANE_RECORDS records.
-    let mut too_few = build(&fixed_records(super::MIN_PLANE_RECORDS - 1, 8, 0));
+    let mut too_few = build(&fixed_records(super::MIN_PLANE_RECORDS - 1, 8));
     assert_eq!(too_few[0] & super::BYTE_PLANES, 0);
     too_few[0] |= super::BYTE_PLANES;
     assert_eq!(corruption(&too_few), Corruption::InvalidRestarts);
@@ -762,7 +738,7 @@ fn damaged_byte_planes_are_rejected() {
 
 #[test]
 fn a_point_probe_rejects_a_prefix_longer_than_the_previous_key() {
-    let bytes = general(&[0, 1, 1, 5, 2, 0, 1, 1], b"a", b"", 2, &[[0, 0, 0]]);
+    let bytes = general(&[0, 1, 1, 2, 0, 1], b"a", b"", 2, &[[0, 0, 0]]);
     let view = BlockView::open(&bytes).unwrap();
     let mut pos = BlockPosition::new();
     let expected = pos.seek(view, b"b").unwrap_err();

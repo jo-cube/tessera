@@ -29,8 +29,8 @@ use super::credit::Credit;
 use super::slots::Slots;
 #[cfg(feature = "diagnostics")]
 use super::work;
-use crate::block::Record;
 use crate::chunk::ChunkPool;
+use crate::memtable::Record;
 use crate::seqlock::SeqLock;
 
 /// The most entries in a leaf or children in a branch.

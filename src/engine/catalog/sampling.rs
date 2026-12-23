@@ -261,7 +261,7 @@ fn fill_block(
         let (key, deleted) = pos.head();
         if !deleted
             && pos.weight() <= 1 << 20
-            && block.append(key, 0, values.load(pos)?).is_err()
+            && block.append(key, values.load(pos)?).is_err()
             && !block.is_empty()
         {
             break;

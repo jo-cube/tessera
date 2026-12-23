@@ -331,10 +331,10 @@ impl<'d> Flush<'d> {
         let mut data = Vec::new();
         let mut ends = Vec::new();
         let mut slot = 0;
-        let mut prev: Option<(&[u8], u64)> = None;
+        let mut prev: Option<&[u8]> = None;
 
         while count > 0 {
-            let Record { key, seq, value } = ring[head].take().unwrap();
+            let Record { key, value, .. } = ring[head].take().unwrap();
             head = (head + 1) % AHEAD;
             if let Some(ahead_rec) = rows.next() {
                 if let Value::Bytes(ahead) = ahead_rec.value
@@ -350,14 +350,14 @@ impl<'d> Flush<'d> {
             }
 
             BlockBuilder::check_limits(key, value)?;
-            if let Some((k, s)) = prev {
-                match cmp_internal(k, s, key, seq) {
+            if let Some(k) = prev {
+                match k.cmp(key) {
                     std::cmp::Ordering::Less => (),
                     std::cmp::Ordering::Equal => return Err(BuildError::DuplicateKey.into()),
                     std::cmp::Ordering::Greater => return Err(BuildError::OutOfOrder.into()),
                 }
             }
-            prev = Some((key, seq));
+            prev = Some(key);
 
             if !keys.is_empty() && (keys.would_overflow(key) || sources.len() >= 65535) {
                 if slot > 0 {

@@ -32,11 +32,7 @@ fn recovery_requires_the_exact_dictionary_and_runs_share_it() {
     builder.set_dictionary(Some(&dictionary));
     for i in 0..2000u32 {
         builder
-            .add(
-                &i.to_be_bytes(),
-                0,
-                Value::Bytes(&vec![(i % 19) as u8; 700]),
-            )
+            .add(&i.to_be_bytes(), Value::Bytes(&vec![(i % 19) as u8; 700]))
             .unwrap();
     }
     let run = builder.finish();
@@ -110,7 +106,7 @@ fn blocks_of_vocabulary(len: usize) -> Vec<(usize, usize)> {
             value += &(seed >> 24).to_string();
         }
         let value = Value::Bytes(value.as_bytes());
-        builder.add(&i.to_be_bytes(), 0, value).unwrap();
+        builder.add(&i.to_be_bytes(), value).unwrap();
     }
     let run = builder.finish();
     let view = run.view();
@@ -152,12 +148,8 @@ fn a_hit_on_a_small_value_decodes_about_twice_the_target_besides_it() {
 fn build(codec: Codec, target: usize, count: u32, size: usize) -> Run {
     let mut b = RunBuilder::with_target_block_compressed(codec, target);
     for i in 0..count {
-        b.add(
-            &i.to_be_bytes(),
-            u64::from(i) + 1,
-            Value::Bytes(&vec![(i % 19) as u8; size]),
-        )
-        .unwrap();
+        b.add(&i.to_be_bytes(), Value::Bytes(&vec![(i % 19) as u8; size]))
+            .unwrap();
     }
     b.finish()
 }
@@ -169,8 +161,8 @@ fn adaptive_blocks_reach_but_do_not_exceed_the_raw_cap() {
         .collect();
     assert!(lengths.iter().all(|&n| n <= MAX_RAW_BLOCK_CAP));
     assert!(lengths.iter().any(|&n| n > MAX_RAW_BLOCK_CAP - 8192));
-    // A fixed-value singleton has a 31-byte split header, directory and key.
-    let exact = build(Codec::Zstd, MAX_BLOCK_SIZE, 2, MAX_RAW_BLOCK_CAP - 31);
+    // A fixed-value singleton has a 26-byte split header, directory and key.
+    let exact = build(Codec::Zstd, MAX_BLOCK_SIZE, 2, MAX_RAW_BLOCK_CAP - 26);
     assert_eq!(exact.block_count(), 2);
     for i in 0..2 {
         assert_eq!(
@@ -194,8 +186,7 @@ fn raw_cuts_count_encoded_prefixes_and_restart_keys() {
     let mut key = vec![b'x'; 60_000];
     for i in 0..128u32 {
         key[59_996..].copy_from_slice(&i.to_be_bytes());
-        b.add(&key, u64::from(i) + 1, Value::Bytes(&[7; 1024]))
-            .unwrap();
+        b.add(&key, Value::Bytes(&[7; 1024])).unwrap();
     }
     let run = b.finish();
     // A key larger than the raw cap must occupy a singleton block.
@@ -225,7 +216,7 @@ fn raw_literals_stay_raw_with_or_without_a_dictionary() {
             builder.set_dictionary(dictionary);
             for (i, value) in values.iter().enumerate() {
                 let key = (i as u32).to_be_bytes();
-                builder.add(&key, 0, Value::Bytes(value)).unwrap();
+                builder.add(&key, Value::Bytes(value)).unwrap();
             }
             super::literal_counts(&builder.finish())
         });
@@ -288,11 +279,11 @@ fn large_trained_dictionary_round_trips_small_and_oversized_blocks() {
         ];
         for (i, slice) in slices.iter().enumerate() {
             builder
-                .add(format!("k{i}").as_bytes(), 0, Value::Bytes(slice))
+                .add(format!("k{i}").as_bytes(), Value::Bytes(slice))
                 .unwrap();
         }
         let oversized = vec![b'x'; 512 << 10];
-        builder.add(b"k9", 0, Value::Bytes(&oversized)).unwrap();
+        builder.add(b"k9", Value::Bytes(&oversized)).unwrap();
         let run = builder.finish();
         if raw_literals {
             let counts = super::literal_counts(&run);
@@ -304,16 +295,16 @@ fn large_trained_dictionary_round_trips_small_and_oversized_blocks() {
                 .get(format!("k{i}").as_bytes(), &mut ws)
                 .unwrap()
                 .unwrap();
-            assert_eq!(found.value, Value::Bytes(slice));
+            assert_eq!(found, Value::Bytes(slice));
         }
         let found = run.get(b"k9", &mut ws).unwrap().unwrap();
-        assert_eq!(found.value, Value::Bytes(&oversized));
+        assert_eq!(found, Value::Bytes(&oversized));
 
         // Multi-record blocks above Zstd's default 16 KiB attach cutoff.
         let mut wide = RunBuilder::with_raw_block_target(encoding, 32 << 10);
         wide.set_dictionary(Some(&dict));
         for i in 0..400u32 {
-            wide.add(&i.to_be_bytes(), 0, Value::Bytes(&vocab[i as usize]))
+            wide.add(&i.to_be_bytes(), Value::Bytes(&vocab[i as usize]))
                 .unwrap();
         }
         let wide_run = wide.finish();
@@ -327,7 +318,7 @@ fn large_trained_dictionary_round_trips_small_and_oversized_blocks() {
         }
         for i in (0..400u32).step_by(11) {
             let found = wide_run.get(&i.to_be_bytes(), &mut ws).unwrap().unwrap();
-            assert_eq!(found.value, Value::Bytes(&vocab[i as usize]));
+            assert_eq!(found, Value::Bytes(&vocab[i as usize]));
         }
     }
 }
