@@ -2,7 +2,7 @@
 
 Use `tools/bench/run.sh` to build just the selected binaries. The synthetic
 suite uses macOS process counters. Operation-log replay also runs on Linux.
-Both default to Tessera. For a short run on macOS use
+Both default to Tessera. Run one benchmark at a time. For a short run on macOS use
 
 ```sh
 TESSERA_BENCH_SCALE=128 tools/bench/run.sh --dataset C --case load,reads,scan
@@ -26,7 +26,7 @@ for the regular suite.
 
 ## Real operation-log replay
 
-The default `replay` case runs Tessera using Rust, Python 3 and the `zstd`
+The `replay` case runs Tessera using Rust, Python 3 and the `zstd`
 CLI. The portable runner needs neither RocksDB nor a RAM disk. For example
 
 ```sh
@@ -61,8 +61,12 @@ timestamps wrap, and keys can advance across cycles independently. Since
 read-then-put uses the supplied value, the final oracle stays the same.
 Use single-cycle results for source-log replay and label repeated horizons
 separately when investigating whether run growth and memory flatten.
-`--oracle` builds a sequential reference before timing, then checks every
-written/deleted key and the total live-key count after draining.
+For Tessera, `--oracle` builds a sequential reference before timing, then checks every
+written/deleted key and the total live-key count after draining. RocksDB
+has no oracle. For each cell check `identity.json`, the options, then
+`settled_tidy` and compaction work before attributing a size difference
+to compression. Background publication can change file boundaries even
+with one writer.
 
 Plain sets `Options::partition_key` to `prefix:0`, which routes every key to
 one partition; partitioned uses `whole` unless `--rules` supplies a JSON object

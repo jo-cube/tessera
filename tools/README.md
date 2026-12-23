@@ -1,4 +1,22 @@
-# Diagnostics
+# Choosing a tool
+
+Start with the row that matches the decision. Use the [container
+runner](../docs/development.md#container-validation) for Rust examples,
+tests and counters. Run [benchmarks](bench/README.md) on an idle host.
+
+| Question | Tool | What to check |
+| --- | --- | --- |
+| How do I use the public API? | [Examples](../examples) | `basic` for recovery, `keyspaces` for atomic indexes, `hot_reads` for reader reuse, `materialized_view` for rebuilding a view, `stream_state` for offsets |
+| What work or memory changed? | [Counters](#diagnostics) | Stored bytes, encoded blocks and bytes per key, scan work and writer waits |
+| Which path is slow? | [Synthetic cases](bench/README.md#workloads-and-accounting) | `layers` for serving layers, `items` for group sizes, scaling for contention |
+| Does a recorded workload still give the right result? | [Replay](bench/README.md#real-operation-log-replay) with `--oracle` | Input identity, refusals, live keys and final values |
+| Is a difference repeatable? | [ab.py](bench/README.md#ab-comparisons) | Work first, then rates, ranges and a control |
+| Does a race recur? | [repeat](../docs/development.md#container-validation) | Same filters with and without CPU load |
+| What library lines did tests miss? | [coverage](../docs/development.md#container-validation) | Compare `uncovered.txt` across revisions |
+| What did a scheduling decision cost? | [Work counts](../docs/development.md#work-counts) | Catalog visits and simulated planner work |
+| Is the revision ready to ship? | [Validation](../docs/development.md#container-validation) and [release checks](../docs/releases.md#releasing) | Toolchains, tests, platforms, archive and release metadata |
+
+## Diagnostics
 
 Use the [container runner](../docs/development.md#container-validation).
 For a small run with a second sample after advancing fold deadlines, use
@@ -38,6 +56,8 @@ members) run only when named, as does `B-limit`: `B` under a tight
 live data still fits; its `limit` row reports the limit, `memory_used` at the
 end and the writers' memory wait.
 
+`--tree` runs alone and counts node visits, comparisons and arena reads
+during loads, lookups, overwrites and item prefix scans.
 `--read-shapes` measures point gets with 0%, 50% and 100% misses (filter
 probes, false positives, decoded bytes per miss and per-stripe block decodes),
 absent-prefix scans, and short scans of 1, 5 and 10 records with per-stripe
@@ -58,10 +78,7 @@ keyspace `i % N`, and checks every read in its keyspace; the probe rows,
 `--read-shapes`, and `--worst` need one keyspace.
 
 The hidden `diagnostics` feature provides the counters. It is not part of the
-stable API. The programs in [`examples/`](../examples) demonstrate the public
-API: `basic`, `keyspaces`, `hot_reads`, `materialized_view` and `stream_state`.
-
-The macOS [comparison harness](bench/README.md) measures Tessera and RocksDB.
+stable API.
 
 On Linux, add `--features diagnostics,tools-memory` to count current and peak
 Rust allocation bytes and sample `/proc/self/status` plus engine memory
