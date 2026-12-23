@@ -131,23 +131,39 @@ when done if nothing else is using it.
 
 ## Tests
 
-Each test documents one behaviour. The [repository map](../AGENTS.md#where-things-live) distinguishes library modules and integration targets.
+The names of a layer's tests list what it promises. Its model then checks all
+of that together on random input:
+
+| Layer | Model |
+| --- | --- |
+| Blocks | `src/block/tests.rs` |
+| Memtable | `src/memtable/tests.rs` |
+| Packed runs | `src/run/tests/model.rs` |
+| Catalog and waiting files | `src/engine/catalog/tests/pictures.rs` |
+| Planner | `src/engine/planner/tests.rs` |
+| Write queue | `src/engine/write_queue/tests.rs` |
+| Memory limit | `tests/memory.rs` |
+| Damaged checkpoints | `src/engine/checkpoint/robustness.rs` |
+| A whole store, with crashes and panics | `tests/model.rs` |
 
 1. A test is named for the behaviour it proves, in the present tense, never
    for a bug, a fix or a mechanism.
-2. Files follow contract areas. Public behaviour is tested through the
-   public API in `tests/`.
-3. Each layer has one model whose generator reaches the edge shapes: the
-   empty key, runs of `0xff`, long shared prefixes, oversized records.
-4. Point cases stay only as a few worked examples of a behaviour. Extend a
-   test before adding a near-duplicate.
-5. An internal test needs a documented invariant, a documented work bound,
-   or a state the API cannot reach.
-6. A bug is caught first by making the model or the behaviour's test fail
-   on it; a test of its own is added only if neither can.
-7. Mechanism tests (locks, queues, tickets, heuristics) leave with their
-   mechanism; work is asserted as bounds.
-8. A default test takes about a second. Heavier work is a seeded model with
+2. Public behaviour is tested through the public API in `tests/`. An internal
+   test needs a documented invariant, a documented work bound or a state the
+   API cannot reach.
+3. A model draws the edge shapes (`edge_keys`, oversized records), and fails
+   if its default run misses a state it is there to reach.
+4. Point cases are a few worked examples of a behaviour. Extend a test before
+   adding a near-duplicate.
+5. A bug is caught first by making the model or the behaviour's test fail on
+   it. A test of its own is added only if neither can.
+6. Tests of a mechanism leave with it. Work is asserted as a bound.
+7. A concurrency test stops a thread at a point of `src/engine/hooks.rs` and
+   waits for the event it is about. A timeout only ends a hang, and only a
+   test about time may sleep.
+8. What only tests call stands in a test module. Library files keep the
+   points where a test steps in.
+9. A default test takes about a second. Heavier work is a seeded model with
    a `long_` variant, which `just long` runs.
 
 ## Checking for regressions
