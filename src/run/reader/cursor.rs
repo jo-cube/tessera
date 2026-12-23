@@ -65,10 +65,8 @@ impl ReadWorkspace {
 ///
 /// This is a lending cursor rather than an [`Iterator`]: each [`Record`]
 /// borrows the key rebuilt in the cursor's single reusable buffer, and its
-/// value from the run or the workspace. Each compressed block is decoded once.
-/// Because the cursor holds the workspace exclusively, its decoded block
-/// cannot be replaced between steps; a concurrent lookup uses a second
-/// workspace.
+/// value from the run or the workspace. The cursor holds the current block
+/// between steps. A keys-only decode can be upgraded once for a live value.
 ///
 /// [`seek`](Self::seek) and [`seek_prefix`](Self::seek_prefix) reposition a
 /// cursor any number of times, forward or backward. All stored versions and

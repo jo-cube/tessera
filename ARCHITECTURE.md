@@ -58,7 +58,18 @@ too large for four records to fit that limit normally use four fifths of
 the stored target. The builder will use the rest to fit four average
 records if it can. Series and small values of one length that share an
 ending gain from length and use the stored target alone.
-The index uses shortened separators and periodic full keys.
+The index uses shortened separators and periodic full keys. A point
+lookup searches the first block whose separator reaches the key. Only
+that block can hold the newest version. Within it, point and scan seeks
+compare suffixes from a restart. A scan rebuilds the first matching key
+using the prefix it shares with the seek target.
+
+A scan can skip individual end checks when the separator stays in
+bounds. Once the separator passes the end, only the current block
+can still contain matches. At an inclusive end, equality leaves room
+for older versions in later blocks. A separator inside a prefix can
+also leave the next block undecided.
+
 Checksummed frames can split off the keys so a merge can compare candidates
 before decoding the winning value. If the final Zstandard block holds
 raw values, reads borrow them after the checksum and length checks.
@@ -333,9 +344,10 @@ retry nor a directory version retry has a fixed limit.
 
 Point and batch reads take the newest table match, including a deletion.
 For remaining keys a latest reader can consult the record cache. A batch
-visits each distinct key once in sorted order and decodes each candidate
-packed block once per file. The point path keeps its two decoded blocks
-between calls. Both copy results into reader buffers before releasing pins.
+visits distinct keys in sorted order and groups probes by packed block.
+If a keys-only search finds a live value, the batch reuses its offset
+after decoding the full block. Both read paths copy results into reader
+buffers before releasing pins.
 
 A non-bottom gather counts the raw bytes of retained deletion markers.
 It samples one row in 1,024, including deletes, to estimate the size of
@@ -349,7 +361,8 @@ Oversized outputs split between distinct keys within the same claim.
 Each keyspace has one immutable picture of rows below
 the tables. Each row is a sequence of disjoint files indexed by shared B+
 pages. A scan compares waiting and packed heap heads
-before requesting the winner's value. Waiting files and packed runs build
+before requesting the winner's value. Packed heads can skip assembly
+of byte planes and shared endings even in a fully decoded block. Waiting files and packed runs build
 the [keyspace prefix filter](docs/options.md#keyspaceoptionsprefix_filter)
 as keys pass the encoder, including deletions. A matching rule may reject
 the first file reaching the lower bound. For a waiting file the reader

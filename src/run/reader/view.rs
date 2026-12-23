@@ -104,7 +104,7 @@ impl<'a> RunView<'a> {
         let start = low.saturating_sub(1) * RESTART_INTERVAL;
         let end = (low * RESTART_INTERVAL).min(self.table.len());
         // Track the common prefix length with `target` while keys stay below
-        // it, just as `BlockView::get` does: any entry sharing more bytes than
+        // it, just as in `BlockView::lower_bound`. Any entry sharing more bytes than
         // `matched` keeps the earlier byte that was already below `target`.
         let mut prev_len = 0usize;
         let mut matched = 0usize;

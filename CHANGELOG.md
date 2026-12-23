@@ -15,6 +15,11 @@ to the right level, even during a split.
 After a pure bulk load, reads skip empty tables. Short scans avoid
 unnecessary prefix checks and multi-gets use the reader's private lock.
 
+Short scans can now stop before the next packed block when the index
+proves it is out of range. The block cache uses all its space for
+remembering first requests. Read diagnostics count only bytes covered
+by the checksum and distinguish shared cache hits from local reuse.
+
 A snapshot taken during a keyspace drop no longer keeps files it cannot
 read. Returning a snapshot reader to the pool releases oversized point
 result buffers.

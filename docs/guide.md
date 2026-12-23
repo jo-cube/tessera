@@ -379,12 +379,13 @@ between every reader thread of an engine, for `Reader::get`, `Keyspace::get`
 and snapshot gets. It covers packed blocks. Multi-gets and waiting value
 pages bypass this cache.
 
-- **Lookup:** a get whose block is not one of its thread's last two decoded
-  blocks looks it up here before decompressing. A hit borrows the cached block
-  without copying it; decompression never runs under a cache lock. A block
-  enters on its second request, so one-off reads and cold sweeps do not
-  displace hot blocks, and CLOCK eviction keeps blocks that were hit since the
-  hand last passed.
+- **Lookup.** Even with this cache disabled, a reader can reuse two
+  decoded blocks across gets. One slot serves the bottom row and the
+  other serves newer rows. On a local miss the reader checks the shared
+  cache if enabled. A shared hit lends the block without copying it.
+  Decompression runs outside the cache lock. A second shared request
+  can admit the block if its first request is still remembered. CLOCK
+  eviction gives recently used blocks another turn.
 - **Freshness:** a block never changes, so nothing is invalidated: flushes and
   compactions leave cached blocks of unchanged runs in place. Blocks of runs
   whose backing is finally dropped are removed on the next cache admission

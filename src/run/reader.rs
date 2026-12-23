@@ -67,14 +67,18 @@ use recover::validate;
 /// memory is a detectable event and not a programming error. The storage must
 /// keep returning the same bytes from `as_ref`.
 ///
-/// A run is immutable and has no interior mutability, so it can be shared
-/// between threads whenever its storage can. Each thread needs its own
-/// [`ReadWorkspace`].
+/// The catalog keeps this handle for a whole packed file or a slice.
+/// All slices share the same bytes, filter, index and checkpoint identity.
+/// Each reader supplies its own workspace.
 ///
-/// A run its builder made also carries a Bloom filter over its user keys,
-/// kept in memory beside the bytes and not part of them, so that a lookup of
-/// a key the run does not hold usually decodes nothing. Runs without a filter
-/// use their key bounds and sparse index directly.
+/// - Select by `key_range`, then `filter_matches` or `excludes_prefix`.
+/// - Borrow a `view` for point and batch probes or start a `cursor` for scans.
+/// - Use `separator` and `raw_through` for weighted cuts, `sample_weight` and
+///   `sample_block` for training. A separator need not be a record key.
+/// - Cut with `bounded` or use `within` for known endpoints. Counts and sizes
+///   describe the physical file even when the visible interval is smaller.
+/// - Save `chunks`, dictionary and filter data once per backing, plus `slice`
+///   per handle. After recovery, `restore_slice` checks both endpoints.
 #[derive(Clone, Debug)]
 pub struct Run<B> {
     backing: Arc<RunBacking<B>>,

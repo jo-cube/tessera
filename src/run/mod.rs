@@ -6,10 +6,10 @@
 //!
 //! # Reading and ownership
 //!
-//! Every read takes a [`ReadWorkspace`], which owns the decompression buffer.
-//! Returned values borrow from the run for uncompressed blocks and from the
-//! workspace otherwise, under one signature. The borrow checker therefore
-//! rejects a second read through the workspace while a result is alive.
+//! Scans and batches use one [`ReadWorkspace`] per active input. Point reads
+//! use a [`LookupWorkspace`] with two slots shared across inputs. Each value
+//! borrows immutable bytes or reader scratch until the next read. A value
+//! stored in planes or with a shared suffix needs assembly even in a raw block.
 //!
 //! # Trust
 //!
@@ -34,8 +34,10 @@
 //!   of a validated compressed run is a reportable event, so reads on [`Run`]
 //!   are fallible too.
 //!
-//! A point lookup binary searches restart keys, scans at most sixteen index
-//! entries and then decodes one frame.
+//! A point lookup binary searches restart keys and scans at most one
+//! restart interval for the first separator at or above the key. Only that
+//! frame can decide the key. A split frame may be decoded first for keys
+//! and then in full on a live hit.
 //!
 //! # Format
 //!
