@@ -115,17 +115,7 @@ fn publication_copies_only_paths_at_both_scales() {
         let mut c = Catalog::new(&pool, 1);
         let mut f = Flush::new(Codec::None, None);
         let files = (0..n)
-            .map(|i| {
-                f.flush(
-                    &pool,
-                    std::iter::once(Record {
-                        key: &i.to_be_bytes(),
-                        seq: 0,
-                        value: Value::Tombstone,
-                    }),
-                )
-                .unwrap()
-            })
+            .map(|i| f.file(&pool, [(&i.to_be_bytes()[..], Value::Tombstone)]))
             .collect();
         let batch = Batch::waiting(&pool, files);
         let before = page_count();

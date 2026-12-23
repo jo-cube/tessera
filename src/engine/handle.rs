@@ -947,17 +947,6 @@ impl Engine {
     pub(crate) fn ks(&self) -> Keyspace {
         self.test_keyspace()
     }
-
-    /// The test keyspace's latest value of `key` and its sequence number.
-    pub(crate) fn get_seq(&self, key: &[u8]) -> Option<(u64, Vec<u8>)> {
-        let mut logical = LogicalWorkspace::default();
-        let id = self.ks().id();
-        self.core
-            .snapshot()
-            .get(id, key, &mut logical)
-            .unwrap()
-            .map(|found| (found.seq, found.value.to_vec()))
-    }
 }
 
 /// Writes that return their sequence numbers, for the crate's own tests.

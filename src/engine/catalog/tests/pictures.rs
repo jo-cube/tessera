@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::PrefixFilter;
+use crate::block::MAX_KEY_LEN;
 use crate::ledger::Ledger;
 use crate::run::{
     BlockCache, CorruptRun, Encoding, MAX_BLOCK_SIZE, SharedDictionary, raw_block_cap,
@@ -114,6 +115,7 @@ struct Case<'a> {
     next: Id,
     pieces: Vec<Piece>,
     finished: BTreeSet<Kind>,
+    pinned: Option<(Arc<Picture>, Map)>,
     /// The key range of the damaged file, once there is one.
     damaged: Option<(Vec<u8>, Vec<u8>)>,
     failures: usize,
@@ -135,7 +137,7 @@ impl Case<'_> {
             18..30 => 1 + rng.below(4),
             30..58 => 5 + rng.below(60),
             58..62 => 1000 + rng.below(9000),
-            62 => (32 << 10) - 5 + rng.below(8),
+            62 => [32 << 10, 64 << 10][rng.below(2)] - 5 + rng.below(8),
             _ => 40_000 + rng.below(80_000),
         };
         Some(if rng.below(3) == 0 {
@@ -176,7 +178,7 @@ impl Case<'_> {
             } else {
                 let mut builder = self.policy.builder(self.pool, bottom);
                 for r in records {
-                    builder.add_catalog(r.key, 1, r.value).unwrap();
+                    builder.add_catalog(r.key, r.value).unwrap();
                 }
                 files.push(Data::Packed(builder.finish()));
             }
@@ -253,9 +255,24 @@ impl Case<'_> {
         }
     }
 
+    /// Reads the current picture, and the one pinned some steps ago.
+    fn check(&mut self, buffers: &mut Buffers, cache: Option<&BlockCache>, context: &str) {
+        self.read(buffers, cache, context);
+        if let Some((picture, map)) = self.pinned.take() {
+            let now = std::mem::replace(&mut self.catalog.current, picture);
+            let map = std::mem::replace(&mut self.map, map);
+            self.read(buffers, cache, &format!("{context} pinned"));
+            let picture = std::mem::replace(&mut self.catalog.current, now);
+            self.pinned = Some((picture, std::mem::replace(&mut self.map, map)));
+        }
+        if self.rng.below(6) == 0 {
+            self.pinned = Some((self.catalog.pin(), self.map.clone()));
+        }
+    }
+
     /// Looks up every key and probes near them, and scans from anywhere,
     /// leaving some scans partway and some values unread.
-    fn check(&mut self, buffers: &mut Buffers, cache: Option<&BlockCache>, context: &str) {
+    fn read(&mut self, buffers: &mut Buffers, cache: Option<&BlockCache>, context: &str) {
         let picture = self.catalog.pin();
         let Buffers {
             point, merge, scan, ..
@@ -314,7 +331,7 @@ impl Case<'_> {
                         assert!(cursor.head().is_none());
                         break;
                     }
-                    let (key, _, delete) = cursor.head().unwrap();
+                    let (key, delete) = cursor.head().unwrap();
                     if delete {
                         assert_eq!(map.get(key), Some(&None), "{context} {key:02x?}");
                         continue;
@@ -362,9 +379,13 @@ fn pictures(seed: u64, cases: usize) {
         let cache = (rng.below(2) == 0)
             .then(|| BlockCache::new(1 << 20, raw_block_cap(MAX_BLOCK_SIZE), pool.ledger()));
         let (count, longest) = (2 + rng.below(120), [12, 96, 600][rng.below(3)]);
+        let mut keys = edge_keys(&mut rng, count, longest);
+        if rng.below(4) == 0 {
+            keys.push(vec![0xff; MAX_KEY_LEN]);
+        }
         let damage = rng.below(4) == 0;
         let mut case = Case {
-            keys: edge_keys(&mut rng, count, longest),
+            keys,
             policy: Policy::new(&mut rng, &dictionary, rule),
             rng,
             pool: &pool,
@@ -373,6 +394,7 @@ fn pictures(seed: u64, cases: usize) {
             next: 0,
             pieces: Vec::new(),
             finished: BTreeSet::new(),
+            pinned: None,
             damaged: None,
             failures: 0,
         };
@@ -398,6 +420,9 @@ fn pictures(seed: u64, cases: usize) {
         }
         finished.append(&mut case.finished);
         failures += case.failures;
+        drop((case, cache));
+        buffers.work = Scratch::default();
+        assert_eq!(pool.ledger().used(), 0, "case {number}");
     }
     assert_eq!(
         finished,
@@ -443,7 +468,7 @@ fn a_scan_decodes_no_value_of_a_replaced_update() {
         let mut builder = policy.builder(&pool, id == 1);
         for i in keys {
             builder
-                .add_catalog(&i.to_be_bytes(), id, Value::Bytes(&value(i, id)))
+                .add_catalog(&i.to_be_bytes(), Value::Bytes(&value(i, id)))
                 .unwrap();
         }
         let run = builder.finish();

@@ -258,7 +258,7 @@ fn fill_block(
     let mut visited = 0;
     let mut more = true;
     while more && (block.is_empty() || block.encoded_len() < target) {
-        let (key, _, deleted) = pos.head();
+        let (key, deleted) = pos.head();
         if !deleted
             && pos.weight() <= 1 << 20
             && block.append(key, 0, values.load(pos)?).is_err()

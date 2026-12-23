@@ -61,16 +61,9 @@ impl Load {
                     (key.to_be_bytes(), value)
                 })
                 .collect();
-            Flush::new(Codec::None, None)
-                .flush(
-                    &self.pool,
-                    rows.iter().map(|(key, value)| Record {
-                        key,
-                        seq: 0,
-                        value: Value::Bytes(&value[..100]),
-                    }),
-                )
-                .unwrap()
+            let rows = rows.iter();
+            let rows = rows.map(|(key, value)| (&key[..], Value::Bytes(&value[..100])));
+            Flush::new(Codec::None, None).file(&self.pool, rows)
         });
         let files = files.collect();
         let batch = Batch::waiting(&self.pool, files);

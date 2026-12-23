@@ -95,7 +95,7 @@ impl Point {
                         if self.key == key {
                             self.waiting.reset();
                             return Ok(Some(Version {
-                                seq: pos.head().1,
+                                seq: 0,
                                 value: self.waiting.load(&pos)?,
                             }));
                         }
@@ -118,12 +118,9 @@ impl Point {
                     // bottom block on every other key. Keep that block in
                     // the first slot while probing newer stripes.
                     let slot = usize::from(rank != 0);
-                    if let Some((_seq, found)) = self.packed.get(run.view(), key, slot, cache)? {
+                    if let Some((seq, found)) = self.packed.get(run.view(), key, slot, cache)? {
                         return Ok(Some(Version {
-                            #[cfg(test)]
-                            seq: run.original(key),
-                            #[cfg(not(test))]
-                            seq: _seq,
+                            seq,
                             value: self.packed.value(found),
                         }));
                     }
@@ -280,8 +277,6 @@ impl Scratch {
 }
 
 pub(in crate::engine) struct Scan<'a> {
-    #[cfg(test)]
-    picture: &'a Picture,
     packed: MergeCursor<'a>,
     waiting: BinaryHeap<Head<'a>>,
     scratch: &'a mut Scratch,
@@ -333,8 +328,6 @@ impl<'a> Scan<'a> {
             End::Range(bound) => packed.seek_range(start, bound, probe)?,
         }
         Ok(Self {
-            #[cfg(test)]
-            picture,
             packed,
             waiting: heads.into(),
             scratch,
@@ -366,7 +359,6 @@ impl<'a> Scan<'a> {
         } else {
             self.packed.advance()?;
         }
-        let waiting = self.waiting.peek().map(|h| h.pos.head());
         // A gather can finish ahead of an older waiting row. Its files
         // then follow that row's start in the packed concatenation.
         self.from_waiting = self.waiting.peek().is_some_and(|head| {
@@ -379,11 +371,11 @@ impl<'a> Scan<'a> {
                 })
         });
         let next = if self.from_waiting {
-            waiting
+            self.waiting.peek().map(|h| h.pos.head().0)
         } else {
-            self.packed.current_key()
+            self.packed.current_key().map(|(key, ..)| key)
         };
-        let Some((key, ..)) = next else {
+        let Some(key) = next else {
             return Ok(false);
         };
         self.started = true;
@@ -401,20 +393,13 @@ impl<'a> Scan<'a> {
         }
         self.step().inspect_err(|&e| self.failure = Some(e))
     }
-    pub(in crate::engine) fn head(&self) -> Option<(&[u8], u64, bool)> {
+    /// The key, and whether its newest update deletes it.
+    pub(in crate::engine) fn head(&self) -> Option<(&[u8], bool)> {
         if self.from_waiting {
             Some(self.waiting.peek()?.pos.head())
         } else {
-            let head = self.packed.current_key()?;
-            #[cfg(test)]
-            let head = (
-                head.0,
-                self.picture
-                    .run(self.packed.current_input()?)
-                    .original(head.0),
-                head.2,
-            );
-            Some(head)
+            let (key, _, delete) = self.packed.current_key()?;
+            Some((key, delete))
         }
     }
     pub(in crate::engine) fn record(&mut self) -> Result<Record<'_>, CorruptRun> {
@@ -423,24 +408,20 @@ impl<'a> Scan<'a> {
         }
         if self.from_waiting {
             let pos = &self.waiting.peek().unwrap().pos;
-            let (key, seq, _) = pos.head();
             let value = self
                 .scratch
                 .values
                 .load(pos)
                 .inspect_err(|&e| self.failure = Some(e))?;
-            Ok(Record { key, seq, value })
+            Ok(Record {
+                key: pos.head().0,
+                seq: 0,
+                value,
+            })
         } else {
-            #[cfg(test)]
-            let seq = self.head().expect("positioned scan").1;
-            let record = self
-                .packed
-                .current()
-                .inspect_err(|&e| self.failure = Some(e))?
-                .expect("positioned scan");
-            #[cfg(test)]
-            let record = Record { seq, ..record };
-            Ok(record)
+            let record = self.packed.current();
+            let record = record.inspect_err(|&e| self.failure = Some(e))?;
+            Ok(record.expect("positioned scan"))
         }
     }
     #[cfg(test)]

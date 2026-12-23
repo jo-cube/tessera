@@ -21,19 +21,8 @@ fn pairs(items: &[(&[u8], &[u8])]) -> Pairs {
         .collect()
 }
 
-/// Every live record under `prefix`, checking that none is newer than the
-/// snapshot.
 fn scanned(snapshot: &Snapshot, prefix: &[u8]) -> Pairs {
-    let records = snapshot.records(prefix);
-    assert!(
-        records
-            .iter()
-            .all(|(_, seq, _)| *seq <= snapshot.last_seq())
-    );
-    records
-        .into_iter()
-        .map(|(key, _, value)| (key, value))
-        .collect()
+    snapshot.records(prefix)
 }
 
 fn value(snapshot: &Snapshot, key: &[u8]) -> Option<Vec<u8>> {

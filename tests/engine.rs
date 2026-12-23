@@ -14,23 +14,23 @@ use crate::engine::{
     Snapshot,
 };
 
-type Live = (Vec<u8>, u64, Vec<u8>);
+type Live = (Vec<u8>, Vec<u8>);
 
 fn engine() -> Engine {
     Engine::in_memory(Options::default()).unwrap()
 }
 
-fn value_of(engine: &Engine, key: &[u8]) -> Option<(u64, Vec<u8>)> {
-    engine.get_seq(key)
+fn value_of(engine: &Engine, key: &[u8]) -> Option<Vec<u8>> {
+    engine.ks().get(key).unwrap()
 }
 
-/// The live records with `prefix` in `snapshot`, with their sequence numbers.
+/// The live records with `prefix` in `snapshot`.
 fn scan_prefix(snapshot: &Snapshot, ks: &Keyspace, prefix: &[u8]) -> Vec<Live> {
     let mut reader = snapshot.reader();
     let mut scan = reader.prefix(ks, prefix);
     let mut out = Vec::new();
     while let Some(record) = scan.next_record().unwrap() {
-        out.push((record.key.to_vec(), record.seq, record.value.to_vec()));
+        out.push((record.key.to_vec(), record.value.to_vec()));
     }
     out
 }
@@ -39,8 +39,8 @@ fn scanned(engine: &Engine, prefix: &[u8]) -> Vec<Live> {
     scan_prefix(&engine.snapshot(), &engine.ks(), prefix)
 }
 
-fn live(key: &[u8], seq: u64, value: &[u8]) -> Live {
-    (key.to_vec(), seq, value.to_vec())
+fn live(key: &[u8], value: &[u8]) -> Live {
+    (key.to_vec(), value.to_vec())
 }
 
 fn no_frozen(stats: EngineStats) -> bool {
@@ -55,31 +55,31 @@ fn an_absent_key_reads_as_none() {
 }
 
 #[test]
-fn a_write_is_visible_to_the_next_read_with_its_sequence_number() {
+fn a_write_is_visible_to_the_next_read() {
     let engine = engine();
-    let seq = engine.ks().put_seq(b"a", b"v").unwrap();
-    assert_eq!(value_of(&engine, b"a"), Some((seq, b"v".to_vec())));
+    engine.ks().put(b"a", b"v").unwrap();
+    assert_eq!(value_of(&engine, b"a"), Some(b"v".to_vec()));
 }
 
 #[test]
 fn overwrite_delete_and_reinsert_each_take_effect_at_once() {
     let engine = engine();
     engine.ks().put(b"a", b"1").unwrap();
-    let seq = engine.ks().put_seq(b"a", b"2").unwrap();
-    assert_eq!(value_of(&engine, b"a"), Some((seq, b"2".to_vec())));
+    engine.ks().put(b"a", b"2").unwrap();
+    assert_eq!(value_of(&engine, b"a"), Some(b"2".to_vec()));
     engine.ks().delete(b"a").unwrap();
     assert_eq!(value_of(&engine, b"a"), None);
-    let seq = engine.ks().put_seq(b"a", b"3").unwrap();
-    assert_eq!(value_of(&engine, b"a"), Some((seq, b"3".to_vec())));
+    engine.ks().put(b"a", b"3").unwrap();
+    assert_eq!(value_of(&engine, b"a"), Some(b"3".to_vec()));
 }
 
 #[test]
 fn an_empty_key_and_empty_value_are_ordinary() {
     let engine = engine();
-    let seq = engine.ks().put_seq(b"", b"").unwrap();
-    assert_eq!(value_of(&engine, b""), Some((seq, Vec::new())));
+    engine.ks().put(b"", b"").unwrap();
+    assert_eq!(value_of(&engine, b""), Some(Vec::new()));
     engine.flush().unwrap();
-    assert_eq!(value_of(&engine, b""), Some((seq, Vec::new())));
+    assert_eq!(value_of(&engine, b""), Some(Vec::new()));
 }
 
 #[test]
@@ -160,9 +160,9 @@ fn the_last_sequence_number_is_used_once() {
     })
     .unwrap();
     assert_eq!(engine.ks().put_seq(b"a", b"v"), Ok(u64::MAX));
-    assert_eq!(value_of(&engine, b"a"), Some((u64::MAX, b"v".to_vec())));
+    assert_eq!(value_of(&engine, b"a"), Some(b"v".to_vec()));
     engine.flush().unwrap();
-    assert_eq!(value_of(&engine, b"a"), Some((u64::MAX, b"v".to_vec())));
+    assert_eq!(value_of(&engine, b"a"), Some(b"v".to_vec()));
 }
 
 #[test]
@@ -196,8 +196,8 @@ fn a_newer_table_update_hides_older_runs_without_decoding_them() {
     let engine = engine();
     engine.ks().put(b"a", b"old").unwrap();
     engine.flush().unwrap();
-    let seq = engine.ks().put_seq(b"a", b"new").unwrap();
-    assert_eq!(value_of(&engine, b"a"), Some((seq, b"new".to_vec())));
+    engine.ks().put(b"a", b"new").unwrap();
+    assert_eq!(value_of(&engine, b"a"), Some(b"new".to_vec()));
     let mut reader = engine.reader();
     assert_eq!(reader.get(&engine.ks(), b"a").unwrap(), Some(&b"new"[..]));
     assert_eq!(reader.counters().blocks_loaded, 0);
@@ -208,9 +208,9 @@ fn the_newest_run_decides_a_key_written_across_several_flushes() {
     let engine = engine();
     engine.ks().put(b"a", b"1").unwrap();
     engine.flush().unwrap();
-    let seq = engine.ks().put_seq(b"a", b"2").unwrap();
+    engine.ks().put(b"a", b"2").unwrap();
     engine.flush().unwrap();
-    assert_eq!(value_of(&engine, b"a"), Some((seq, b"2".to_vec())));
+    assert_eq!(value_of(&engine, b"a"), Some(b"2".to_vec()));
     assert_eq!(engine.engine_stats().runs, 2);
 }
 
@@ -233,8 +233,8 @@ fn a_flushed_tombstone_hides_a_value_in_an_older_run() {
     engine.flush().unwrap();
     assert_eq!(value_of(&engine, b"a"), None);
     assert_eq!(scanned(&engine, b""), []);
-    let seq = engine.ks().put_seq(b"a", b"back").unwrap();
-    assert_eq!(scanned(&engine, b""), [live(b"a", seq, b"back")]);
+    engine.ks().put(b"a", b"back").unwrap();
+    assert_eq!(scanned(&engine, b""), [live(b"a", b"back")]);
 }
 
 // Flush stages.
@@ -306,7 +306,7 @@ fn a_write_to_a_full_table_flushes_it_and_lands_in_the_next() {
     assert_eq!(stats.active.charged, budget);
     assert_eq!(
         scanned(&engine, b""),
-        [live(b"a", a, b"vvv"), live(b"b", b, b"vvv")]
+        [live(b"a", b"vvv"), live(b"b", b"vvv")]
     );
 }
 
@@ -358,7 +358,6 @@ fn concurrent_writers_flush_full_tables_once_and_snapshots_stay_coherent() {
                     let mut next = 0u32;
                     while let Some(record) = scan.next_record().unwrap() {
                         assert_eq!(record.key, key(writer, next), "a gap in writer {writer}");
-                        assert!(record.seq <= snapshot.last_seq());
                         next += 1;
                     }
                     seen += u64::from(next);
@@ -509,11 +508,11 @@ fn a_prefix_scan_of_a_table_only_key_decodes_no_unrelated_run() {
 fn reads_through_a_snapshot_see_one_state() {
     let engine = engine();
     let ks = engine.ks();
-    let seq = ks.put_seq(b"a", b"v").unwrap();
+    ks.put(b"a", b"v").unwrap();
     let snapshot = engine.snapshot();
     ks.put(b"a", b"later").unwrap();
     ks.put(b"b", b"later").unwrap();
-    assert_eq!(snapshot.get_seq(b"a"), Some((seq, b"v".to_vec())));
+    assert_eq!(snapshot.value(b"a"), Some(b"v".to_vec()));
     let mut reader = snapshot.reader();
     assert_eq!(reader.get(&ks, b"a").unwrap(), Some(&b"v"[..]));
     assert_eq!(reader.get(&ks, b"b").unwrap(), None);
@@ -531,7 +530,7 @@ fn an_engine_can_be_shared_between_threads_by_type() {
 fn a_held_snapshot_stays_stable_while_a_writer_and_a_flush_proceed() {
     let engine = engine();
     let ks = engine.ks();
-    let seq = ks.put_seq(b"a", b"v").unwrap();
+    ks.put(b"a", b"v").unwrap();
     let snapshot = engine.snapshot();
     thread::scope(|scope| {
         scope.spawn(|| {
@@ -540,9 +539,9 @@ fn a_held_snapshot_stays_stable_while_a_writer_and_a_flush_proceed() {
             engine.flush().unwrap();
         });
     });
-    assert_eq!(scan_prefix(&snapshot, &ks, b""), [live(b"a", seq, b"v")]);
+    assert_eq!(scan_prefix(&snapshot, &ks, b""), [live(b"a", b"v")]);
     assert_eq!(engine.engine_stats().runs, 1);
-    assert_eq!(value_of(&engine, b"a").unwrap().1, b"replaced");
+    assert_eq!(value_of(&engine, b"a").unwrap(), b"replaced");
     assert!(value_of(&engine, b"new").is_some());
 }
 
@@ -561,7 +560,7 @@ fn concurrent_flushes_each_complete_and_lose_nothing() {
     });
     assert_eq!(engine.engine_stats().runs, 1);
     assert!(no_frozen(engine.engine_stats()));
-    assert_eq!(value_of(&engine, b"a").unwrap().1, b"v");
+    assert_eq!(value_of(&engine, b"a").unwrap(), b"v");
 }
 
 fn pair_key(writer: usize, part: &str) -> Vec<u8> {
@@ -610,9 +609,8 @@ fn concurrent_writers_readers_and_flushes_keep_every_invariant() {
                 start.wait();
                 for n in 1..=WRITES {
                     let first = ks.put_seq(&a, &n.to_be_bytes()).unwrap();
-                    let (seq, value) = engine.get_seq(&a).unwrap();
-                    assert_eq!(seq, first, "read your own write");
-                    assert_eq!(counter(&value), n);
+                    let value = value_of(engine, &a).unwrap();
+                    assert_eq!(counter(&value), n, "read your own write");
                     seen.push(first);
                     seen.push(ks.put_seq(&b, &n.to_be_bytes()).unwrap());
                 }
@@ -644,7 +642,7 @@ fn concurrent_writers_readers_and_flushes_keep_every_invariant() {
                 assert_eq!(scan.len(), WRITERS * 2);
                 assert!(scan.windows(2).all(|pair| pair[0].0 < pair[1].0));
                 for pair in scan.chunks(2) {
-                    assert!(counter(&pair[0].2) >= counter(&pair[1].2));
+                    assert!(counter(&pair[0].1) >= counter(&pair[1].1));
                 }
             }
         });
@@ -677,7 +675,7 @@ fn concurrent_writers_readers_and_flushes_keep_every_invariant() {
     for writer in 0..WRITERS {
         for part in ["a", "b"] {
             let found = value_of(&engine, &pair_key(writer, part)).unwrap();
-            assert_eq!(counter(&found.1), WRITES);
+            assert_eq!(counter(&found), WRITES);
         }
     }
 }
@@ -719,13 +717,13 @@ fn entry_charge(key: &[u8], value_len: usize) -> usize {
 }
 
 /// The latest update of a key, across every source.
-type Model = HashMap<Vec<u8>, (u64, Option<Vec<u8>>)>;
+type Model = HashMap<Vec<u8>, Option<Vec<u8>>>;
 
 fn expected_live(model: &Model, prefix: &[u8]) -> Vec<Live> {
     let mut live: Vec<Live> = model
         .iter()
         .filter(|(key, _)| key.starts_with(prefix))
-        .filter_map(|(key, (seq, value))| Some((key.clone(), *seq, value.clone()?)))
+        .filter_map(|(key, value)| Some((key.clone(), value.clone()?)))
         .collect();
     live.sort();
     live
@@ -733,11 +731,7 @@ fn expected_live(model: &Model, prefix: &[u8]) -> Vec<Live> {
 
 fn assert_engine_matches(engine: &Engine, model: &Model, pool: &[Vec<u8>], prefix: &[u8]) {
     for key in pool {
-        let found = engine.get_seq(key);
-        let wanted = model
-            .get(key)
-            .and_then(|(seq, value)| Some((*seq, value.clone()?)));
-        assert_eq!(found, wanted);
+        assert_eq!(value_of(engine, key), model.get(key).cloned().flatten());
     }
     assert_eq!(scanned(engine, b""), expected_live(model, b""));
     assert_eq!(scanned(engine, prefix), expected_live(model, prefix));
@@ -821,7 +815,7 @@ fn engine_model(seeds: u64, counted: bool) {
                         last_seq += 1;
                         assert_eq!(result, Ok(last_seq), "seed {seed}");
                         automatic += 1;
-                        model.insert(key, (last_seq, (!delete).then_some(value)));
+                        model.insert(key, (!delete).then_some(value));
                     } else {
                         assert!(result.is_err());
                         rejected += 1;

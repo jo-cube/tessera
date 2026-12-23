@@ -393,8 +393,6 @@ impl<'d> Flush<'d> {
             }
 
             let mut m = Meta {
-                #[cfg(test)]
-                seq,
                 addr: 0,
                 len: DELETE,
             };
@@ -452,82 +450,6 @@ impl<'d> Flush<'d> {
             out.push(keys.finish(pool, sources));
         }
         Ok(())
-    }
-
-    /// Produce one stream for fixtures that need a single backing.
-    #[cfg(test)]
-    pub(crate) fn flush<'a>(
-        &mut self,
-        pool: &ChunkPool,
-        rows: impl Iterator<Item = Record<'a>>,
-    ) -> Result<Stream, Error> {
-        let n = rows.size_hint().0.min(1 << 20);
-        self.raw.clear();
-        self.short_pages = self.encoder.codec() == Codec::Zstd;
-        let mut keys = Encoder::new(n, crate::PrefixFilter::None);
-        let mut sources = Vec::new();
-        let mut data = Vec::new();
-        let mut ends = Vec::new();
-        let mut slot = 0;
-        let mut prev = None;
-        for Record { key, seq, value } in rows {
-            BlockBuilder::check_limits(key, value)?;
-            if let Some((k, s)) = prev {
-                match cmp_internal(k, s, key, seq) {
-                    std::cmp::Ordering::Less => (),
-                    std::cmp::Ordering::Equal => return Err(BuildError::DuplicateKey.into()),
-                    std::cmp::Ordering::Greater => return Err(BuildError::OutOfOrder.into()),
-                }
-            }
-            prev = Some((key, seq));
-            let mut m = Meta {
-                #[cfg(test)]
-                seq,
-                addr: 0,
-                len: DELETE,
-            };
-            if let Value::Bytes(v) = value {
-                m.len = v.len() as u32;
-                if !v.is_empty() {
-                    if data.capacity() == 0 {
-                        // Avoid allocating value storage for key-only flushes.
-                        data.reserve(n * (v.len().min(30) + 2));
-                        ends.reserve(n.div_ceil(SLOTS).min(MAX_PAGES));
-                    }
-                    if self.full(slot, v.len()) {
-                        self.seal(&mut data, &mut ends, slot, None)?;
-                        slot = 0;
-                    }
-                    if ends.len() == MAX_PAGES || data.len() >= crate::run::MAX_TARGET_RUN_LEN {
-                        sources.push(self.source(
-                            pool,
-                            std::mem::take(&mut data),
-                            std::mem::take(&mut ends),
-                        ));
-                    }
-                    if sources.len() >= 65536 {
-                        return Err(BuildError::RunFull.into());
-                    }
-                    m.addr = ((sources.len() << 16) | (ends.len() << SLOT_BITS) | slot) as u32;
-                    if v.len() > TARGET - 4 {
-                        self.seal(&mut data, &mut ends, 1, Some(v))?;
-                    } else {
-                        self.raw.extend_from_slice(v);
-                        let end = self.raw.len() as u16;
-                        self.offsets[2 * slot..2 * slot + 2].copy_from_slice(&end.to_le_bytes());
-                        slot += 1;
-                    }
-                }
-            }
-            keys.push(key, m)?;
-        }
-        if slot > 0 {
-            self.seal(&mut data, &mut ends, slot, None)?;
-        }
-        if !ends.is_empty() {
-            sources.push(self.source(pool, data, ends));
-        }
-        Ok(keys.finish(pool, sources))
     }
 }
 

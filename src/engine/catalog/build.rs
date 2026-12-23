@@ -72,15 +72,15 @@ impl<'a, B: Fn() -> RunBuilder<'a>> FoldOutput<'a, B> {
         self.bytes += weight;
     }
 
-    fn add(&mut self, r: crate::block::Record<'_>, original: u64) -> Result<(), waiting::Error> {
+    fn add(&mut self, r: crate::block::Record<'_>) -> Result<(), waiting::Error> {
         let weight = input_len(r.key, r.value);
         if weight > self.room() {
             self.seal();
         }
-        match self.out.add_catalog(r.key, original, r.value) {
+        match self.out.add_catalog(r.key, r.value) {
             Err(crate::block::BuildError::RunFull) if self.bytes != 0 => {
                 self.seal();
-                self.out.add_catalog(r.key, original, r.value)?;
+                self.out.add_catalog(r.key, r.value)?;
             }
             result => result?,
         }
@@ -308,20 +308,13 @@ impl Work {
             if delete && self.job.plan.bottom {
                 continue;
             }
-            #[cfg(test)]
-            let original = stripes.run(cursor.current_input().unwrap()).original(key);
-            #[cfg(not(test))]
-            let original = 0;
             if self.job.plan.bottom
-                && let Some(weight) =
-                    output
-                        .out
-                        .copy_large_winner(&cursor, original, output.room())?
+                && let Some(weight) = output.out.copy_large_winner(&cursor, output.room())?
             {
                 output.count(weight);
                 continue;
             }
-            output.add(cursor.current()?.unwrap(), original)?;
+            output.add(cursor.current()?.unwrap())?;
         }
         Ok(output.finish())
     }
@@ -360,18 +353,10 @@ impl Work {
                 MergeCursor::grouped(&stripes, std::iter::once(0..1), &mut scratch.fold);
             cursor.seek_range(span.lo, hi, None)?;
             while cursor.advance()? {
-                let (key, _, delete) = cursor.current_key().unwrap();
-                if delete {
-                    continue;
+                let (_, _, delete) = cursor.current_key().unwrap();
+                if !delete {
+                    output.add(cursor.current()?.unwrap())?;
                 }
-                #[cfg(test)]
-                let original = run.original(key);
-                #[cfg(not(test))]
-                let original = {
-                    let _ = key;
-                    0
-                };
-                output.add(cursor.current()?.unwrap(), original)?;
             }
         }
         Ok(output.finish())

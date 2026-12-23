@@ -16,37 +16,25 @@ thread_local! {
 
 type Records = BTreeMap<u32, (u64, Option<Vec<u8>>)>;
 
-fn records(data: &Records) -> Vec<([u8; 4], u64, Value<'_>)> {
-    data.iter()
-        .map(|(k, (seq, v))| {
-            (
-                k.to_be_bytes(),
-                *seq,
-                v.as_deref().map_or(Value::Tombstone, Value::Bytes),
-            )
-        })
-        .collect()
+fn records(data: &Records) -> impl Iterator<Item = ([u8; 4], Value<'_>)> {
+    data.iter().map(|(key, (_, value))| {
+        let value = value.as_deref().map_or(Value::Tombstone, Value::Bytes);
+        (key.to_be_bytes(), value)
+    })
 }
 
 fn packed(pool: &ChunkPool, data: &Records) -> Packed {
     let mut b = RunBuilder::in_pool(Codec::Zstd, TARGET_BLOCK_COMPRESSED, pool);
-    for (k, seq, v) in records(data) {
-        b.add_catalog(&k, seq, v).unwrap();
+    for (key, value) in records(data) {
+        b.add_catalog(&key, value).unwrap();
     }
     b.finish()
 }
 
 fn waiting(pool: &ChunkPool, data: &Records) -> Stream {
-    let mut f = Flush::new(Codec::Zstd, None);
-    f.flush(
-        pool,
-        records(data).iter().map(|(k, s, v)| Record {
-            key: k,
-            seq: *s,
-            value: *v,
-        }),
-    )
-    .unwrap()
+    let rows: Vec<_> = records(data).collect();
+    let rows = rows.iter().map(|(key, value)| (&key[..], *value));
+    Flush::new(Codec::Zstd, None).file(pool, rows)
 }
 
 fn live(value: Value<'_>) -> Option<Vec<u8>> {
@@ -60,9 +48,6 @@ fn check(pic: &Picture, model: &Records, start: u32) {
     let mut point = Point::default();
     for (&key, (s, v)) in model {
         let found = point.get(pic, &key.to_be_bytes()).unwrap();
-        if let Some(r) = found {
-            assert_eq!(r.seq, *s, "point {key}, {pic:?}");
-        }
         let got = found.and_then(|r| live(r.value));
         assert_eq!(&got, v, "point {key}, expected update {s}, {pic:?}");
     }
@@ -81,12 +66,11 @@ fn check(pic: &Picture, model: &Records, start: u32) {
     let mut want = model.range(start..).filter(|(_, (_, v))| v.is_some());
     let mut previous = None;
     while scan.advance().unwrap() {
-        let (key, seq, delete) = scan.head().unwrap();
+        let (key, delete) = scan.head().unwrap();
         let key = u32::from_be_bytes(key.try_into().unwrap());
         assert!(previous.is_none_or(|p| p < key));
         previous = Some(key);
         let (s, v) = &model[&key];
-        assert_eq!(*s, seq, "scan {key}, {pic:?}");
         assert_eq!(
             v.is_none(),
             delete,
@@ -184,9 +168,8 @@ impl Model {
             });
             data.insert(k, (self.sequence, v));
         }
-        let size = records(&data)
-            .iter()
-            .map(|(key, _, v)| input_len(key, *v) as u64)
+        let size = (records(&data))
+            .map(|(key, value)| input_len(&key, value) as u64)
             .sum();
         let id = self.planner.add_table(size);
         self.tables.insert(
@@ -219,9 +202,8 @@ impl Model {
         if !self.planner.finish_slice(p) {
             return;
         }
-        let size = records(&table.data)
-            .iter()
-            .map(|(k, _, v)| input_len(k, *v) as u64)
+        let size = (records(&table.data))
+            .map(|(key, value)| input_len(&key, value) as u64)
             .sum();
         let held = Flushed {
             space: self.space,
@@ -510,8 +492,10 @@ fn alternating_stripes_keep_both_decoded_blocks() {
     let mut point = Point::default();
     for i in 0..16u32 {
         let key = (i % 2).to_be_bytes();
-        let version = point.get(&c.current, &key).unwrap().unwrap();
-        assert_eq!(version.seq, 1 + u64::from(i % 2));
+        let found = point.get(&c.current, &key).unwrap().unwrap();
+        // The newer stripe has the odd key.
+        let value = [[1; 128], [3; 128]][i as usize % 2];
+        assert_eq!(found.value, Value::Bytes(&value));
     }
     assert_eq!(point.loads().0, 2);
 }
@@ -620,20 +604,11 @@ fn taking_intervals_out_leaves_exactly_the_other_records() {
 }
 
 #[test]
-fn a_skewed_chain_stays_together_and_empty_intervals_finish_once() {
+fn empty_intervals_finish_once() {
     let pool = ChunkPool::new(0);
     let mut c = Catalog::new(&pool, 1);
-    let mut f = Flush::new(Codec::None, None);
-    let file = f
-        .flush(
-            &pool,
-            (1..=300).rev().map(|seq| Record {
-                key: if seq == 1 { b"z" } else { b"" },
-                seq,
-                value: Value::Bytes(if seq == 300 { b"winner" } else { b"x" }),
-            }),
-        )
-        .unwrap();
+    let rows = [&b""[..], b"m", b"z"].map(|key| (key, Value::Bytes(key)));
+    let file = Flush::new(Codec::None, None).file(&pool, rows);
     c.flush(1, 1, None, Batch::waiting(&pool, vec![file]))
         .unwrap();
     let p = piece(2, Kind::Gather, 17);
@@ -646,17 +621,13 @@ fn a_skewed_chain_stays_together_and_empty_intervals_finish_once() {
         nonempty += usize::from(output.size > 0);
         finish(&mut c, &pool, p);
         assert!(matches!(c.take(p), Err(Error::Stale)));
-        let mut pt = Point::default();
-        assert_eq!(
-            pt.get(&c.current, b"").unwrap().unwrap().value,
-            Value::Bytes(b"winner")
-        );
-        assert_eq!(
-            pt.get(&c.current, b"z").unwrap().unwrap().value,
-            Value::Bytes(b"x")
-        );
+        for (key, value) in rows {
+            let mut point = Point::default();
+            let found = point.get(&c.current, key).unwrap().unwrap();
+            assert_eq!(found.value, value);
+        }
     }
-    assert_eq!(nonempty, 2);
+    assert_eq!(nonempty, rows.len());
 }
 
 #[test]
@@ -850,7 +821,7 @@ fn scan_bounds_stop_both_kinds_of_rows_before_later_damage() {
         let mut scan = Scan::new(&c.current, &key, end, None, &mut workspace, &mut spare).unwrap();
         for _ in 0..count {
             assert!(scan.advance().unwrap());
-            assert_eq!(scan.head(), Some((&key[..], 2, true)));
+            assert_eq!(scan.head(), Some((&key[..], true)));
         }
         assert!(!scan.advance().unwrap());
         assert!(scan.head().is_none());
@@ -864,8 +835,8 @@ fn a_fold_counts_only_the_keys_left_after_the_first_interval() {
     let rows = data(0..128, 1);
     let mut builder = RunBuilder::in_pool(Codec::Zstd, TARGET_BLOCK_COMPRESSED, &pool);
     builder.limit_filter_build_bytes(0);
-    for (key, seq, value) in records(&rows) {
-        builder.add_catalog(&key, seq, value).unwrap();
+    for (key, value) in records(&rows) {
+        builder.add_catalog(&key, value).unwrap();
     }
     let run = builder.finish();
     let input = run.logical_len() as u64;

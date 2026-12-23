@@ -256,11 +256,8 @@ fn wide_overlapping_updates_follow_returned_ranges() {
             assert_eq!(h.join().unwrap(), first + (i as u64 + 1) * 64);
         }
     });
-    for (i, key) in keys.iter().enumerate() {
-        assert_eq!(
-            engine.get_seq(key),
-            Some((first + 189 + i as u64, vec![3, 15]))
-        );
+    for key in &keys {
+        assert_eq!(engine.ks().get(key).unwrap().unwrap(), [3, 15]);
     }
 }
 

@@ -286,10 +286,6 @@ impl Files {
             disk,
             n: records,
             weight,
-            #[cfg(test)]
-            sequences: vec![0; records],
-            #[cfg(test)]
-            history: false,
             data: input.0.into(),
             index: index.into(),
             heads,
@@ -460,16 +456,8 @@ mod tests {
     }
 
     fn copy(pool: &ChunkPool, value: &[u8], id: u128) -> Source {
-        let stream = values::Flush::new(Codec::None, None)
-            .flush(
-                pool,
-                std::iter::once(Record {
-                    key: b"a",
-                    seq: 0,
-                    value: Value::Bytes(value),
-                }),
-            )
-            .unwrap();
+        let row = (&b"a"[..], Value::Bytes(value));
+        let stream = values::Flush::new(Codec::None, None).file(pool, [row]);
         let source = stream.sources[0].clone();
         source.backing.disk.id.set(id).unwrap();
         source.pages.disk.set(2).unwrap();
@@ -557,15 +545,7 @@ mod tests {
         let pool = ChunkPool::new(0);
         let mut keys = Encoder::new(2, crate::PrefixFilter::None);
         for (addr, key) in [(0, b"a"), (1 << 16, b"b")] {
-            keys.push(
-                key,
-                Meta {
-                    addr,
-                    len: 5,
-                    ..Meta::default()
-                },
-            )
-            .unwrap();
+            keys.push(key, Meta { addr, len: 5 }).unwrap();
         }
         let sources = vec![page(&pool, b"first"), copy(&pool, b"other", 4)];
         let stream = keys.finish(&pool, sources);

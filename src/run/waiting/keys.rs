@@ -180,8 +180,6 @@ impl Keys {
 pub(super) struct Encoder {
     n: usize,
     pub(super) weight: u64,
-    #[cfg(test)]
-    sequences: Vec<u64>,
     prev: InlineKey,
     data: Vec<u8>,
     heads: Vec<u8>,
@@ -194,8 +192,6 @@ impl Encoder {
         Self {
             n: 0,
             weight: 0,
-            #[cfg(test)]
-            sequences: Vec::new(),
             prev: InlineKey::default(),
             data: Vec::with_capacity(n.min(1 << 20) * 15),
             heads: vec![],
@@ -245,8 +241,6 @@ impl Encoder {
         };
         let suffix = &key[shared..];
         let buf = &mut self.data;
-        #[cfg(test)]
-        self.sequences.push(m.seq);
         let len = match m.len {
             DELETE => TOMBSTONE,
             WORD => INLINE_WORD,
@@ -307,10 +301,6 @@ impl Encoder {
             disk: Default::default(),
             n: self.n,
             weight: self.weight,
-            #[cfg(test)]
-            sequences: self.sequences,
-            #[cfg(test)]
-            history: false,
             data: self.data.into(),
             index: self.index.into(),
             heads: self.heads.into(),
@@ -468,8 +458,6 @@ impl<'a> Cursor<'a> {
             n => u32::from(n),
         };
         let m = Meta {
-            #[cfg(test)]
-            seq: self.run.sequences[self.row],
             addr,
             len: len_value,
         };

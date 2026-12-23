@@ -69,8 +69,6 @@ impl Seen {
 /// block calibrates the raw length and is re-cut if it exceeds the target;
 /// subsequent blocks stream directly and update the ratio.
 pub struct RunBuilder<'d> {
-    #[cfg(test)]
-    originals: std::collections::BTreeMap<Vec<u8>, u64>,
     target: usize,
     /// Raw block cap derived from the stored target.
     raw_cap: usize,
@@ -143,8 +141,6 @@ impl<'d> RunBuilder<'d> {
         let mut compressor = Compressor::new(encoding);
         compressor.keys_limit = target / SPLIT_SHARE;
         Self {
-            #[cfg(test)]
-            originals: Default::default(),
             target,
             raw_cap: raw_block_cap(target),
             raw_target: None,
@@ -250,19 +246,10 @@ impl<'d> RunBuilder<'d> {
             values,
         }
     }
-    /// Catalog rows are disjoint within an age. Keep original sequences
-    /// only as witnesses for tests, outside everything the merge can see.
-    pub(crate) fn add_catalog(
-        &mut self,
-        key: &[u8],
-        original: u64,
-        value: Value<'_>,
-    ) -> Result<(), BuildError> {
-        self.add(key, 0, value)?;
-        #[cfg(test)]
-        self.originals.insert(key.to_vec(), original);
-        let _ = original;
-        Ok(())
+    /// Adds an update to a catalog file. Its row in the catalog gives its
+    /// age, so the file stores no sequence number.
+    pub(crate) fn add_catalog(&mut self, key: &[u8], value: Value<'_>) -> Result<(), BuildError> {
+        self.add(key, 0, value)
     }
 
     pub fn add(&mut self, key: &[u8], seq: u64, value: Value<'_>) -> Result<(), BuildError> {
@@ -418,7 +405,6 @@ impl<'d> RunBuilder<'d> {
     pub(crate) fn copy_large_winner(
         &mut self,
         merge: &super::MergeCursor<'_>,
-        original: u64,
         room: usize,
     ) -> Result<Option<usize>, CorruptRun> {
         if self.compressor.codec() != Codec::Zstd
@@ -491,9 +477,6 @@ impl<'d> RunBuilder<'d> {
         self.payload_bytes = self.payload_bytes.saturating_add(payload);
         self.logical_len = self.logical_len.saturating_add(weight);
         self.charge_output();
-        #[cfg(test)]
-        self.originals.insert(key.to_vec(), original);
-        let _ = original;
         Ok(Some(weight))
     }
 
@@ -563,7 +546,7 @@ impl<'d> RunBuilder<'d> {
         data.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         data.extend_from_slice(&MAGIC.to_le_bytes());
         let (data, charge) = self.storage.finish(data.into_boxed_slice());
-        let run = Run::from_builder(
+        Run::from_builder(
             RunData::Segmented(data),
             charge,
             dictionary,
@@ -584,10 +567,7 @@ impl<'d> RunBuilder<'d> {
                 raw_block_bytes: self.raw_block_bytes,
                 settled: SettledCounts::from_blocks(&self.settled),
             },
-        );
-        #[cfg(test)]
-        let run = run.with_originals(self.originals);
-        run
+        )
     }
 
     /// Replay only the first multi-record block if calibration calls for

@@ -124,10 +124,10 @@ impl Snapshot {
         self.view.last_seq
     }
 
-    /// The live records with `prefix`, with their sequence numbers, in
-    /// the one keyspace live in the snapshot.
+    /// The live records with `prefix` in the one keyspace live in the
+    /// snapshot.
     #[cfg(test)]
-    pub(crate) fn records(&self, prefix: &[u8]) -> Vec<(Vec<u8>, u64, Vec<u8>)> {
+    pub(crate) fn records(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
         let (mut lower, mut upper) = (Vec::new(), Vec::new());
         let (mut logical, mut spare) = (LogicalWorkspace::default(), tables::Scratch::default());
         let Some(id) = self.view.only() else {
@@ -146,7 +146,7 @@ impl Snapshot {
         );
         let mut out = Vec::new();
         while let Some(record) = scan.next_record().unwrap() {
-            out.push((record.key.to_vec(), record.seq, record.value.to_vec()));
+            out.push((record.key.to_vec(), record.value.to_vec()));
         }
         out
     }
@@ -154,18 +154,9 @@ impl Snapshot {
     /// The value of `key` in the one keyspace live in the snapshot.
     #[cfg(test)]
     pub(crate) fn value(&self, key: &[u8]) -> Option<Vec<u8>> {
-        self.get_seq(key).map(|(_, value)| value)
-    }
-
-    /// The value of `key` and its sequence number, in the one keyspace live
-    /// in the snapshot.
-    #[cfg(test)]
-    pub(crate) fn get_seq(&self, key: &[u8]) -> Option<(u64, Vec<u8>)> {
         let mut logical = LogicalWorkspace::default();
-        self.view
-            .get(self.view.only()?, key, &mut logical)
-            .unwrap()
-            .map(|found| (found.seq, found.value.to_vec()))
+        let found = self.view.get(self.view.only()?, key, &mut logical);
+        found.unwrap().map(|found| found.value.to_vec())
     }
 }
 
@@ -1393,7 +1384,7 @@ impl Lower<'_> {
     fn advance(&mut self) -> Result<(), ReadError> {
         match self {
             Self::Picture(scan) => {
-                while scan.advance()? && scan.head().is_some_and(|(_, _, delete)| delete) {}
+                while scan.advance()? && scan.head().is_some_and(|(_, delete)| delete) {}
                 Ok(())
             }
             Self::Empty => Ok(()),

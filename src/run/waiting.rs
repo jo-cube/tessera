@@ -89,23 +89,10 @@ const LOW: u32 = DELETE - 2;
 const HIGH: u32 = DELETE - 3;
 #[derive(Default, Clone, Copy)]
 struct Meta {
-    #[cfg(test)]
-    seq: u64,
     addr: u32,
     len: u32,
 }
 impl Meta {
-    fn sequence(self) -> u64 {
-        #[cfg(test)]
-        {
-            self.seq
-        }
-        #[cfg(not(test))]
-        {
-            0
-        }
-    }
-
     fn source(self) -> usize {
         (self.addr >> 16) as usize
     }
@@ -146,12 +133,6 @@ pub(crate) struct Keys {
     pub(crate) n: usize,
     /// Raw bytes of all records.
     pub(crate) weight: u64,
-    /// Outside the encoded file. Catalogs check the selected update
-    /// against a model. Only standalone history fixtures order by it.
-    #[cfg(test)]
-    history: bool,
-    #[cfg(test)]
-    sequences: Vec<u64>,
     data: Box<[u8]>,
     index: Box<[keys::Restart]>,
     heads: Box<[u8]>,
@@ -252,8 +233,6 @@ impl Span<'_> {
 /// even if two inputs share one, and `used` holds the pages it refers to in
 /// each.
 struct Output {
-    #[cfg(test)]
-    history: bool,
     keys: Encoder,
     mapping: Vec<Vec<Option<u16>>>,
     shared: HashMap<(usize, usize), u16>,
@@ -263,8 +242,6 @@ struct Output {
 impl Output {
     fn new(inputs: &[Stream], rows: usize, prefix: crate::PrefixFilter) -> Self {
         Self {
-            #[cfg(test)]
-            history: inputs.first().is_some_and(|s| s.history),
             keys: Encoder::new(rows, prefix),
             mapping: inputs.iter().map(|r| vec![None; r.sources.len()]).collect(),
             shared: HashMap::new(),
@@ -306,10 +283,7 @@ impl Output {
     }
     fn finish(mut self, pool: &ChunkPool) -> Stream {
         values::pool_pages(pool, &mut self.sources, &self.used);
-        let keys = self.keys.finish(pool, self.sources);
-        #[cfg(test)]
-        let keys = tests::with_history(keys, self.history);
-        keys
+        self.keys.finish(pool, self.sources)
     }
 }
 
@@ -443,8 +417,6 @@ struct Heads<'a> {
     end: Option<&'a [u8]>,
     end_head: u64,
     key: InlineKey,
-    #[cfg(test)]
-    history: tests::History,
 }
 impl<'a> Heads<'a> {
     fn new(runs: &'a [Stream], span: Span<'a>) -> Result<Self, Error> {
@@ -470,8 +442,6 @@ impl<'a> Heads<'a> {
             end: span.hi,
             end_head: span.hi.map_or(u64::MAX, key_head),
             key: InlineKey::default(),
-            #[cfg(test)]
-            history: tests::History::default(),
         };
         if k > 1 {
             let mut winners = vec![0u32; 2 * k];
@@ -511,12 +481,6 @@ impl<'a> Heads<'a> {
             (Some(_), None) => true,
             (Some(a), Some(b)) => {
                 let order = a.cursor.key.as_slice().cmp(b.cursor.key.as_slice());
-                #[cfg(test)]
-                let order = if self.runs[a.input].history {
-                    order.then_with(|| b.cursor.meta.seq.cmp(&a.cursor.meta.seq))
-                } else {
-                    order
-                };
                 order.then(b.input.cmp(&a.input)).is_lt()
             }
         }
@@ -585,18 +549,11 @@ impl<'a> Heads<'a> {
             self.key.set_from(&first.cursor.key);
             let key_head = first_head;
             let mut winner = None;
-            #[cfg(test)]
-            self.history.begin();
             loop {
                 let cur = self.tree[0] as usize;
                 let head = self.active[cur].as_ref().unwrap();
                 let m = head.cursor.meta;
-                #[cfg(test)]
-                let visible = !self.runs[head.input].history
-                    || self.history.check(self.runs, head, &self.key)?;
-                #[cfg(not(test))]
-                let visible = true;
-                if visible && winner.is_none() {
+                if winner.is_none() {
                     winner = Some((head.input, m));
                 }
                 self.advance_winner()?;
@@ -650,12 +607,9 @@ impl<'a> Position<'a> {
     pub(crate) fn take_key(&mut self) -> Vec<u8> {
         self.1.key.take_vec()
     }
-    pub(crate) fn head(&self) -> (&[u8], u64, bool) {
-        (
-            &self.1.key,
-            self.1.meta.sequence(),
-            self.1.meta.len == DELETE,
-        )
+    /// The key, and whether this update deletes it.
+    pub(crate) fn head(&self) -> (&[u8], bool) {
+        (&self.1.key, self.1.meta.len == DELETE)
     }
     pub(crate) fn weight(&self) -> u64 {
         (self.1.key.len() + self.1.meta.bytes() + crate::run::RECORD_INPUT_OVERHEAD) as u64

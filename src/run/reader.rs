@@ -90,8 +90,6 @@ pub struct Run<B> {
 struct RunBacking<B> {
     /// All catalog views of this physical file share one disk identity.
     checkpoint: std::sync::OnceLock<(u128, std::sync::OnceLock<u32>)>,
-    #[cfg(test)]
-    originals: std::collections::BTreeMap<Vec<u8>, u64>,
     cache_id: u64,
     residency: Residency,
     dictionary: Option<Arc<SharedDictionary>>,
@@ -257,8 +255,6 @@ impl<B: AsRef<[u8]>> Run<B> {
         Ok(Self {
             backing: Arc::new(RunBacking {
                 checkpoint: Default::default(),
-                #[cfg(test)]
-                originals: Default::default(),
                 charge: None,
                 cache_id: next_cache_id(),
                 residency: Residency::default(),
@@ -298,8 +294,6 @@ impl<B: AsRef<[u8]>> Run<B> {
         let mut run = Self {
             backing: Arc::new(RunBacking {
                 checkpoint: Default::default(),
-                #[cfg(test)]
-                originals: Default::default(),
                 charge: None,
                 cache_id: next_cache_id(),
                 residency: Residency::default(),
@@ -445,22 +439,6 @@ impl<B: AsRef<[u8]>> Run<B> {
             .is_some_and(|filter| filter.excludes(probe))
     }
 
-    #[cfg(test)]
-    pub(super) fn with_originals(
-        mut self,
-        originals: std::collections::BTreeMap<Vec<u8>, u64>,
-    ) -> Self {
-        Arc::get_mut(&mut self.backing)
-            .expect("new backing")
-            .originals = originals;
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn original(&self, key: &[u8]) -> u64 {
-        self.backing.originals.get(key).copied().unwrap_or(0)
-    }
-
     /// The run with one stored byte inverted and everything found at
     /// validation kept, as memory damaged after a run was published would
     /// read.
@@ -493,8 +471,6 @@ impl<B: AsRef<[u8]>> Run<B> {
         Run {
             backing: Arc::new(RunBacking {
                 checkpoint: Default::default(),
-                #[cfg(test)]
-                originals: Default::default(),
                 charge: None,
                 cache_id: next_cache_id(),
                 residency: Residency::default(),

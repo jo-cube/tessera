@@ -526,28 +526,22 @@ fn shutdown_joins_a_claimed_piece_and_wakes_writers_before_it_finishes() {
 }
 
 #[test]
-fn full_outputs_split_between_distinct_winners() {
+fn a_full_output_is_split_at_its_middle_winner() {
     let e = engine(1);
-    let mut f = waiting::values::Flush::new(Codec::None, None);
-    let keys = [b"a", b"a", b"b", b"c"];
-    let input = f
-        .flush(
-            &e.core.chunks,
-            keys.iter().enumerate().map(|(i, k)| Record {
-                key: *k,
-                seq: 4 - i as u64,
-                value: Value::Tombstone,
-            }),
-        )
-        .unwrap();
-    let parts = waiting::split_full(&[input], waiting::Span::default(), &mut |span| {
+    let mut flush = waiting::values::Flush::new(Codec::None, None);
+    // Four winners among five updates.
+    let inputs = [&[&b"a"[..], b"b", b"c"][..], &[b"a", b"d"]].map(|keys| {
+        let rows = keys.iter().map(|key| (*key, Value::Tombstone));
+        flush.file(&e.core.chunks, rows)
+    });
+    let parts = waiting::split_full(&inputs, waiting::Span::default(), &mut |span| {
         if span.hi.is_none() && span.lo.is_empty() {
             return Err(crate::block::BuildError::RunFull.into());
         }
         Ok(vec![span.lo.to_vec()])
     })
     .unwrap();
-    assert_eq!(parts, vec![vec![], b"b".to_vec()]);
+    assert_eq!(parts, [&b""[..], b"c"]);
 }
 
 #[test]
@@ -889,7 +883,7 @@ fn bottom_stripes_omit_key_filters() {
         let mut builder = packed(&e.core, None, false, crate::PrefixFilter::None);
         for i in 0..count {
             builder
-                .add_catalog(&i.to_be_bytes(), 1, Value::Tombstone)
+                .add_catalog(&i.to_be_bytes(), Value::Tombstone)
                 .unwrap();
         }
         let run = builder.finish();
@@ -1285,7 +1279,7 @@ fn diagnostics_waiting_and_packed_files_account_for_their_storage_and_work() {
     let mut builder = packed(&e.core, None, true, crate::PrefixFilter::Prefix(1));
     for i in 0..2048u32 {
         builder
-            .add_catalog(&i.to_be_bytes(), 1, Value::Bytes(&[0; 128]))
+            .add_catalog(&i.to_be_bytes(), Value::Bytes(&[0; 128]))
             .unwrap();
     }
     let run = builder.finish();

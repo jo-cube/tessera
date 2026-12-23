@@ -188,12 +188,6 @@ pub const RAW_BLOCK_CAP: usize = raw_block_cap(TARGET_BLOCK_COMPRESSED);
 /// cover every configured `block_size` (up to 256 KiB raw caps plus one record).
 pub(crate) const RETAINED_BUFFER_BYTES: usize = 1 << 20;
 
-/// The largest input per output run accepted when flushing or compacting. It
-/// keeps every run far enough inside the format's 32-bit index limits that
-/// building one cannot fail.
-#[cfg(test)]
-pub const MAX_TARGET_RUN_LEN: usize = 1 << 30;
-
 /// Input counted per record beyond its key and value when splitting output
 /// into runs, so that the number of records in a run is bounded as well.
 pub(crate) const RECORD_INPUT_OVERHEAD: usize = 16;
