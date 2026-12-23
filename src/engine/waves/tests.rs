@@ -826,6 +826,32 @@ fn packed_block_dictionary_trains_on_keys_and_refreshes_ordered_stripe() {
         views.get(&sample_key).unwrap(),
         Some(0u32.to_be_bytes().to_vec())
     );
+
+    // A dictionary can also arrive between two intervals of a fold. The
+    // last one is built with it, but the first is stale and is rewritten.
+    let e = engine(1);
+    e.core.waves.freeze_time();
+    let ks = e.ks();
+    let context = e.core.read_shared().keyspaces[&ks.id()]
+        .dictionaries
+        .clone();
+    let id = active.id;
+    e.core.hooks.after_build.once(move |piece| {
+        assert_eq!(piece.kind, Kind::Fold);
+        assert!(piece.of > 1);
+        context.state.lock().unwrap().active = Some(active);
+    });
+    for value in [1, 2] {
+        let mut batch = WriteBatch::new();
+        for i in 0..128u8 {
+            batch.put(&ks, &[i], &[value; 1500]);
+        }
+        e.ingest_sorted(&batch).unwrap();
+    }
+    e.core.waves.tidy(&e.core);
+    let picture = e.core.waves.picture(ks.id()).unwrap();
+    let stripes = picture.stale_dict_stripes(Some(id));
+    assert!(matches!(stripes.as_slice(), [(_, 0)]), "{stripes:?}");
 }
 
 #[test]
