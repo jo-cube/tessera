@@ -164,7 +164,7 @@ reuse its buffers. Write the final partial batch too.
 
   ```rust,ignore
   if let Err(e) = engine.write_each(&batch) {
-      for i in e.unapplied_indices() {
+      for &i in e.unapplied_indices() {
           retry.push(events[i].clone());
       }
       return Err(e);

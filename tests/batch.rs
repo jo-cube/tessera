@@ -434,8 +434,8 @@ fn rejected_batches_and_memory_limited_ingestion_leave_no_partial_data_or_sequen
 
 mod write_each {
     use super::*;
+    use crate::engine::MAX_KEY_LEN;
     use crate::engine::each::INLINE_OPS;
-    use crate::engine::{Error, MAX_KEY_LEN};
     use crate::test_support::{HANG_GUARD, Scratch};
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -483,10 +483,6 @@ mod write_each {
             counted.fetch_add(1, Ordering::SeqCst);
         }));
         count
-    }
-
-    fn unapplied(error: &Error) -> Vec<usize> {
-        error.unapplied_indices().collect()
     }
 
     #[test]
@@ -570,7 +566,7 @@ mod write_each {
             writer.join().unwrap().unwrap_err()
         });
         assert_eq!(error.kind(), ErrorKind::KeyspaceDropped);
-        let unapplied = unapplied(&error);
+        let unapplied = error.unapplied_indices();
         assert!(
             !unapplied.is_empty() && unapplied.len() < operations,
             "{unapplied:?}"
@@ -645,7 +641,7 @@ mod write_each {
                 Ok(()) => Vec::new(),
                 Err(error) => {
                     assert_eq!(error.kind(), ErrorKind::KeyspaceDropped);
-                    unapplied(error)
+                    error.unapplied_indices().to_vec()
                 }
             };
             assert_eq!(result.is_err(), drop_one);
@@ -703,7 +699,7 @@ mod write_each {
         let error = engine.write_each(&batch).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::MemoryLimit);
         drop(pin.lock().unwrap().take());
-        let unapplied = unapplied(&error);
+        let unapplied = error.unapplied_indices();
         assert!(
             !unapplied.is_empty() && unapplied.len() < INLINE_OPS,
             "{unapplied:?}"
@@ -741,7 +737,7 @@ mod write_each {
         ] {
             let error = engine.write_each(batch).unwrap_err();
             assert_eq!(error.kind(), kind);
-            assert_eq!(unapplied(&error), (0..INLINE_OPS).collect::<Vec<_>>());
+            assert!(error.unapplied_indices().iter().copied().eq(0..INLINE_OPS));
         }
         assert_eq!(engine.engine_stats().last_seq, before);
         for i in 0..INLINE_OPS - 1 {
@@ -749,7 +745,7 @@ mod write_each {
         }
         // Errors of other calls name no positions.
         let error = engine.write(&in_doomed).unwrap_err();
-        assert_eq!(unapplied(&error), Vec::<usize>::new());
+        assert!(error.unapplied_indices().is_empty());
     }
 
     #[test]

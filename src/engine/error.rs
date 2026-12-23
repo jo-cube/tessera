@@ -150,8 +150,8 @@ impl Error {
     /// call failed before applying any. Empty for errors from other calls.
     ///
     /// [`Engine::write_each`]: crate::Engine::write_each
-    pub fn unapplied_indices(&self) -> impl Iterator<Item = usize> + use<> {
-        self.inner.unapplied.clone().into_iter()
+    pub fn unapplied_indices(&self) -> &[usize] {
+        &self.inner.unapplied
     }
 }
 

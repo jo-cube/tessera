@@ -411,7 +411,7 @@ impl Engine {
     ///     batch.put(&events, &i.to_be_bytes(), b"seen");
     /// }
     /// if let Err(error) = engine.write_each(&batch) {
-    ///     retry.extend(error.unapplied_indices());
+    ///     retry.extend_from_slice(error.unapplied_indices());
     /// }
     /// assert!(retry.is_empty());
     /// # Ok::<(), tessera::Error>(())

@@ -32,7 +32,7 @@ fn a_full_store_still_reports_a_dropped_keyspace() {
     batch.put(&new, &[other], b"x");
     dropped(engine.write(&batch).unwrap_err());
     let err = engine.write_each(&batch).unwrap_err();
-    assert!(err.unapplied_indices().eq(0..3));
+    assert_eq!(err.unapplied_indices(), [0, 1, 2]);
     dropped(err);
     let mut sorted = WriteBatch::new();
     sorted.put(&old, b"a", b"x");
