@@ -23,15 +23,16 @@ maps the repository and states the rules that apply to every change.
 - `src/chunk.rs` pools chunks. `src/ledger.rs` tracks charges.
   `src/engine/resources.rs` controls admission and `src/engine/diagnostics.rs`
   exposes internal counters to tools and tests.
-- `tests/` contains suites included by `src/engine.rs` for private hooks,
-  the standalone `process` test and four `diagnostics` integration targets
+- `src/engine.rs` includes the suites in `tests/` that use private hooks
+  from `src/engine/hooks.rs`. Start with `tests/model.rs` for the whole store.
+  The standalone targets are `process` and four that require `diagnostics`
   (`lookup_allocations`, `retention`, `ledger`, `workspace`). Other unit tests
   live with the modules they exercise.
 - `examples/`: runnable public API examples (`basic`, `keyspaces`,
   `hot_reads`, `materialized_view`, `stream_state`).
 - [`tools/`](tools/README.md) contains counters and memory probes.
   [`tools/bench/`](tools/bench/README.md) contains the comparison and replay
-  drivers. `tools/entropy/` measures compression.
+  drivers.
 - `scripts/`: `validate.sh` (Linux container runner), `repeat.py`,
   `release.py`, `coverage.py`.
 - `docs/`: [guide](docs/guide.md), [options](docs/options.md),
