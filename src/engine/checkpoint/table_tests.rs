@@ -136,6 +136,7 @@ fn checkpoints_write_only_the_records_changed_since_the_previous_one() {
     assert_eq!(two[0], one[0]);
     assert_eq!((two[1].cohort, two[1].from), (one[0].cohort, one[0].to));
     assert_eq!(two[1].records, 3);
+    assert_eq!(second.records, 203, "with those of the reused file");
     assert_eq!(second.bytes_reused, one[0].len);
     assert!(second.bytes_written < first.bytes_written / 10);
 

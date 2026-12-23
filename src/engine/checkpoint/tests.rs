@@ -445,14 +445,15 @@ pub(super) fn every_keyspace(engine: &Engine) -> Vec<NamedRecords> {
         .collect()
 }
 
-/// Compare the saved IDs and names, including recreated keyspaces.
-fn shape(engine: &Engine) -> Vec<(u32, String)> {
+/// Compare the saved IDs, names and prefix rules, including recreated
+/// keyspaces.
+fn shape(engine: &Engine) -> Vec<(u32, String, crate::PrefixFilter)> {
     engine
         .core
         .read_shared()
         .keyspaces
         .iter()
-        .map(|(&id, s)| (id, s.name.to_string()))
+        .map(|(&id, s)| (id, s.name.to_string(), s.prefix_filter()))
         .collect()
 }
 fn rich_engine() -> Engine {
@@ -467,7 +468,8 @@ fn rich_engine() -> Engine {
         engine.ks().put(&key.to_be_bytes(), &[1; 128]).unwrap();
     }
     engine.flush().unwrap();
-    let other = engine.keyspace("other").unwrap();
+    let rule = crate::KeyspaceOptions::default().prefix_filter(crate::PrefixFilter::Prefix(1));
+    let other = engine.keyspace_with("other", rule).unwrap();
     other.put(b"o", b"plain").unwrap();
     let mut batch = crate::engine::WriteBatch::new();
     batch.put(&other, b"i1", b"ingested");
