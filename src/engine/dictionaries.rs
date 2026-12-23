@@ -1,5 +1,5 @@
-//! Re-evaluate a keyspace dictionary on growth or turnover. Keep every
-//! tenth sampled block out of Zstandard's training data for scoring.
+//! Re-evaluate a keyspace dictionary on growth or turnover. Hold out the
+//! first sample and every tenth thereafter to score Zstandard dictionaries.
 
 use super::*;
 use crate::run::{
@@ -46,8 +46,8 @@ impl Sample {
         self.bytes
     }
 
-    /// Adds `chunk` of `block` for training, or holds the block out. A block
-    /// is compared whole, since a dictionary helps with its beginning most.
+    /// Adds `chunk` of `block` for training, or holds the block out. Score the
+    /// beginning of a held-out block, up to `MAX_HELD_OUT` bytes.
     pub(super) fn push(&mut self, block: &[u8], chunk: std::ops::Range<usize>) {
         if chunk.is_empty() {
             return;

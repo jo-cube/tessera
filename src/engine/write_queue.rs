@@ -13,8 +13,7 @@ use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// Maximum requests applied in one combined group (applier plus drained
-/// tickets). Bounds exclusive state-lock hold time for waiting readers and
-/// tail latency for queued writers.
+/// tickets). The payload limit can end a group earlier.
 pub(super) const GROUP_MAX_REQUESTS: usize = 64;
 
 /// Maximum key and value payload bytes in one combined group, and the largest

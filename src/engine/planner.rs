@@ -1,63 +1,21 @@
-//! Which job a free worker does next, decided from sizes and counts alone.
+//! Schedule frozen tables and work on published rows. The caller supplies
+//! sizes, worker availability and writer activity under the scheduler lock.
+//! The planner tracks job IDs and estimates. The catalog holds the files.
 //!
-//! The planner holds no data, starts no threads and reads no clock. Its caller
-//! tells it what happened and asks for work, under one lock; a call costs
-//! nothing that grows with the store.
+//! A flush can extend packed data directly or add a keyspace's sorted keys
+//! and waiting values to the open wave. Key merges combine neighbouring
+//! rows. A gather packs a sealed part into a stripe. A fold combines packed
+//! stripes or rewrites one. An overlapping bulk write can join the queue
+//! already packed.
 //!
-//! # What it sees
+//! Flushed bytes pay for gathers and folds. Workers can run ahead of this
+//! credit. [`Limits`] can stop further flushes if the work falls behind.
+//! See the Workers section of `ARCHITECTURE.md` for priorities.
 //!
-//! Writers fill *tables*. Within each keyspace data then ages through two
-//! forms, newest on top:
-//!
-//! ```text
-//! tables ─flush→ key runs, values waiting ─gather→ stripes ─fold→ fewer stripes
-//!                  └─merge─┘ (keys only)
-//! ```
-//!
-//! A *stripe* is one sorted sequence of whole records, in many files. All
-//! tables flushed since the last seal form the *wave*; sealing it hands every
-//! keyspace's part of it to a gather.
-//!
-//! # The rule
-//!
-//! A record is compressed by its flush, its gather and each fold, so a wave is
-//! as large as memory for waiting values allows and folds are wide and late.
-//! A free worker takes the first of these:
-//!
-//! 1. a merge of eight neighbouring key runs, which is cheap and keeps the
-//!    number of runs a reader meets low;
-//! 2. a piece of a gather, then of a needed fold, that writers *owe*: each
-//!    byte flushed pays for a share of each, slightly more than ends it in
-//!    time;
-//! 3. a slice of the oldest table;
-//! 4. gathers and needed folds ahead of what is owed, then folds that only
-//!    tidy up, with half of the workers at most while writers press.
-//!
-//! Paying as data arrives finishes a gather before the next wave is full and a
-//! needed fold before its stripes are too many, so writers slow down evenly.
-//! The ceilings in [`Limits`] hold if the estimate behind that fails: flushes
-//! pause at them, tables fill up and writers wait, and the work that lifts the
-//! ceiling is then the first on offer.
-//!
-//! Reservations grow with the raw store. [`Writers`] determines how many
-//! workers can get ahead of the work due. Fold a wide suffix once its newer
-//! stripes match or outweigh its oldest. The remaining suffixes at least
-//! double going back, apart from a few recent stripes. A final pass
-//! and earlier, smaller folds use credit from input or uninterrupted quiet.
-//!
-//! # What it relies on
-//!
-//! - Sizes are raw bytes as tables charge them, whatever the size of a record.
-//!   They may be estimates.
-//! - Tables become key runs in age order, whole.
-//! - A piece is the `index`-th of `of` key intervals of about equal size. The
-//!   first claim proposes a count. The caller installs the actual count
-//!   with the cuts before siblings start, and replaces inputs by the output
-//!   interval by interval, at the inputs' age. A reader of a key meets either
-//!   the inputs or the output.
-//! - A claimed piece comes back exactly once, through [`Planner::finish_slice`],
-//!   [`Planner::finish`] or [`Planner::give_back`]. Delaying the retry of a
-//!   piece that failed is the caller's business.
+//! The first claim proposes a piece count. The caller installs the actual
+//! cuts and count before siblings start. Each piece replaces its input
+//! interval at the same age. Return claims through [`Planner::finish_slice`],
+//! [`Planner::finish`] or [`Planner::give_back`].
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ops::Range;

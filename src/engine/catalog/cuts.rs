@@ -170,8 +170,8 @@ pub(super) fn choose(
     }
     // Rows come sorted, which a stable sort merges instead of starting over.
     samples.sort_by(|a, b| a.0.cmp(&b.0));
-    // A heavy version chain has one possible boundary, however many
-    // samples landed on it. Reserve distinct fences for later pieces.
+    // The same key sampled in several rows gives only one boundary.
+    // Reserve distinct fences for later pieces.
     samples.dedup_by(|a, b| {
         if a.0 != b.0 {
             return false;

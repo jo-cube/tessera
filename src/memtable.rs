@@ -51,27 +51,6 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Value};
-
-/// One update visible at its sequence number.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Record<'a> {
-    /// The reconstructed user key.
-    pub key: &'a [u8],
-    /// The record's sequence number.
-    pub seq: u64,
-    /// The record's value or tombstone.
-    pub value: Value<'a>,
-}
-
-/// The sequence number and payload of a record that a lookup found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Version<'a> {
-    /// The record's sequence number.
-    pub seq: u64,
-    /// The record's value or tombstone.
-    pub value: Value<'a>,
-}
-
 use crate::chunk::ChunkPool;
 
 mod arena;
@@ -88,6 +67,26 @@ pub(crate) mod credit;
 mod fixtures;
 #[cfg(test)]
 mod tests;
+
+/// One update visible at its sequence number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Record<'a> {
+    /// The stored key, including any keyspace prefix.
+    pub key: &'a [u8],
+    /// The record's sequence number.
+    pub seq: u64,
+    /// The record's value or tombstone.
+    pub value: Value<'a>,
+}
+
+/// The sequence number and payload of a record that a lookup found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Version<'a> {
+    /// The record's sequence number.
+    pub seq: u64,
+    /// The record's value or tombstone.
+    pub value: Value<'a>,
+}
 
 /// Bytes charged per key beyond the key and its value.
 ///

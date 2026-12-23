@@ -8,15 +8,14 @@
 //! never holds the pool while choosing cuts, building a file, training a
 //! dictionary or releasing a replaced picture.
 //!
-//! Nobody waits for ever:
-//! - A worker waits only for other workers, for a deadline, or because there
-//!   is nothing to do. It never waits for a writer or a reader to let go of
-//!   memory: with nothing under way it builds in what is left, or parks.
-//! - A writer waits for workers: for room in the cohort queue, or on `done`
-//!   for memory. Workers tell both after each publication, when they come to
-//!   rest or park, and on failure. Then the writer goes on or gets an error.
-//! - A failed task goes back to the planner. Whoever sees the failure first
-//!   resumes the pool, so the work is tried again once per request.
+//! Workers can wait for other workers or a deadline. With no work in flight
+//! and too little room they can park. Publication, parking and failures
+//! wake writers to check progress and admission again.
+//!
+//! An ordinary build failure can return its claim and pause the pool until
+//! a writer observes the error. A panic in scheduling can break the pool
+//! permanently. In that case even a checkpoint cannot rely on the schedule.
+
 use super::*;
 use crate::ledger::Account;
 use crate::run::{DictionaryContext, RunBuilder, SharedDictionary, waiting};

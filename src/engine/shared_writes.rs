@@ -1,9 +1,7 @@
-//! Writes an operation makes to memory that other threads of the engine
-//! also use, counted on the calling thread. Each such write can move a
-//! cache line between cores, so these counts bound how well an operation
-//! scales with cores. A lock acquisition counts once (its release writes
-//! the same line). Counted only with the `diagnostics` feature; otherwise
-//! [`note`] does nothing.
+//! With `diagnostics`, count selected writes to shared memory on the calling
+//! thread. Count a lock acquisition once, including its release. These counts
+//! identify possible contention. They do not measure cache line transfers.
+//! Without that feature [`note`] does nothing.
 
 /// Where a counted write lands.
 #[derive(Clone, Copy)]

@@ -4,7 +4,7 @@
 //! with each other; they promise nothing.
 //!
 //! Run on request:
-//! `cargo test --release planner::simulation -- --ignored --nocapture`
+//! `scripts/validate.sh exec 900 just work-counts`
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;

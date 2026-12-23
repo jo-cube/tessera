@@ -1,6 +1,6 @@
 //! Build private packed files and publish all affected keyspaces together.
 //! Drain earlier cohorts, overlapping active keys and pending extensions.
-//! A gate on keys rewritten during the drain ensures the next drain is final.
+//! A key gate can prevent fresh overlap until publication or memory relief.
 use super::batch::BatchSize;
 use super::*;
 use crate::run::RunBuilder;
@@ -200,8 +200,7 @@ impl Core {
         Ok(())
     }
 
-    /// Builds sorted, unique records into runs of their own keyspace, with
-    /// placeholder sequences.
+    /// Builds one or more packed runs per keyspace from sorted, unique records.
     fn build_ingestion<'a>(
         &self,
         records: impl Iterator<Item = (u32, &'a [u8], Value<'a>)>,

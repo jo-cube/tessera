@@ -1,11 +1,9 @@
-//! The engine's memory ledger: one total, kept per account. Each holder
-//! carries a [`Charge`] that gives its bytes back when dropped, so nothing is
-//! counted twice and nothing outlives its holder. Totals are read without a
-//! lock. Worker progress wakes writers waiting for memory.
+//! The ledger tracks memory by account. Dropping a [`Charge`] releases its
+//! bytes. Sampling the totals during a transfer may count both sides.
+//! The allowance for queued copies is separate from these totals.
 //!
-//! Pool slack is read from partitioned counters: changing used bytes shares
-//! no cache line with writers in other partitions. Memtable families carry
-//! their credit through rotation and the last snapshot's drop.
+//! Pool slack uses partitioned counters. Memtable credit follows a table
+//! through rotation until its last owner drops it.
 
 use std::fmt;
 use std::sync::atomic::{
