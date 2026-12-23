@@ -129,16 +129,13 @@ fn memo_uses_two_existing_bounded_buffers_and_trims_oversized_records() {
     assert!(workspace.capacity() <= 2 * limit);
 }
 
-fn share(workspace: &mut LookupWorkspace, buffer: usize) -> Arc<super::super::cache::CachedBlock> {
+fn share(workspace: &mut LookupWorkspace, buffer: usize) -> Arc<CachedBlock> {
     let slot = &mut workspace.buffers[buffer];
     assert!(
         slot.shared.is_none(),
         "the block was decoded into owned scratch"
     );
-    let shared = Arc::new(super::super::cache::CachedBlock::new(
-        &std::mem::take(&mut slot.owned),
-        false,
-    ));
+    let shared = Arc::new(CachedBlock::new(&std::mem::take(&mut slot.owned), false));
     slot.share(Arc::clone(&shared));
     shared
 }
