@@ -243,6 +243,8 @@ fn run_reader_point(
         (span, results, written)
     });
     let total_ops: u64 = results.iter().map(|r| r.1).sum();
+    assert!(total_ops > 0, "no reads in {case}");
+    span.finish(out, case, total_ops as usize, 0);
     let total_bad: usize = results.iter().map(|r| r.2).sum();
     let total_dec: u64 = results.iter().map(|r| r.3).sum();
     let total_blk: u64 = results.iter().map(|r| r.4).sum();
@@ -250,7 +252,6 @@ fn run_reader_point(
     results.iter().for_each(|r| h.add(&r.0).unwrap());
 
     out.emit(case, "threads", threads);
-    span.finish(out, case, total_ops as usize, 0);
     out.lat(case, &h);
     out.emit(case, "errors", total_bad);
     if with_writer {
@@ -378,7 +379,7 @@ pub fn writer_scale(data: &Data, out: &Out) {
             ] {
                 out.emit(case, name, format!("{:.6}", ns as f64 / 1e9));
             }
-            crate::gate(&store, data, &mut Rng(0x7772_6974_65), out, case);
+            crate::gate(&store, data, &mut Rng(0x0077_7269_7465), out, case);
         }
     }
 }

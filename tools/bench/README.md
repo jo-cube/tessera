@@ -225,7 +225,7 @@ Dataset A is 1 GiB of grouped JSON; B is 512 MiB of weak-locality JSON; C is
 512 MiB of small records (20-byte structured keys, ~52-byte compact JSON
 values, 64 keys per 8-byte group prefix). All are generated before timing.
 Regular workloads use shuffled 256-record write batches, 50% updates and 2%
-deletes, a 220k-key point-read set with 10% misses, multi-get batches of
+deletes, a 220k-key point-read set with 20k misses, multi-get batches of
 100 random or adjacent keys, 20k prefix scans per case, and 64 MiB sorted bulk
 batches: Tessera writes each as one `WriteBatch`, which it builds into runs
 outside its lock, and RocksDB ingests each as an SST file. Four-thread point
@@ -261,7 +261,8 @@ Additional selectable cases:
   memory for synthetic Tessera stores opened with the suite options.
 - `layers` pins snapshots of the same keys in the active table, waiting
   files and packed files. Compare a point read, 100-key batch, first row,
-  full prefix and bounded range at one and four threads. It runs once for
+  full prefix and bounded range at one and four threads. This fixed probe
+  uses its own partitioning and table size, independent of suite settings. It runs once for
   Tessera under the first dataset label, with a 175 ms window per row.
 - `items` runs in its own child, once per engine under the first dataset
   label, even when selected with other cases. It runs
@@ -270,7 +271,8 @@ Additional selectable cases:
   `TESSERA_BENCH_ITEMS` items (default 8,192, divided by
   `TESSERA_BENCH_SCALE`) of 100 to 2,000 records, uniform by item, keyed
   `<item:8 hex>/<location:8 hex>` with 19-byte values. Every record is
-  generated from its item and index, so no input is held in memory. The load
+  generated from its item and index. Use `generate_queries_us` for the
+  cost of preparing the fixed point query sample. The load
   writes items in shuffled order, each item's records together, in 256-record
   batches, then drains. Choose `TESSERA_BENCH_ITEM_RULE=hashed` (default),
   `until` (route and filter by the first slash) or `filter` (filter only).
@@ -294,9 +296,8 @@ sampled keys and 200 group scans after each load and update.
 The result CSV samples `engine_footprint_mib` before asking the allocator to
 return free pages and `engine_footprint_relieved_mib` immediately afterward.
 Both use the same pre-engine footprint reference and RAM-disk adjustment.
-The native adapter requests relief with `malloc_zone_pressure_relief` on macOS
-and `malloc_trim` on glibc Linux. The relieved row is omitted where the
-allocator relief call is unavailable. Relief can affect later samples in the
+The native adapter requests relief with `malloc_zone_pressure_relief` on macOS.
+Relief can affect later samples in the
 same process.
 
 ## Configuration

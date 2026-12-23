@@ -255,6 +255,19 @@ fn wait_quiet(
     }
 }
 
+fn watch_memory() {
+    thread::spawn(|| {
+        loop {
+            let used = rss() + disk_used();
+            if used > LIMIT {
+                eprintln!("ABORT: RSS + RAM disk {} MiB exceeds the limit", used >> 20);
+                std::process::exit(79);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    });
+}
+
 fn disk_used() -> u64 {
     if !cfg!(rocksdb) {
         return 0;
@@ -611,6 +624,7 @@ fn case(ds: char, engine: &str, outdir: &str, cases: &str) {
     let out = Out {
         prefix: format!("{ds},{engine}"),
     };
+    watch_memory();
     if cases == "layers" {
         return read_layers(&out);
     }
@@ -637,16 +651,6 @@ fn case(ds: char, engine: &str, outdir: &str, cases: &str) {
     );
     let memory = MemoryReference::capture();
     memory.emit(&out);
-    thread::spawn(|| {
-        loop {
-            let used = rss() + disk_used();
-            if used > LIMIT {
-                eprintln!("ABORT: RSS + RAM disk {} MiB exceeds the limit", used >> 20);
-                std::process::exit(79);
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-    });
     let dir = if engine == "tessera" {
         format!("{outdir}/{ds}-{engine}")
     } else {
@@ -903,7 +907,7 @@ fn expect(data: &Data, i: u32) -> Option<usize> {
         .flatten()
 }
 
-/// 200k random live keys plus 10% misses, in random order.
+/// 200k random live keys plus 20k misses, in random order.
 fn read_keys(data: &Data, rng: &mut Rng) -> (Vec<KeyBuf>, Vec<u32>) {
     let mut v = Vec::with_capacity(220_000);
     while v.len() < 200_000 {
@@ -942,10 +946,11 @@ fn timed_reads(
                     let mut reader = store.reader();
                     let mut h = hist();
                     let mut batches = keys.chunks(batch_size).zip(want.chunks(batch_size)).cycle();
+                    let mut bad = 0;
                     let warm_until = Instant::now() + Duration::from_millis(150);
                     while Instant::now() < warm_until {
                         let (keys, want) = batches.next().unwrap();
-                        op(&mut reader, keys, want, &mut h);
+                        bad += op(&mut reader, keys, want, &mut h);
                     }
                     h.reset();
                     ready.wait();
@@ -954,7 +959,7 @@ fn timed_reads(
                         Span::new()
                     });
                     let until = span.t + Duration::from_millis(600);
-                    let (mut ops, mut bad) = (0, 0);
+                    let mut ops = 0;
                     while Instant::now() < until {
                         let (keys, want) = batches.next().unwrap();
                         bad += op(&mut reader, keys, want, &mut h);
@@ -969,10 +974,9 @@ fn timed_reads(
             .map(|h| h.join().unwrap())
             .collect::<Vec<_>>()
     });
-    start
-        .get()
-        .unwrap()
-        .finish(out, case, parts.iter().map(|p| p.1).sum(), 0);
+    let ops = parts.iter().map(|p| p.1).sum();
+    assert!(ops > 0, "no reads in {case}");
+    start.get().unwrap().finish(out, case, ops, 0);
     let mut h = hist();
     for (part, _, _) in &parts {
         h.add(part).unwrap();
@@ -1204,6 +1208,7 @@ fn read_layers(out: &Out) {
                         .reduce(|(n, t), (m, u)| (n + m, t.max(u)))
                         .unwrap()
                 });
+                assert!(total > 0, "no reads in {name}");
                 out.emit(
                     &name,
                     "ops_s",

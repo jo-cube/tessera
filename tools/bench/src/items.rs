@@ -156,18 +156,8 @@ pub fn run(engine: &str, out: &Out) {
         "r-small" => Store::rocks(&dir, r_small_cache),
         _ => Store::rocks(&dir, raw as u64 * 5 / 4),
     };
-    thread::spawn(|| {
-        loop {
-            if crate::rss() + crate::disk_used() > crate::LIMIT {
-                eprintln!("ABORT: RSS + RAM disk exceeds the limit");
-                std::process::exit(79);
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-    });
-
     let span = Span::new();
-    write_items(&store, order.iter().copied(), 0);
+    assert_eq!(write_items(&store, order.iter().copied(), 0), n);
     store.drain();
     span.finish(out, "items_load", n, raw);
     if let Ok(ms) = std::env::var("TESSERA_BENCH_QUIET_MS") {
@@ -192,11 +182,12 @@ pub fn run(engine: &str, out: &Out) {
         out.emit(case, "held_bytes", s.held_bytes);
         let shape = tessera::diagnostics::streaming_shape(e);
         let per_stripe: Vec<String> = shape.runs_per_stripe.iter().map(usize::to_string).collect();
-        out.emit(case, "runs_per_stripe", per_stripe.join("|"));
+        out.emit(case, "runs_per_stripe", per_stripe.join(";"));
         out.emit(case, "max_overlap", s.max_overlap);
     }
 
     // Settled reads at one and four threads.
+    let query_setup = Instant::now();
     let mut scan_order: Vec<u32> = (0..count).collect();
     Rng(0x6974_7363 ^ u64::from(count)).shuffle(&mut scan_order);
     let mut phases = Vec::new();
@@ -220,12 +211,18 @@ pub fn run(engine: &str, out: &Out) {
             }
         }
     }
+    out.emit(
+        case,
+        "generate_queries_us",
+        query_setup.elapsed().as_micros(),
+    );
     let keys = &keys;
     for (name, queries) in phases {
         for threads in [1usize, 4] {
             let row = &format!("items_{name}_{threads}t");
             let before = store.engine().map(|e| e.stats());
             let barrier = std::sync::Barrier::new(threads + 1);
+            let start = &std::sync::OnceLock::new();
             let stop = AtomicBool::new(false);
             thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(threads);
@@ -239,12 +236,15 @@ pub fn run(engine: &str, out: &Out) {
                         let mut idx = (tid * queries.len()) / threads;
                         let (mut ops, mut bad) = (0u64, 0usize);
                         barrier.wait();
+                        start.get_or_init(Instant::now);
                         while !stop.load(Ordering::Relaxed) {
                             let item = queries[idx];
                             if name == "get" {
                                 let k = keys[idx];
                                 let t0 = Instant::now();
-                                bad += usize::from(!store.get(&k, &mut r, |v| v.is_some()));
+                                bad += usize::from(
+                                    !store.get(&k, &mut r, |v| v.is_some_and(|v| v.len() == 19)),
+                                );
                                 rec(&mut h, t0);
                             } else {
                                 let pre = prefix(item);
@@ -267,7 +267,7 @@ pub fn run(engine: &str, out: &Out) {
                     }));
                 }
                 barrier.wait();
-                let started = Instant::now();
+                let started = *start.get_or_init(Instant::now);
                 thread::sleep(Duration::from_millis(650));
                 stop.store(true, Ordering::Relaxed);
                 let mut blocks = 0u64;
