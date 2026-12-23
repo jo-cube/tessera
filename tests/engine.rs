@@ -29,8 +29,8 @@ fn scan_prefix(snapshot: &Snapshot, ks: &Keyspace, prefix: &[u8]) -> Vec<Live> {
     let mut reader = snapshot.reader();
     let mut scan = reader.prefix(ks, prefix);
     let mut out = Vec::new();
-    while let Some(record) = scan.next_record().unwrap() {
-        out.push((record.key.to_vec(), record.value.to_vec()));
+    while let Some((key, value)) = scan.next().unwrap() {
+        out.push((key.to_vec(), value.to_vec()));
     }
     out
 }
@@ -356,8 +356,8 @@ fn concurrent_writers_flush_full_tables_once_and_snapshots_stay_coherent() {
                 for writer in 0..WRITERS {
                     let mut scan = reader.prefix(&ks, &[writer]);
                     let mut next = 0u32;
-                    while let Some(record) = scan.next_record().unwrap() {
-                        assert_eq!(record.key, key(writer, next), "a gap in writer {writer}");
+                    while let Some((found, _)) = scan.next().unwrap() {
+                        assert_eq!(found, key(writer, next), "a gap in writer {writer}");
                         next += 1;
                     }
                     seen += u64::from(next);
@@ -512,7 +512,7 @@ fn reads_through_a_snapshot_see_one_state() {
     let snapshot = engine.snapshot();
     ks.put(b"a", b"later").unwrap();
     ks.put(b"b", b"later").unwrap();
-    assert_eq!(snapshot.value(b"a"), Some(b"v".to_vec()));
+    assert_eq!(scan_prefix(&snapshot, &ks, b""), [live(b"a", b"v")]);
     let mut reader = snapshot.reader();
     assert_eq!(reader.get(&ks, b"a").unwrap(), Some(&b"v"[..]));
     assert_eq!(reader.get(&ks, b"b").unwrap(), None);

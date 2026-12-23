@@ -108,13 +108,13 @@ fn pooled_values_are_pinned_and_damaged_pages_fail_closed() {
     Arc::get_mut(&mut broken).unwrap().sources[0].damage();
     assert!(matches!(
         gather(&pool, &[broken], None),
-        Err(Error::Read(ReadError::Corrupt(_)))
+        Err(Error::Read(_))
     ));
     let mut bad = streams.pop().unwrap();
     Arc::get_mut(&mut bad).unwrap().data[0] ^= 1;
     assert!(matches!(
         merge_all(&pool, &[bad], u64::MAX),
-        Err(Error::Read(ReadError::Corrupt(_)))
+        Err(Error::Read(_))
     ));
     let mut truncated = streams.pop().unwrap();
     let keys = Arc::get_mut(&mut truncated).unwrap();

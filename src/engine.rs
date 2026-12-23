@@ -71,7 +71,7 @@ use worker::BackgroundStatus;
 pub use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN};
 pub(crate) use crate::chunk::BuildCounters;
 pub(crate) use crate::memtable::{ENTRY_OVERHEAD, MemoryUsage};
-use crate::run::{LiveRecord, LiveValue, ReadError, Run};
+use crate::run::{CorruptRun, Run};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -84,7 +84,7 @@ use crate::block::{Record, Value, Version};
 use crate::chunk::{ChunkPool, free_reserve};
 use crate::memtable::{FrozenMemtable, Key, Memtable, TableView};
 use crate::run::{
-    BlockCache, Codec, Encoding, LogicalWorkspace, MAX_BLOCK_SIZE, TARGET_BLOCK_COMPRESSED,
+    BlockCache, Codec, Encoding, MAX_BLOCK_SIZE, MergeWorkspace, TARGET_BLOCK_COMPRESSED,
 };
 
 #[cfg(test)]

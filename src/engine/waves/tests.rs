@@ -397,17 +397,15 @@ fn a_writer_restarts_a_refused_flush_without_spending_a_sequence() {
     let calls = attempts.clone();
     *pool.before.lock().unwrap() = Some(Arc::new(move |_| {
         if calls.fetch_add(1, Ordering::Relaxed) == 0 {
-            return Err(CompactionError::OutputLimit { bytes: 2, limit: 1 });
+            return Err(CompactionError::Stale);
         }
         Ok(())
     }));
     ks.put(b"k", b"v").unwrap();
     assert!(matches!(e.flush(), Err(BackgroundError::Failed(_))));
     assert_eq!(attempts.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        ks.put(b"next", b"lost").unwrap_err().kind(),
-        ErrorKind::MemoryLimit
-    );
+    let refused = ks.put(b"next", b"lost").unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Background);
     assert_eq!(ks.get(b"next").unwrap(), None);
     assert_eq!(ks.put_seq(b"next", b"ok").unwrap(), 2);
     e.flush().unwrap();

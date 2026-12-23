@@ -82,7 +82,7 @@ pub struct Run<B> {
     backing: Arc<RunBacking<B>>,
     /// Exact inclusive keys visible through this view, if restricted.
     slice: Option<Box<(Vec<u8>, Vec<u8>)>>,
-    seqs: Seqs,
+    max_seq: u64,
     reclaimable: bool,
 }
 
@@ -194,13 +194,6 @@ pub(super) struct BlockSizes {
     pub settled: Option<SettledCounts>,
 }
 
-/// The smallest and largest sequence numbers of a run's records.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Seqs {
-    pub(crate) min: u64,
-    pub(crate) max: u64,
-}
-
 #[derive(Clone, Debug)]
 struct KeyBounds {
     min: Range<usize>,
@@ -246,7 +239,7 @@ impl<B: AsRef<[u8]>> Run<B> {
     /// [`MAX_BLOCK_LEN`](crate::block::MAX_BLOCK_LEN).
     #[cfg(test)]
     pub fn new(data: B) -> Result<Self, CorruptRun> {
-        let (seqs, reclaimable, sizes) = validate(data.as_ref(), None, None, None)?;
+        let (max_seq, reclaimable, sizes) = validate(data.as_ref(), None, None, None)?;
         let data = RunData::Contiguous(data);
         let view = data.view().expect(VALIDATED);
         let layout = RunLayout::from_view(view);
@@ -273,7 +266,7 @@ impl<B: AsRef<[u8]>> Run<B> {
                 settled: sizes.settled,
             }),
             slice: None,
-            seqs,
+            max_seq,
             reclaimable,
         })
     }
@@ -283,7 +276,7 @@ impl<B: AsRef<[u8]>> Run<B> {
         mut charge: crate::ledger::Charge,
         dictionary: Option<Arc<SharedDictionary>>,
         (filter, prefix_filter): (Option<KeyFilter>, Option<RunPrefixFilter>),
-        seqs: Seqs,
+        max_seq: u64,
         reclaimable: bool,
         sizes: BlockSizes,
     ) -> Self {
@@ -312,7 +305,7 @@ impl<B: AsRef<[u8]>> Run<B> {
                 settled: sizes.settled,
             }),
             slice: None,
-            seqs,
+            max_seq,
             reclaimable,
         };
         charge.resize(run.stored_len() + run.held_bytes());
@@ -382,7 +375,7 @@ impl<B: AsRef<[u8]>> Run<B> {
     /// Returns the largest sequence number of any record in the run, or 0
     /// if it has none. No record in the run is newer.
     pub fn max_seq(&self) -> u64 {
-        self.seqs.max
+        self.max_seq
     }
 
     /// Returns the bytes of the run's key filter, held beside the stored
@@ -489,7 +482,7 @@ impl<B: AsRef<[u8]>> Run<B> {
                 settled: self.backing.settled.clone(),
             }),
             slice: self.slice.clone(),
-            seqs: self.seqs,
+            max_seq: self.max_seq,
             reclaimable: self.reclaimable,
         }
     }
@@ -677,7 +670,7 @@ impl<B: AsRef<[u8]>> Run<B> {
         Self {
             backing: Arc::clone(&self.backing),
             slice: Some(Box::new((first, last))),
-            seqs: self.seqs,
+            max_seq: self.max_seq,
             reclaimable: self.reclaimable,
         }
     }

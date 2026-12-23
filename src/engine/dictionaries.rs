@@ -221,14 +221,12 @@ impl Core {
         picture
             .sample_packed_blocks(packed as usize, &mut sample)
             .and_then(|()| {
-                picture
-                    .sample_waiting_blocks(
-                        limit,
-                        self.target_block_compressed,
-                        self.encoding,
-                        &mut sample,
-                    )
-                    .map_err(Into::into)
+                picture.sample_waiting_blocks(
+                    limit,
+                    self.target_block_compressed,
+                    self.encoding,
+                    &mut sample,
+                )
             })
             .map_err(CompactionError::Read)?;
         // Training outlasts many merges. Let go of what they replace.

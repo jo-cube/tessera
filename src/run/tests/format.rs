@@ -773,11 +773,11 @@ fn runs_work_over_shared_and_borrowed_storage() {
     }
 }
 
-/// A view holds a backing pointer, an optional range pointer, the sequence
-/// bounds and a reclamation flag. Both storage types share the backing.
+/// A view holds a backing pointer, an optional range pointer, the largest
+/// sequence and a reclamation flag. Both storage types share the backing.
 #[test]
-fn run_views_take_five_words_for_owned_and_borrowed_storage() {
-    assert_eq!(size_of::<Run<Vec<u8>>>(), size_of::<[usize; 5]>());
+fn run_views_take_four_words_for_owned_and_borrowed_storage() {
+    assert_eq!(size_of::<Run<Vec<u8>>>(), size_of::<[usize; 4]>());
     assert_eq!(size_of::<Run<&[u8]>>(), size_of::<Run<Vec<u8>>>());
 }
 

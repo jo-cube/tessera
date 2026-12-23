@@ -16,7 +16,7 @@ pub(crate) mod persist;
 mod tests;
 pub(crate) mod values;
 
-use super::{Codec, CorruptRun, ReadError, RunCorruption, dictionary::SharedDictionary};
+use super::{Codec, CorruptRun, RunCorruption, dictionary::SharedDictionary};
 use crate::block::{BuildError, Record, Value, cmp_internal};
 use crate::chunk::ChunkPool;
 use crate::ledger::{Account, Charge};
@@ -32,21 +32,16 @@ pub(crate) type Stream = Arc<Keys>;
 #[derive(Debug)]
 pub(crate) enum Error {
     Build(BuildError),
-    Read(ReadError),
+    Read(CorruptRun),
 }
 impl From<BuildError> for Error {
     fn from(e: BuildError) -> Self {
         Self::Build(e)
     }
 }
-impl From<ReadError> for Error {
-    fn from(e: ReadError) -> Self {
-        Self::Read(e)
-    }
-}
 impl From<CorruptRun> for Error {
     fn from(e: CorruptRun) -> Self {
-        Self::Read(e.into())
+        Self::Read(e)
     }
 }
 fn damaged(offset: usize) -> CorruptRun {
@@ -533,40 +528,29 @@ impl<'a> Heads<'a> {
 
     #[inline]
     fn next(&mut self) -> Result<Option<Entry<'_>>, Error> {
+        let w = self.tree[0] as usize;
+        let Some(first) = self.active[w].as_ref() else {
+            return Ok(None);
+        };
+        let key_head = self.prefixes[w];
+        if key_head >= self.end_head
+            && self
+                .end
+                .is_some_and(|end| first.cursor.key.as_slice() >= end)
+        {
+            return Ok(None);
+        }
+        let (input, m) = (first.input, first.cursor.meta);
+        self.key.set_from(&first.cursor.key);
+        // Pass over the older updates of this key.
         loop {
-            let w = self.tree[0] as usize;
-            let Some(first) = self.active[w].as_ref() else {
-                return Ok(None);
-            };
-            let first_head = self.prefixes[w];
-            if first_head >= self.end_head
-                && self
-                    .end
-                    .is_some_and(|end| first.cursor.key.as_slice() >= end)
+            self.advance_winner()?;
+            let next = self.tree[0] as usize;
+            if self.prefixes[next] != key_head
+                || self.active[next]
+                    .as_ref()
+                    .is_none_or(|h| h.cursor.key.as_slice() != self.key.as_slice())
             {
-                return Ok(None);
-            }
-            self.key.set_from(&first.cursor.key);
-            let key_head = first_head;
-            let mut winner = None;
-            loop {
-                let cur = self.tree[0] as usize;
-                let head = self.active[cur].as_ref().unwrap();
-                let m = head.cursor.meta;
-                if winner.is_none() {
-                    winner = Some((head.input, m));
-                }
-                self.advance_winner()?;
-                let nxt = self.tree[0] as usize;
-                if self.prefixes[nxt] != key_head
-                    || self.active[nxt]
-                        .as_ref()
-                        .is_none_or(|h| h.cursor.key.as_slice() != self.key.as_slice())
-                {
-                    break;
-                }
-            }
-            if let Some((input, m)) = winner {
                 return Ok(Some((self.key.as_slice(), input, m)));
             }
         }

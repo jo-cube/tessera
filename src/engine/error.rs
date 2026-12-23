@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::checkpoint::CheckpointReport;
-use super::{BackgroundError, CompactionError, ReadError, UpdateError};
+use super::{BackgroundError, CompactionError, CorruptRun, UpdateError};
 
 /// `Result` with Tessera's [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -32,7 +32,7 @@ pub enum ErrorKind {
     Locked,
     /// A filesystem or thread startup failure.
     Io,
-    /// Stored data failed a check, or two copies of one update disagree.
+    /// Stored data failed a check.
     Corruption,
     /// The engine was closed.
     Stopped,
@@ -218,8 +218,6 @@ impl From<Error> for io::Error {
 impl From<UpdateError> for Error {
     fn from(error: UpdateError) -> Self {
         let kind = match &error {
-            #[cfg(test)]
-            UpdateError::Compaction(CompactionError::OutputLimit { .. }) => ErrorKind::MemoryLimit,
             UpdateError::Compaction(_) => ErrorKind::Corruption,
             UpdateError::Rejected(_) => ErrorKind::InvalidInput,
             UpdateError::MemoryLimit { .. } => ErrorKind::MemoryLimit,
@@ -231,20 +229,15 @@ impl From<UpdateError> for Error {
     }
 }
 
-impl From<ReadError> for Error {
-    fn from(error: ReadError) -> Self {
+impl From<CorruptRun> for Error {
+    fn from(error: CorruptRun) -> Self {
         Self::new(ErrorKind::Corruption, error.to_string())
     }
 }
 
 impl From<CompactionError> for Error {
     fn from(error: CompactionError) -> Self {
-        let kind = match error {
-            CompactionError::Read(_) | CompactionError::Stale => ErrorKind::Corruption,
-            #[cfg(test)]
-            CompactionError::OutputLimit { .. } => ErrorKind::MemoryLimit,
-        };
-        Self::new(kind, error.to_string())
+        Self::new(ErrorKind::Corruption, error.to_string())
     }
 }
 

@@ -218,7 +218,6 @@ impl RecordWalk {
                 .payload_bytes
                 .saturating_add(self.key.len() + block.width());
             self.seq = 0;
-            self.min_seq = 0;
             self.record_count += 1;
         }
         if position.state.meta != block.bases() {

@@ -14,7 +14,7 @@ impl Run<Vec<u8>> {
 
     #[cfg(test)]
     pub(crate) fn recover_in(data: Vec<u8>, pool: &ChunkPool) -> Result<(Self, u64), CorruptRun> {
-        let (seqs, reclaimable, sizes) = validate(&data, None, None, None)?;
+        let (max_seq, reclaimable, sizes) = validate(&data, None, None, None)?;
         let mut hashes = KeyHashes::new();
         {
             let mut workspace = ReadWorkspace::new();
@@ -25,7 +25,7 @@ impl Run<Vec<u8>> {
             }
         }
         let filters = (hashes.finish(), None);
-        Self::pack_recovered(data, pool, None, filters, seqs, reclaimable, sizes)
+        Self::pack_recovered(data, pool, None, filters, max_seq, reclaimable, sizes)
     }
 
     #[cfg(test)]
@@ -66,10 +66,10 @@ impl Run<Vec<u8>> {
             .as_ref()
             .zip(rule)
             .map(|(pf, rule)| (pf.filter(), rule, pf.levels()));
-        let (seqs, reclaimable, sizes) =
+        let (max_seq, reclaimable, sizes) =
             validate(&data, filter.as_ref(), checked, dictionary.as_deref())?;
         let filters = (filter, prefix_filter);
-        Self::pack_recovered(data, pool, dictionary, filters, seqs, reclaimable, sizes)
+        Self::pack_recovered(data, pool, dictionary, filters, max_seq, reclaimable, sizes)
     }
 
     fn pack_recovered(
@@ -77,7 +77,7 @@ impl Run<Vec<u8>> {
         pool: &ChunkPool,
         dictionary: Option<Arc<SharedDictionary>>,
         filter: (Option<KeyFilter>, Option<RunPrefixFilter>),
-        seqs: Seqs,
+        max_seq: u64,
         reclaimable: bool,
         sizes: BlockSizes,
     ) -> Result<(Self, u64), CorruptRun> {
@@ -98,11 +98,11 @@ impl Run<Vec<u8>> {
             charge,
             dictionary,
             filter,
-            seqs,
+            max_seq,
             reclaimable,
             sizes,
         );
-        Ok((run, seqs.max))
+        Ok((run, max_seq))
     }
 }
 
@@ -269,7 +269,7 @@ pub(super) fn validate(
     filter: Option<&KeyFilter>,
     prefix_filter: Option<(&KeyFilter, crate::PrefixFilter, u64)>,
     dictionary: Option<&SharedDictionary>,
-) -> Result<(Seqs, bool, BlockSizes), CorruptRun> {
+) -> Result<(u64, bool, BlockSizes), CorruptRun> {
     let view = RunView {
         dictionary,
         ..RunView::open(bytes)?
@@ -395,15 +395,11 @@ pub(super) fn validate(
             RunCorruption::RecordCountMismatch,
         ));
     }
-    let seqs = Seqs {
-        min: walk.min_seq,
-        max: walk.max_seq,
-    };
     sizes.logical_len = walk.payload_bytes.saturating_add(
         walk.record_count
             .saturating_mul(crate::run::RECORD_INPUT_OVERHEAD),
     );
     sizes.payload_bytes = walk.payload_bytes;
     sizes.settled = SettledCounts::from_blocks(&settled);
-    Ok((seqs, walk.reclaimable, sizes))
+    Ok((walk.max_seq, walk.reclaimable, sizes))
 }

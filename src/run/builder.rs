@@ -11,7 +11,7 @@ use super::storage::{Packing, RunData};
 use super::{
     CorruptRun, FOOTER_LEN, FORMAT_VERSION, MAGIC, MAX_BLOCK_SIZE, TABLE_ENTRY_LEN,
     TARGET_BLOCK_COMPRESSED, TARGET_BLOCK_LEN, frame, raw_block_cap,
-    reader::{BlockSizes, Run, Seqs},
+    reader::{BlockSizes, Run},
 };
 use crate::block::{
     BlockBuilder, BlockPosition, BlockView, BuildError, MAX_KEY_LEN, RESTART_INTERVAL, Value,
@@ -100,7 +100,6 @@ pub struct RunBuilder<'d> {
     largest_block: usize,
     sample_weight: u64,
     raw_block_bytes: u64,
-    min_seq: u64,
     max_seq: u64,
     key_hashes: KeyHashes,
     /// The key prefixes' hashes, if the run gets a prefix filter.
@@ -169,7 +168,6 @@ impl<'d> RunBuilder<'d> {
             largest_block: 0,
             sample_weight: 0,
             raw_block_bytes: 0,
-            min_seq: 0,
             max_seq: 0,
             key_hashes: KeyHashes::new(),
             prefix_hashes: None,
@@ -325,11 +323,6 @@ impl<'d> RunBuilder<'d> {
         self.open_settled &= seq == 0 && value != Value::Tombstone;
         self.last_seq = seq;
         self.pending_key_bytes += key.len();
-        self.min_seq = if self.record_count == 0 {
-            seq
-        } else {
-            self.min_seq.min(seq)
-        };
         self.record_count += 1;
         self.max_seq = self.max_seq.max(seq);
         self.key_hashes.add(key);
@@ -468,7 +461,6 @@ impl<'d> RunBuilder<'d> {
         );
         self.settled.push((1, payload));
         self.record_count += 1;
-        self.min_seq = 0;
         self.block.set_last_key(key);
         self.last_seq = 0;
         self.largest_block = self.largest_block.max(frame.decoded_len);
@@ -554,10 +546,7 @@ impl<'d> RunBuilder<'d> {
                 self.key_hashes.finish(),
                 (self.prefix_hashes).and_then(|hashes| hashes.finish(self.record_count)),
             ),
-            Seqs {
-                min: self.min_seq,
-                max: self.max_seq,
-            },
+            self.max_seq,
             self.reclaimable,
             BlockSizes {
                 logical_len: self.logical_len,

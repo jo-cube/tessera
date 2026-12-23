@@ -51,37 +51,6 @@ impl View {
             Err(_) => Visible::Dropped,
         }
     }
-
-    /// The value `key` had in live keyspace `keyspace`, or `None` if it was
-    /// absent or deleted.
-    #[cfg(test)]
-    pub(super) fn get<'r>(
-        &'r self,
-        keyspace: u32,
-        key: &[u8],
-        logical: &'r mut LogicalWorkspace,
-    ) -> Result<Option<LiveValue<'r>>, ReadError> {
-        let Visible::Live = self.visible(keyspace) else {
-            return Ok(None);
-        };
-        point_read(
-            &self.tables,
-            || self.picture(keyspace),
-            KeyPrefix::new(keyspace),
-            key,
-            &mut logical.key,
-            &mut None,
-            (None, None),
-        )
-    }
-
-    /// The one keyspace live in the view, for tests of one keyspace, or
-    /// `None` if the view was taken before it was created.
-    #[cfg(test)]
-    pub(super) fn only(&self) -> Option<u32> {
-        assert!(self.live_ids.len() <= 1, "at most one live keyspace");
-        self.live_ids.first().copied()
-    }
 }
 
 /// A consistent view of every keyspace of an engine at one moment, from
@@ -122,41 +91,6 @@ impl Snapshot {
     #[cfg(test)]
     pub(crate) fn last_seq(&self) -> u64 {
         self.view.last_seq
-    }
-
-    /// The live records with `prefix` in the one keyspace live in the
-    /// snapshot.
-    #[cfg(test)]
-    pub(crate) fn records(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let (mut lower, mut upper) = (Vec::new(), Vec::new());
-        let (mut logical, mut spare) = (LogicalWorkspace::default(), tables::Scratch::default());
-        let Some(id) = self.view.only() else {
-            return Vec::new();
-        };
-        let (limit, _) =
-            Bounds::Prefix(prefix).copy_into(KeyPrefix::new(id), &mut lower, &mut upper);
-        let mut scratch = None;
-        let mut scan = Scan::new(
-            &self.view.tables,
-            self.view.picture(id),
-            (limit, None),
-            &mut logical,
-            &mut spare,
-            &mut scratch,
-        );
-        let mut out = Vec::new();
-        while let Some(record) = scan.next_record().unwrap() {
-            out.push((record.key.to_vec(), record.value.to_vec()));
-        }
-        out
-    }
-
-    /// The value of `key` in the one keyspace live in the snapshot.
-    #[cfg(test)]
-    pub(crate) fn value(&self, key: &[u8]) -> Option<Vec<u8>> {
-        let mut logical = LogicalWorkspace::default();
-        let found = self.view.get(self.view.only()?, key, &mut logical);
-        found.unwrap().map(|found| found.value.to_vec())
     }
 }
 
@@ -259,7 +193,7 @@ impl Core {
             (self.blocks.as_deref(), Some(self)),
         );
         pins.put(self, cache);
-        Ok(result?.map(|found| found.value))
+        Ok(result?)
     }
 
     pub(super) fn snapshot(&self) -> View {
@@ -279,16 +213,16 @@ fn point_read<'r, 'p>(
     value: &'r mut Vec<u8>,
     point: &mut Option<Box<catalog::read::Point>>,
     (blocks, latest): (Option<&BlockCache>, Option<&Core>),
-) -> Result<Option<LiveValue<'r>>, ReadError> {
+) -> Result<Option<&'r [u8]>, CorruptRun> {
     let copy = |v: Version<'_>, value: &mut Vec<u8>| {
         let Value::Bytes(bytes) = v.value else {
-            return None;
+            return false;
         };
         value.clear();
         value.extend_from_slice(bytes);
-        Some(v.seq)
+        true
     };
-    let seq = if let Some(hit) = tables::lookup(tables, prefix.key(key), |v| copy(v, value)) {
+    let live = if let Some(hit) = tables::lookup(tables, prefix.key(key), |v| copy(v, value)) {
         hit
     } else if let Some(picture) = picture() {
         let records = latest.and_then(|core| core.records.as_ref());
@@ -297,8 +231,7 @@ fn point_read<'r, 'p>(
             value.extend_from_slice(prefix.as_bytes());
             value.extend_from_slice(key);
             if let Some(present) = records.get(value, 0, picture.generation) {
-                // Only snapshot tests inspect sequence numbers.
-                return Ok(present.then_some(LiveValue { seq: 0, value }));
+                return Ok(present.then_some(value));
             }
         }
         let found = point.get_or_insert_default().lookup(picture, key, blocks)?;
@@ -311,14 +244,11 @@ fn point_read<'r, 'p>(
             });
             records.insert(value, picture.generation, bytes);
         }
-        found.and_then(|v| copy(v, value))
+        found.is_some_and(|v| copy(v, value))
     } else {
-        None
+        false
     };
-    Ok(seq.map(|seq| LiveValue {
-        seq,
-        value: &*value,
-    }))
+    Ok(live.then_some(value))
 }
 
 impl ReaderCache {
@@ -348,7 +278,7 @@ impl ReaderCache {
 /// Buffers a reader decodes and copies into, reused per thread and engine.
 #[derive(Default)]
 pub(super) struct Buffers {
-    pub(super) logical: LogicalWorkspace,
+    pub(super) merge: MergeWorkspace,
     pub(super) value: Vec<u8>,
     pub(super) point: Option<Box<catalog::read::Point>>,
     pub(super) multi: multi::Workspace,
@@ -370,7 +300,7 @@ const RETAINED_BYTES: usize = crate::run::RETAINED_BUFFER_BYTES;
 
 impl Buffers {
     fn retained_bytes(&self) -> usize {
-        self.logical.retained_bytes()
+        self.merge.retained_bytes()
             + self.scan_scratch.as_ref().map_or(0, |s| s.retained_bytes())
             + self
                 .point
@@ -408,7 +338,7 @@ impl Buffers {
             self.scan_scratch = None;
         }
         self.scan_tables.trim(RETAINED_BYTES);
-        self.logical.trim(RETAINED_BYTES);
+        self.merge.trim(RETAINED_BYTES);
         self.multi.trim(RETAINED_BYTES);
     }
 }
@@ -759,8 +689,7 @@ impl<'a> Reader<'a> {
                         &mut self.buffers.value,
                         &mut self.buffers.point,
                         (snapshot.blocks.as_deref(), None),
-                    )?
-                    .map(|found| found.value)),
+                    )?),
                     Visible::Later => Ok(None),
                     Visible::Dropped => Err(Error::keyspace_dropped(keyspace.name())),
                 }
@@ -874,7 +803,7 @@ impl<'a> Reader<'a> {
         } = self;
         let Buffers {
             dir_cache,
-            logical,
+            merge,
             scan_tables,
             scan_scratch,
             lower,
@@ -925,7 +854,7 @@ impl<'a> Reader<'a> {
             tables,
             picture,
             (limit, probe.as_ref()),
-            logical,
+            merge,
             scan_tables,
             scan_scratch,
         );
@@ -952,8 +881,7 @@ impl<'a> Reader<'a> {
     /// The buffers' counters since they were created.
     #[cfg(any(test, feature = "diagnostics"))]
     fn cumulative(&self) -> ReaderCounters {
-        let Buffers { logical, multi, .. } = &self.buffers;
-        let merge = &logical.merge;
+        let Buffers { merge, multi, .. } = &self.buffers;
         let mut total = ReaderCounters {
             blocks_loaded: merge.blocks_loaded() + multi.blocks_loaded(),
             values_loaded: merge.values_loaded() + multi.values_loaded(),
@@ -1375,13 +1303,16 @@ pub struct Scan<'r> {
     error: Option<Error>,
 }
 
+/// A key and its value.
+type Live<'a> = (&'a [u8], &'a [u8]);
+
 enum Lower<'a> {
     Picture(catalog::read::Scan<'a>),
     Empty,
 }
 
 impl Lower<'_> {
-    fn advance(&mut self) -> Result<(), ReadError> {
+    fn advance(&mut self) -> Result<(), CorruptRun> {
         match self {
             Self::Picture(scan) => {
                 while scan.advance()? && scan.head().is_some_and(|(_, delete)| delete) {}
@@ -1396,18 +1327,18 @@ impl Lower<'_> {
             Self::Empty => None,
         }
     }
-    fn live(&mut self) -> Result<Option<LiveRecord<'_>>, ReadError> {
+    fn live(&mut self) -> Result<Option<Live<'_>>, CorruptRun> {
         match self {
             Self::Picture(scan) => {
                 let Record {
                     key,
-                    seq,
                     value: Value::Bytes(value),
+                    ..
                 } = scan.record()?
                 else {
                     unreachable!("deletions skipped")
                 };
-                Ok(Some(LiveRecord { key, seq, value }))
+                Ok(Some((key, value)))
             }
             Self::Empty => Ok(None),
         }
@@ -1421,7 +1352,7 @@ impl<'r> Scan<'r> {
         tables: &'r [TableView],
         picture: Option<&'r catalog::Picture>,
         (limit, prefix_probe): (Limit<'r>, Option<&crate::run::PrefixProbe>),
-        logical: &'r mut LogicalWorkspace,
+        merge: &'r mut MergeWorkspace,
         table_scratch: &'r mut tables::Scratch,
         scratch: &'r mut Option<Box<catalog::read::Scratch>>,
     ) -> Self {
@@ -1432,12 +1363,12 @@ impl<'r> Scan<'r> {
                 limit.start,
                 limit.end,
                 prefix_probe,
-                &mut logical.merge,
+                merge,
                 scratch.get_or_insert_default(),
             ) {
                 Ok(scan) => Lower::Picture(scan),
                 Err(e) => {
-                    error = Some(ReadError::from(e).into());
+                    error = Some(e.into());
                     Lower::Empty
                 }
             }
@@ -1468,11 +1399,10 @@ impl<'r> Scan<'r> {
         if let Some(error) = &self.error {
             return Err(Error::new(error.kind(), error.to_string()));
         }
-        Ok(self.next_record()?.map(|record| (record.key, record.value)))
+        Ok(self.next_live()?)
     }
 
-    /// The next live record, with its sequence number.
-    pub(super) fn next_record(&mut self) -> Result<Option<LiveRecord<'_>>, ReadError> {
+    fn next_live(&mut self) -> Result<Option<Live<'_>>, CorruptRun> {
         loop {
             if self.runs_stale {
                 self.runs.advance()?;
@@ -1503,13 +1433,9 @@ impl<'r> Scan<'r> {
                 break;
             }
         }
-        Ok(self.tables.record().map(|record| LiveRecord {
-            key: record.key,
-            seq: record.seq,
-            value: match record.value {
-                Value::Bytes(value) => value,
-                Value::Tombstone => unreachable!("deletions are passed over"),
-            },
+        Ok(self.tables.record().map(|record| match record.value {
+            Value::Bytes(value) => (record.key, value),
+            Value::Tombstone => unreachable!("deletions are passed over"),
         }))
     }
 }

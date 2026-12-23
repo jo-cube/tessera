@@ -210,17 +210,13 @@ fn a_flush_failure_before_a_wide_group_applies_reaches_its_writers() {
         expect(&rx, Event::Leading);
         let second = scope.spawn(|| engine.write(&follower));
         expect(&rx, Event::Queued);
-        *engine.core.waves.before.lock().unwrap() = Some(Arc::new(|_| {
-            Err(CompactionError::OutputLimit { bytes: 2, limit: 1 })
-        }));
+        *engine.core.waves.before.lock().unwrap() = Some(Arc::new(|_| Err(CompactionError::Stale)));
         assert!(matches!(engine.flush(), Err(BackgroundError::Failed(_))));
         *engine.core.waves.before.lock().unwrap() = None;
         release.send(()).unwrap();
         for writer in [first, second] {
-            assert_eq!(
-                writer.join().unwrap().unwrap_err().kind(),
-                ErrorKind::MemoryLimit
-            );
+            let refused = writer.join().unwrap().unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::Background);
         }
     });
     assert_eq!(engine.core.current_seq(), 1);

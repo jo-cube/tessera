@@ -142,7 +142,7 @@ impl Workspace {
         tables: impl Fn(usize) -> &'a [TableView],
         picture: Option<&catalog::Picture>,
         records: Option<&RecordCache>,
-    ) -> Result<(), ReadError> {
+    ) -> Result<(), CorruptRun> {
         let mut previous: Option<usize> = None;
         self.order.retain(|&i| {
             if let Some(j) = previous
@@ -192,7 +192,7 @@ impl Workspace {
 
     /// Visit files in key order within each row, newest row first. A deletion
     /// decides a key just like a value. Page addresses last only for this cut.
-    fn picture(&mut self, keys: &[&[u8]], picture: &catalog::Picture) -> Result<(), ReadError> {
+    fn picture(&mut self, keys: &[&[u8]], picture: &catalog::Picture) -> Result<(), CorruptRun> {
         use catalog::Data;
         if let Some(waiting) = &mut self.waiting {
             waiting.reset();
@@ -300,7 +300,7 @@ impl Workspace {
         view: &View,
         partition: PartitionKey,
         id: u32,
-    ) -> Result<(), ReadError> {
+    ) -> Result<(), CorruptRun> {
         self.prepare(keys, partition, view.part_ranges.len());
         self.cut(
             keys,

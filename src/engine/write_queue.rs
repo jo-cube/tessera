@@ -1471,7 +1471,7 @@ mod tests {
         *core.waves.before.lock().unwrap() = Some(Arc::new(move |_| {
             if let Some(rx) = proceed.lock().unwrap().take() {
                 rx.recv().unwrap();
-                return Err(CompactionError::OutputLimit { bytes: 2, limit: 1 });
+                return Err(CompactionError::Stale);
             }
             Ok(())
         }));
@@ -1493,10 +1493,8 @@ mod tests {
             wait_for_queued(core, 1);
             resume.send(()).unwrap();
             first.join().unwrap().unwrap();
-            assert_eq!(
-                next.join().unwrap().unwrap_err().kind(),
-                ErrorKind::MemoryLimit
-            );
+            let refused = next.join().unwrap().unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::Background);
         });
         assert_eq!(ks.get(b"earlier").unwrap().unwrap(), b"safe");
         assert_eq!(ks.get(b"first").unwrap().unwrap(), [1; 10000]);

@@ -102,7 +102,7 @@ impl Picture {
         &self,
         limit: usize,
         sample: &mut crate::engine::dictionaries::Sample,
-    ) -> Result<(), crate::run::ReadError> {
+    ) -> Result<(), crate::run::CorruptRun> {
         let runs = self.packed_runs();
         let count: usize = runs.iter().map(|r| r.block_count()).sum();
         if count == 0 || limit == 0 {
