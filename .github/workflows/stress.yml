@@ -37,12 +37,9 @@ jobs:
         with:
           key: stress
       - run: just long
-      - name: Repeat the default suite
+      - name: Repeat concurrency tests alone and under load
         run: |
-          for iteration in $(seq 1 20); do
-            echo "suite iteration=$iteration/20 seed=$TESSERA_TEST_SEED"
-            just test || exit "$?"
-          done
-      - name: Repeat concurrency tests under load
-        run: |
-          just repeat 20 write_queue:: waves::tests::quiet_ waves::tests::low_rate_trickle bounded_concurrent_model partition_tests:: --load
+          filters=(write_queue:: batch::wide::tests:: waves::tests::quiet_
+                   waves::tests::low_rate_trickle bounded_concurrent_model partition_tests::)
+          just repeat 20 "${filters[@]}"
+          just repeat 20 "${filters[@]}" --load

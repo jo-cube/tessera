@@ -29,13 +29,13 @@ CI and `scripts/validate.sh` use the same `justfile` recipes.
 | `just scripts-test` | unit tests for `scripts/release.py` and `tools/bench/ab.py` |
 | `just all` | `fmt`, `clippy`, `test`, `doc`, `examples`, `long`, `package`, `scripts-test` |
 | `just validate [STEP]` | `scripts/validate.sh STEP` |
-| `just bench [ARGS]` | macOS comparison harness (`tools/bench/run.sh`) |
+| `just bench [ARGS]` | macOS benchmarks and portable replay (`tools/bench/run.sh`) |
 | `just release-prep X.Y.Z` | prepare release commit; see [Releasing](releases.md#releasing) |
 
 These are the recipes inside CI and validation. Use the
 [container commands](#container-validation) below for local execution.
 
-`just package` inspects the committed tree, so commit before running it.
+`just package` verifies the built archive and checks its contents. Commit before running it.
 
 The default suite includes bounded mutation tests, a concurrent sequence model
 (20-second process deadline) and a five-keyspace model with drops, snapshots,
@@ -72,11 +72,15 @@ using the block codec model. The runner checks every filter, including
 the load test, against the compiled test list before the first pass. The
 container timeout is `300 + 30 × N` seconds.
 
-PR and push CI run `checks`, `long` and `msrv` in parallel, with the four
-platform jobs depending on `checks`. The weekly Monday `stress` workflow runs
-on Ubuntu: `long` seeded by run number, 20 runs of `just test`, and 20
-`--load` repeats of `write_queue::`, quiet and trickle flushes, `bounded_concurrent_model`
-and `partition_tests::`.
+PR and push CI run `checks`, `long` and `msrv` in parallel. Each platform
+job builds the release library. Linux x86-64 runs its tests in `checks`,
+the other platforms in their matrix jobs. CI also tests the portable replay
+driver on Linux and the synthetic driver on macOS arm64, both without
+RocksDB. Release verification uses the same jobs at the resolved commit.
+
+Monday's `stress` workflow seeds `long` with the run number. It repeats
+the write queue, wide batches, quiet and trickle flushes, bounded concurrency
+model and partition tests 20 times alone and 20 times with `--load`.
 
 ## Container validation
 

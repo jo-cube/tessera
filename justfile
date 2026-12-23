@@ -71,7 +71,7 @@ all: fmt clippy test doc examples long package scripts-test
 validate *args:
     scripts/validate.sh {{args}}
 
-# The macOS comparison with RocksDB; see tools/bench/README.md.
+# Synthetic benchmarks on macOS and portable replay; see tools/bench/README.md.
 bench *args:
     tools/bench/run.sh {{args}}
 

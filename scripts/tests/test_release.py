@@ -637,11 +637,13 @@ class Pins(unittest.TestCase):
         ci = self.read('.github/workflows/ci.yml')
         toolchains = set(re.findall(r'toolchain: (\S+)', ci))
         self.assertEqual(toolchains, {channel, msrv + '.0'})
+        stress = self.read('.github/workflows/stress.yml')
+        self.assertEqual(re.findall(r'toolchain: (\S+)', stress), [channel])
         self.assertIn(f'FROM rust:{channel}-', self.read('scripts/validate.Dockerfile'))
         self.assertIn(f'tessera-validate:{channel}', self.read('scripts/validate.sh'))
 
     def test_every_action_is_pinned_to_a_commit(self):
-        for name in ['ci.yml', 'release.yml']:
+        for name in ['ci.yml', 'release.yml', 'stress.yml']:
             for use in re.findall(r'uses: (\S+)(.*)', self.read('.github/workflows/' + name)):
                 with self.subTest(workflow=name, action=use[0]):
                     if use[0].startswith('./'):
