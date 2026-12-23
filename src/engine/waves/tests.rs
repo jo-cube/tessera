@@ -367,7 +367,9 @@ fn a_panic_with_the_scheduler_locked_answers_every_caller() {
         };
         assert_eq!((get(&[1]), get(b"later")), (expected, None));
         let scratch = crate::test_support::Scratch::new("broken-pool");
-        assert!(e.checkpoint_to(&scratch.0).is_err());
+        let refused = e.checkpoint_to(&scratch.0).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Background, "{refused}");
+        assert_eq!(std::fs::read_dir(&scratch.0).unwrap().count(), 0);
         assert!(e.drop_keyspace("test").unwrap());
         assert_eq!(e.close().unwrap_err().kind(), ErrorKind::Background);
     }

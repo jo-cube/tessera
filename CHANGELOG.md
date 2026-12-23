@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+A checkpoint refused because an earlier panic stopped background work now
+fails with `ErrorKind::Background`, as writes do, and leaves the directory
+alone. `ErrorKind::Io` is left to the file system and thread startup.
+
 Reopening with uncompressed writes skips dictionary refreshes. Waiting
 files use shorter addresses for deletes and empty values. Flushes release
 large compression buffers between slices, and memory accounting includes

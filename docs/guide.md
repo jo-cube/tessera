@@ -548,10 +548,10 @@ a failed `write_each` did not apply, `source()` returns the underlying
 | `KeyspaceDropped` | keyspace was dropped | discard stale handles and batches, check `existing_keyspace` before recreating |
 | `UnknownKeyspace` | handle or batch from another engine | programming error |
 | `Locked` | another engine or process holds `dir/LOCK` | wait or use another directory |
-| `Io` | filesystem or thread startup failure, or checkpoint after a scheduling panic | inspect the cause and [commit outcome](#durability-checkpoints-and-recovery) before retrying |
+| `Io` | filesystem or thread startup failure | inspect the cause and [commit outcome](#durability-checkpoints-and-recovery) before retrying |
 | `Corruption` | unsupported format or failed integrity check | check the reason, then migrate or restore a backup |
 | `Stopped` | engine was closed | stop using the handle |
-| `Background` | a worker failed or the writer applying a group panicked | report a bug |
+| `Background` | a worker failed, the writer applying a group panicked, or an earlier panic stopped background work | report a bug |
 
 The first `Engine::close` reports a worker panic as `Background` or an
 outstanding compaction failure as `Corruption`. The inputs of a failed
@@ -561,8 +561,8 @@ writer as `Background`. A damaged input gives `Corruption`. A refused
 atomic write uses no sequence number.
 
 A panic in the middle of a scheduling step stops background work for good.
-Waiting and later writes fail with `Background`, and checkpoints fail with
-`Io`, leaving the previous one in place. Reads continue. A panic while
+Waiting and later writes and checkpoints fail with `Background`. The
+previous checkpoint stays in place. Reads continue. A panic while
 holding another state lock can poison it. Later calls needing the lock
 may panic. Discard the affected engine and recover from a checkpoint.
 

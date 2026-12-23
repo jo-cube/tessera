@@ -105,9 +105,9 @@
 //! A panic while holding an internal state lock can poison it. Later calls
 //! that need the poisoned lock may panic. A worker can retry a failed build
 //! when the next writer arrives. A panic in scheduling stops background work.
-//! Reads continue, writes fail with [`ErrorKind::Background`] and checkpoints
-//! fail with [`ErrorKind::Io`]. The first [`Engine::close`] reports worker
-//! panics even if a retry succeeded.
+//! Reads continue. Writes and checkpoints fail with [`ErrorKind::Background`].
+//! The first [`Engine::close`] reports worker panics even if a retry
+//! succeeded.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

@@ -84,7 +84,7 @@ struct ImageCohort {
 }
 
 struct Image {
-    waves: Option<crate::engine::waves::Checkpoint>,
+    waves: crate::engine::waves::Checkpoint,
     /// The keyspaces live at the ceiling, by ID.
     keyspaces: Vec<ImageKeyspace>,
     /// The cohorts not yet flushed at the ceiling, oldest first, the active
@@ -101,14 +101,15 @@ impl Image {
     fn catalog(&mut self) -> Option<Vec<u8>> {
         let files = (self.keyspaces.iter_mut())
             .map(|space| (space.id, &mut space.runs, &mut space.waiting));
-        self.waves.as_ref()?.encode(self.ceiling, files)
+        self.waves.encode(self.ceiling, files)
     }
 }
 
 impl Core {
     /// The runs and unflushed tables at one sequence ceiling, taken in one
     /// section that writers, flush publication and ingestion cannot enter.
-    fn checkpoint_image(&self) -> Image {
+    /// Refused once a panic has left the schedule half changed.
+    fn checkpoint_image(&self) -> Result<Image> {
         let parts = self.write_all_partitions();
         let shared = self.read_shared();
         // Freezing needs every partition lock and publication needs the
@@ -142,8 +143,14 @@ impl Core {
                 tables: active,
             });
         }
-        Image {
-            waves: self.waves.checkpoint(),
+        let waves = self.waves.checkpoint().ok_or_else(|| {
+            Error::new(
+                ErrorKind::Background,
+                "checkpoint refused: an earlier panic stopped background work",
+            )
+        })?;
+        Ok(Image {
+            waves,
             keyspaces: shared
                 .keyspaces
                 .iter()
@@ -160,7 +167,7 @@ impl Core {
             next_keyspace: shared.next_keyspace,
             ceiling: self.current_seq(),
             _live: Arc::clone(&self.snapshots),
-        }
+        })
     }
 }
 
@@ -512,9 +519,9 @@ impl Core {
             .ok_or_else(|| {
                 write_error(dir)(io::Error::other("checkpoint generations exhausted"))
             })?;
+        let mut image = self.checkpoint_image()?;
         let folder = checkpoint_dir(dir, generation);
         fs::create_dir(&folder).map_err(write_error(&folder))?;
-        let mut image = self.checkpoint_image();
         reached(Step::Pinned).map_err(write_error(dir))?;
         let tmp = dir.join(CURRENT_TMP);
         let mut commit = Commit::new(dir, generation, previous.as_ref(), &image, metadata);

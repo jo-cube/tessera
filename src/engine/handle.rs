@@ -451,10 +451,11 @@ impl Engine {
     ///
     /// # Errors
     /// [`ErrorKind::Config`] for an in-memory engine, [`ErrorKind::Stopped`]
-    /// after [`Engine::close`], or [`ErrorKind::Corruption`] for a damaged
-    /// `CURRENT` or committed manifest. Filesystem errors and a prior
-    /// scheduling panic give [`ErrorKind::Io`]. See
-    /// [`Error::checkpoint_committed`] for the commit outcome.
+    /// after [`Engine::close`], [`ErrorKind::Corruption`] for a damaged
+    /// `CURRENT` or committed manifest, or [`ErrorKind::Background`] if an
+    /// earlier panic stopped background work. Filesystem errors give
+    /// [`ErrorKind::Io`]. See [`Error::checkpoint_committed`] for the commit
+    /// outcome.
     ///
     /// # Panics
     /// Panics if the state lock is poisoned.
