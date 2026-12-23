@@ -293,7 +293,9 @@ pub(super) fn validate(
     let mut sizes = BlockSizes::default();
     let mut settled = Vec::with_capacity(view.table.len());
     let mut index_key = IndexKey::new();
-    let mut previous_last = Vec::new();
+    // Equality with the next block's first key is legal only for a key
+    // spanning both blocks. Remember whether the separator was exact.
+    let mut exact_separator = false;
     let mut prefix_changes =
         prefix_filter.and_then(|(_, rule, _)| PrefixChanges::for_validation(rule));
     for block in 0..view.table.len() {
@@ -305,32 +307,35 @@ pub(super) fn validate(
         if frame.codec == Codec::None {
             frame.verify_checksum()?;
         }
-        if frame.layout.is_split() {
+        let decoded = if frame.layout.is_split() {
+            // Check the keys-only boundary before decoding the full block.
+            // Both decodes read the same checksummed frame.
             workspace.open(&frame, true)?;
-        }
-        let decoded = workspace.load(&frame)?;
+            workspace.load_values(&frame)?;
+            loaded_bytes(&workspace.scratch, &frame)
+        } else {
+            workspace.load(&frame)?
+        };
 
         let records_before = walk.record_count;
         let payload_before = walk.payload_bytes;
-        let mut first_in_run = block == 0;
         let mut min_key_mismatch = false;
         let mut filter_mismatch = false;
         let mut last_hashed: Option<u64> = None;
         if let Some(changes) = &mut prefix_changes {
             changes.reset();
         }
-        previous_last.clone_from(&walk.key);
         let mut first_in_block = true;
         let mut separator_mismatch = false;
         walk.validate_block_with(decoded, |key| {
-            if first_in_block && block > 0 {
-                let order = index_key.cmp(key);
-                separator_mismatch = order.is_gt() || (order.is_eq() && previous_last != key);
-            }
-            first_in_block = false;
-            if first_in_run {
-                first_in_run = false;
-                min_key_mismatch = key != view.min_key;
+            if first_in_block {
+                first_in_block = false;
+                if block == 0 {
+                    min_key_mismatch = key != view.min_key;
+                } else {
+                    let order = index_key.cmp(key);
+                    separator_mismatch = order.is_gt() || (order.is_eq() && !exact_separator);
+                }
             }
             if !filter_mismatch && let Some(filter) = filter {
                 let hash = crate::run::filter::hash(key);
@@ -376,6 +381,7 @@ pub(super) fn validate(
         });
         view.append_index_key(block, &mut index_key)?;
         let order = index_key.cmp(&walk.key);
+        exact_separator = order.is_eq();
         if separator_mismatch
             || order.is_lt()
             || (block + 1 == view.block_count() && !order.is_eq())
