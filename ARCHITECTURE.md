@@ -219,7 +219,9 @@ The [planner](src/engine/planner.rs) chooses key merges first, then
 gathers and folds owed by flushed bytes, then the oldest eligible table.
 It can work ahead or tidy up when capacity allows. A ceiling on waiting
 cost, records, bytes, runs or stripes can stop new flushes. Work already
-started can finish. The wave's table count is the largest contribution
+started can finish. Without a memory limit, a gather opened at the waiting
+ceiling targets smaller intervals so more workers can finish the oldest
+reservation together. The wave's table count is the largest contribution
 from any one keyspace. Its cost and record thresholds span keyspaces.
 
 A fold normally takes the widest eligible suffix where newer stripes

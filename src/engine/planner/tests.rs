@@ -926,6 +926,33 @@ fn waiting_cost_seals_a_wave_and_pauses_flushes_until_gather_finishes() {
 }
 
 #[test]
+fn workers_share_the_oldest_gather_when_waiting_files_block_flushes() {
+    for (reservation, expected) in [(u64::MAX, 4), (1024, 1)] {
+        let mut p = Planner::new(Limits {
+            reservation,
+            ..Limits::new(1024, 4)
+        });
+        p.add_space(0, &[]);
+        p.set_writers(0, Writers::Pressing);
+        p.set_hold_gather(0, true);
+        flush_cost(&mut p, 1024, false, 1024);
+        flush_cost(&mut p, 1024, false, 1024);
+        assert_eq!(p.flush_stop(), Some(Stop::Waiting));
+        let first = p.claim().unwrap();
+        assert_eq!(first.kind, Kind::Gather);
+        assert_eq!(first.of, expected);
+        for _ in 1..expected {
+            let sibling = p.claim().unwrap();
+            assert_eq!(sibling.job, first.job);
+            p.finish(sibling, 1024 / u64::from(expected), 0);
+        }
+        assert_eq!(p.flush_stop(), Some(Stop::Waiting));
+        p.finish(first, 1024 / u64::from(expected), 0);
+        assert_eq!(p.flush_stop(), None);
+    }
+}
+
+#[test]
 fn initial_training_can_share_a_gather_without_spending_a_larger_window() {
     let limits = Limits::new(1024, 2);
     for (cap, rows, expected) in [(u64::MAX, 100, 1), (u64::MAX, 600, 2), (1024, 100, 2)] {

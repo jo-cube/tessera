@@ -1308,21 +1308,29 @@ impl Planner {
 
     fn open_job(&mut self, plan: Plan, lane: Lane, size: u64, due: u64) {
         let id = plan.id;
+        let workers = self.limits.workers as u64;
+        let mut piece = self
+            .limits
+            .table
+            .saturating_mul(PIECE_TABLES)
+            .min(self.limits.table.saturating_mul(128) / workers)
+            .min(self.limits.piece);
+        // A gather opened at the waiting ceiling holds its reservation
+        // until the last interval. Let the pool share even one table.
+        // Bound extra cuts in a large wave to a flush's worth per worker.
+        if lane == Lane::Gathers
+            && self.limits.reservation == u64::MAX
+            && self.flush_stop() == Some(Stop::Waiting)
+        {
+            let floor = size.div_ceil(workers.saturating_mul(self.limits.slices));
+            piece = piece.min((self.limits.table / workers).max(floor));
+        }
         let job = Job {
             plan: Arc::new(plan),
             size,
             lane,
             due,
-            // A long last interval holds the whole reservation. Leave
-            // several intervals per worker even in a large pool.
-            pieces: Pieces::new(
-                size,
-                self.limits
-                    .table
-                    .saturating_mul(PIECE_TABLES)
-                    .min(self.limits.table.saturating_mul(128) / self.limits.workers as u64)
-                    .min(self.limits.piece),
-            ),
+            pieces: Pieces::new(size, piece),
             output: 0,
             replaced: 0,
         };
