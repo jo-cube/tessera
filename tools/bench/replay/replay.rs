@@ -164,7 +164,7 @@ fn load(
         let op = Op { at, k, v, ks, kind };
         let (key, value) = op.slices(data);
         let h = hash(ks, key);
-        if h % scale != 0 {
+        if !h.is_multiple_of(scale) {
             continue;
         }
         if check {
@@ -488,7 +488,7 @@ pub fn run() {
                 let rate = (ops - previous.1) as f64 / now.duration_since(previous.0).as_secs_f64();
                 println!("series,{},{:.6},{ops},{rate:.3},{},{},{},{heap},{},{},{},{},{},{},{},{},{},{},{}",
                     phase.load(Relaxed), now.duration_since(started).as_secs_f64(), stats.runs,
-                    stats.max_waiting_rows, stats.used, stats.run_bytes, diagnostics::maintenance(&engine).memory_wait_ns,
+                    stats.max_waiting_rows, stats.used, stats.run_bytes, diagnostics::maintenance(engine).memory_wait_ns,
                     stats.memtable_bytes, stats.held_bytes, rss().saturating_sub(base_rss),
                     stats.snapshot_bytes, stats.pool_unaccounted_bytes, stats.build_output_bytes,
                     stats.build_workspace_bytes, stats.directory_bytes, stats.reader_bytes);
@@ -518,8 +518,8 @@ pub fn run() {
         }
         let elapsed = started.elapsed();
         phase.store(1, Relaxed);
-        cut(&engine, "accepted");
-        let after = diagnostics::maintenance(&engine);
+        cut(engine, "accepted");
+        let after = diagnostics::maintenance(engine);
         for (name, value) in [
             (
                 "memory_wait_ns",
@@ -551,10 +551,10 @@ pub fn run() {
         engine.flush().unwrap();
         engine.wait_for_compaction().unwrap();
         let drained = started.elapsed().as_secs_f64();
-        cut(&engine, "drain");
+        cut(engine, "drain");
         metric("drained_stored", engine.engine_stats().run_bytes);
         // Compaction work over the whole replay, the drain included.
-        let settled = diagnostics::maintenance(&engine);
+        let settled = diagnostics::maintenance(engine);
         let compacted = engine.background_status().input_bytes;
         metric(
             "drained_merge_thread_busy_ns",
@@ -598,11 +598,11 @@ pub fn run() {
             last = Some(current);
         }
         metric("idle_seconds", still);
-        let tidy = cut(&engine, "settled");
+        let tidy = cut(engine, "settled");
         if !tidy && std::env::var_os("TESSERA_BENCH_REPLAY_TIDY").is_some() {
             while diagnostics::advance_folds(engine).unwrap() {}
             engine.wait_for_compaction().unwrap();
-            cut(&engine, "tidied");
+            cut(engine, "tidied");
         }
         metric("settle_stable", u8::from(stable));
         metric("settled_cpu_s", (cpu_seconds() - base_cpu).max(0.0));
@@ -611,7 +611,7 @@ pub fn run() {
             "settled_compaction_input_bytes",
             compacted - compacted_before,
         );
-        let trained = diagnostics::maintenance(&engine);
+        let trained = diagnostics::maintenance(engine);
         metric(
             "dictionary_trainings",
             trained.dictionary_trainings - before.dictionary_trainings,
