@@ -606,9 +606,6 @@ impl Pool {
             s.issued = 0;
             self.pacing.store(id, Ordering::Release);
         }
-        #[cfg(feature = "diagnostics")]
-        s.planner
-            .trace(format_args!("freeze {job} {}", cohort.epoch));
         s.tables.insert(
             job,
             Table {
@@ -840,15 +837,6 @@ impl Pool {
             if !s.failed()
                 && let Some(task) = self.choose(core, &mut s, scratch)
             {
-                #[cfg(feature = "diagnostics")]
-                match task {
-                    Task::Piece(p) => s.planner.trace(format_args!(
-                        "start {:?} {} {} {}",
-                        p.kind, p.job, p.index, p.of
-                    )),
-                    Task::Train(_) => s.planner.trace(format_args!("start Train")),
-                    Task::Tail(_) => s.planner.trace(format_args!("start Tail")),
-                }
                 let more = s.has_work() || s.unwatched().is_some();
                 drop(s);
                 if more {
@@ -1005,8 +993,6 @@ impl Pool {
                 self.done.notify_all();
                 self.changed(&mut s);
             }
-            #[cfg(feature = "diagnostics")]
-            diagnostics::trace_pool(format_args!("end"));
             match outcome {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => self.fail(core, claimed, BackgroundError::Failed(e)),
@@ -1250,11 +1236,6 @@ impl Pool {
             planner.give_back(piece);
             None
         };
-        #[cfg(feature = "diagnostics")]
-        s.planner.trace(format_args!(
-            "finish {} {} {input_bytes}",
-            piece.job, piece.index
-        ));
         self.changed(&mut s);
         Ok(replaced)
     }

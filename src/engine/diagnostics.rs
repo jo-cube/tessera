@@ -14,24 +14,6 @@ pub use crate::run::{
     BlockDecode, LookupBlock, MergeWorkspace, with_block_observer, with_lookup_observer,
 };
 
-/// Opt-in timeline for a single engine. Events share one clock so a
-/// rotation wait can be matched to claims without nesting the queue and
-/// planner locks. Keep tracing off for timing comparisons.
-pub(super) fn trace_pool(event: std::fmt::Arguments<'_>) {
-    use std::io::Write;
-    use std::sync::OnceLock;
-    use std::time::Instant;
-
-    static START: OnceLock<Option<Instant>> = OnceLock::new();
-    if let Some(start) =
-        START.get_or_init(|| std::env::var_os("TESSERA_TRACE_POOL").map(|_| Instant::now()))
-    {
-        let ns = start.elapsed().as_nanos();
-        let thread = std::thread::current().id();
-        let _ = writeln!(std::io::stderr().lock(), "{ns} {thread:?} {event}");
-    }
-}
-
 /// Writes the calling thread has made so far to memory the engine's other
 /// threads also use; see [`SharedWrites`].
 pub fn shared_writes() -> SharedWrites {

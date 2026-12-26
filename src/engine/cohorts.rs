@@ -240,19 +240,14 @@ impl CohortQueue {
     /// Waits for room, `seen` epoch advance or cancellation; returns `false`
     /// if the worker failed with a frozen cohort still queued.
     pub(super) fn wait_room(&self, seen: Option<u64>, cancelled: impl Fn() -> bool) -> bool {
-        #[cfg(feature = "diagnostics")]
-        diagnostics::trace_pool(format_args!("wait {seen:?}"));
-        let result = self.wait_while(&self.room_cv, |s| {
+        self.wait_while(&self.room_cv, |s| {
             let room = s.draining == 0 && s.visible.len() < self.max_frozen;
             if cancelled() || seen.is_some_and(|e| s.frozen_epoch != e) || room {
                 Some(true)
             } else {
                 (self.failed() && !s.visible.is_empty()).then_some(false)
             }
-        });
-        #[cfg(feature = "diagnostics")]
-        diagnostics::trace_pool(format_args!("wake"));
-        result
+        })
     }
 
     /// Waits until every cohort `<= target` is published and its tables drop;

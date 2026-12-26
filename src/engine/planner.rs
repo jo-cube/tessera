@@ -702,30 +702,6 @@ impl Planner {
         }
     }
 
-    #[cfg(feature = "diagnostics")]
-    pub(super) fn trace(&self, event: std::fmt::Arguments<'_>) {
-        let stop = self.flush_stop();
-        let ready = self.next_table(stop.is_some());
-        let oldest = self.tables.front().map(|t| {
-            let p = &t.pieces;
-            (
-                t.id,
-                p.preparing,
-                p.untouched(),
-                p.unfinished,
-                t.held.is_some(),
-            )
-        });
-        let debt = self.queues.each_ref().map(|q| q.owed);
-        super::diagnostics::trace_pool(format_args!(
-            "{event} oldest={oldest:?} stop={stop:?} ready={ready:?} debt={debt:?} cost={}/{} records={}/{}",
-            self.waiting_cost,
-            self.reservation(),
-            self.waiting_records,
-            self.limits.wave_records()
-        ));
-    }
-
     /// Why writers must wait with a full table, if they must.
     pub(super) fn stop(&self) -> Option<Stop> {
         if self.tables.len() < self.limits.tables {
