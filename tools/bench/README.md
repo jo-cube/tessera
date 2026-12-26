@@ -86,7 +86,10 @@ Calibration stays out of `results.csv`.
 1. `accepted_` samples state after the writers join. `ops_s` covers replay.
    Write latency includes the get in op 3. `write_wall_ns` and
    `longest_writer_stall_ns` cover the write call alone. Wait counters
-   sum across writers and can overlap.
+   sum across writers and can overlap. The `small_` metrics count write
+   calls with at most 4 MiB of user key and value combined, measure their
+   longest duration and count calls over 10 and 100 ms. These timers
+   exclude the read in op 3.
 2. `drain_` follows a flush and wait for runnable work. `drained_ops_s`
    includes that work. `drained_stored` measures run bytes at this point.
 3. `settled_` state normally follows up to 60 one-second samples. `settle_stable`

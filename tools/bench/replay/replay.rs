@@ -341,6 +341,30 @@ fn stripe_row(l: &diagnostics::StripeMemory) -> String {
     .join(",")
 }
 
+#[derive(Default, Clone)]
+struct Writes {
+    count: u64,
+    wall_ns: u64,
+    longest_ns: u64,
+    small: u64,
+    small_longest_ns: u64,
+    small_over_10ms: u64,
+    small_over_100ms: u64,
+}
+
+impl Writes {
+    fn record(&mut self, payload: usize, ns: u64) {
+        self.wall_ns += ns;
+        self.longest_ns = self.longest_ns.max(ns);
+        if payload <= 4 << 20 {
+            self.small += 1;
+            self.small_longest_ns = self.small_longest_ns.max(ns);
+            self.small_over_10ms += u64::from(ns > 10_000_000);
+            self.small_over_100ms += u64::from(ns > 100_000_000);
+        }
+    }
+}
+
 pub fn run() {
     let args: Vec<_> = std::env::args().collect();
     let mut data = vec![0; args[1].parse().unwrap()];
@@ -376,7 +400,7 @@ pub fn run() {
         .map(|_| Histogram::<u64>::new_with_bounds(1, 3_600_000_000_000, 3).unwrap())
         .collect();
     let progress: Vec<_> = (0..threads).map(|_| Progress(AtomicU64::new(0))).collect();
-    let mut results = vec![(0u64, 0u64, 0u64); threads];
+    let mut results = vec![Writes::default(); threads];
     let base_heap = super::memory::live();
     super::memory::reset_peak();
     let base_rss = rss();
@@ -453,15 +477,14 @@ pub fn run() {
                             ks.put(key, value)
                         };
                         let write_ns = write_start.elapsed().as_nanos() as u64;
-                        result.0 += write_ns;
-                        result.1 = result.1.max(write_ns);
+                        result.record(key.len() + value.len(), write_ns);
                         hist.record(began.elapsed().as_nanos().max(1) as u64)
                             .unwrap();
                         if let Err(e) = applied {
                             progress[id].0.store(i as u64, Relaxed);
                             return Err(format!("{:?}", e.kind()));
                         }
-                        result.2 += 1;
+                        result.count += 1;
                     }
                     if i % 1024 == 0 {
                         progress[id].0.store((i + 1) as u64, Relaxed);
@@ -624,15 +647,31 @@ pub fn run() {
         (elapsed, sampler.join().unwrap())
     });
     let total_ops: u64 = progress.iter().map(|p| p.0.load(Relaxed)).sum();
-    let writes: u64 = results.iter().map(|r| r.2).sum();
+    let writes: u64 = results.iter().map(|r| r.count).sum();
     metric("seconds", elapsed.as_secs_f64());
     metric("ops", total_ops);
     metric("writes", writes);
     metric("ops_s", total_ops as f64 / elapsed.as_secs_f64());
-    metric("write_wall_ns", results.iter().map(|r| r.0).sum::<u64>());
+    metric(
+        "write_wall_ns",
+        results.iter().map(|r| r.wall_ns).sum::<u64>(),
+    );
     metric(
         "longest_writer_stall_ns",
-        results.iter().map(|r| r.1).max().unwrap(),
+        results.iter().map(|r| r.longest_ns).max().unwrap(),
+    );
+    metric("small_writes", results.iter().map(|r| r.small).sum::<u64>());
+    metric(
+        "small_write_max_ns",
+        results.iter().map(|r| r.small_longest_ns).max().unwrap(),
+    );
+    metric(
+        "small_writes_over_10ms",
+        results.iter().map(|r| r.small_over_10ms).sum::<u64>(),
+    );
+    metric(
+        "small_writes_over_100ms",
+        results.iter().map(|r| r.small_over_100ms).sum::<u64>(),
     );
     let settled_heap = super::memory::live().saturating_sub(base_heap);
     let mut histogram = Histogram::<u64>::new(3).unwrap();

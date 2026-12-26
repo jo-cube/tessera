@@ -47,7 +47,10 @@ impl Pool {
             unreachable!("a claimed slice keeps its table from being whole");
         };
         slices.insert(piece.index, slice);
-        if !planner.finish_slice(piece) {
+        let last = planner.finish_slice(piece);
+        #[cfg(feature = "diagnostics")]
+        planner.trace(format_args!("slice {} {} {last}", piece.job, piece.index));
+        if !last {
             // No cohort can publish yet. At most one additional worker
             // may now work ahead, and this worker asks again immediately.
             return Ok(None);
@@ -78,6 +81,8 @@ impl Pool {
         let table = s.tables.get_mut(&piece.job).unwrap();
         table.built = Built::Slices(plan.clone(), BTreeMap::new());
         s.planner.preparing(piece, false);
+        #[cfg(feature = "diagnostics")]
+        s.planner.trace(format_args!("cut {}", piece.job));
         drop(s);
         self.work.notify_one();
         (cohort, plan)
@@ -92,7 +97,11 @@ impl Pool {
         held: Vec<Flushed>,
         batches: flush::Batches,
     ) -> Replaced<'a> {
+        #[cfg(feature = "diagnostics")]
+        diagnostics::trace_pool(format_args!("assembled {id}"));
         let mut shared = core.write_shared();
+        #[cfg(feature = "diagnostics")]
+        diagnostics::trace_pool(format_args!("shared {id}"));
         // Only totals change in the shared metadata. A panic must not poison
         // it as well: readers need it.
         let exchange = || self.exchange(core, &mut shared, id, held, batches);
@@ -110,6 +119,8 @@ impl Pool {
         batches: flush::Batches,
     ) -> Replaced<'a> {
         let mut s = self.lock();
+        #[cfg(feature = "diagnostics")]
+        diagnostics::trace_pool(format_args!("locked {id}"));
         #[cfg(test)]
         self.hooks.under_lock.run(());
         let table = s.tables.get_mut(&id).unwrap();
@@ -176,6 +187,11 @@ impl Pool {
             // miss it must already see the new picture generation.
             // Pin steps 3 and 5. Invalidate between showing and retiring.
             core.gates.dir_version.fetch_add(1, Ordering::Release);
+            #[cfg(feature = "diagnostics")]
+            s.planner.trace(format_args!(
+                "publish {} {}",
+                published.table, table.cohort.epoch
+            ));
             let release = core.cohorts.publish(&table.cohort);
             self.published.store(table.through, Ordering::Release);
             for t in table.cohort.tables() {
