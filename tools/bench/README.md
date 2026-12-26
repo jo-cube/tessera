@@ -33,7 +33,9 @@ for more inputs or use `TESSERA_BENCH_OPLOG` for a single input.
 in `identity.json`. For each cell a fresh process reads another
 decompression stream into RAM. Budget for the **entire decompressed log**,
 queues and optional oracle as well as the engine. Scaling reduces the
-operations selected after reading the log.
+operations selected after reading the log. Queues hold one 64-bit offset
+per selected operation. Replay reads its header from RAM before starting
+the operation timer, so the overall rate includes that work.
 
 ### Input and order
 

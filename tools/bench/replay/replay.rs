@@ -102,6 +102,18 @@ struct Op {
     kind: u8,
 }
 impl Op {
+    fn read(c: &mut Cursor<&[u8]>) -> (Self, u8) {
+        let [kind, ks, flags] = number(c);
+        let k = u32::from_le_bytes(number(c));
+        let v = u32::from_le_bytes(number(c));
+        assert_eq!(flags & !1, 0, "unknown flags");
+        if flags == 1 {
+            number::<8>(c);
+        }
+        let at = usize::try_from(c.position()).unwrap();
+        (Self { at, k, v, ks, kind }, flags)
+    }
+
     fn slices(self, data: &[u8]) -> (&[u8], &[u8]) {
         let mid = self.at + self.k as usize;
         (&data[self.at..mid], &data[mid..mid + self.v as usize])
@@ -128,7 +140,7 @@ fn load(
     threads: usize,
     scale: u64,
     check: bool,
-) -> (Vec<Vec<Op>>, Oracle<'_>) {
+) -> (Vec<Vec<u64>>, Oracle<'_>) {
     let mut c = Cursor::new(data);
     assert_eq!(&number::<8>(&mut c), b"TSOPLOG1");
     let header = u32::from_le_bytes(number(&mut c)) as u64;
@@ -137,14 +149,10 @@ fn load(
     let mut oracle = HashMap::new();
     let mut count = 0u64;
     loop {
-        let [kind, ks, flags] = number(&mut c);
-        let k = u32::from_le_bytes(number(&mut c));
-        let v = u32::from_le_bytes(number(&mut c));
-        assert_eq!(flags & !1, 0, "unknown flags");
-        if flags == 1 {
-            number::<8>(&mut c);
-        }
-        let at = usize::try_from(c.position()).unwrap();
+        // The input stays in RAM. Queue only the offset of each header.
+        let offset = c.position();
+        let (op, flags) = Op::read(&mut c);
+        let Op { at, k, v, ks, kind } = op;
         let end = at
             .checked_add(k as usize)
             .unwrap()
@@ -161,7 +169,6 @@ fn load(
         assert!((1..=4).contains(&kind) && usize::from(ks) < spaces);
         assert!(kind != 2 && kind != 4 || v == 0);
         count += 1;
-        let op = Op { at, k, v, ks, kind };
         let (key, value) = op.slices(data);
         let h = hash(ks, key);
         if !h.is_multiple_of(scale) {
@@ -178,7 +185,7 @@ fn load(
                 _ => {}
             }
         }
-        queues[(h / scale % threads as u64) as usize].push(op);
+        queues[(h / scale % threads as u64) as usize].push(offset);
     }
     (queues, oracle)
 }
@@ -462,7 +469,10 @@ pub fn run() {
                 ready.wait();
                 go.wait();
                 let count = queue.len().checked_mul(cycles).unwrap();
-                for (i, &op) in queue.iter().cycle().take(count).enumerate() {
+                let mut input = Cursor::new(data.as_slice());
+                for (i, &offset) in queue.iter().cycle().take(count).enumerate() {
+                    input.set_position(offset);
+                    let (op, _) = Op::read(&mut input);
                     let (key, value) = op.slices(data);
                     let ks = &spaces[usize::from(op.ks)];
                     let began = Instant::now();
