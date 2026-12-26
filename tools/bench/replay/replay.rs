@@ -3,7 +3,7 @@
 use super::frames;
 use hdrhistogram::Histogram;
 use std::collections::HashMap;
-use std::io::{Cursor, Read};
+use std::io::{BufWriter, Cursor, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Barrier, mpsc};
 use std::time::{Duration, Instant};
@@ -385,6 +385,10 @@ pub fn run() {
     let mut options = Options::default();
     options.memory_limit = (limit > 0).then_some(limit);
     options.partition_key = rule;
+    if let Ok(bytes) = std::env::var("TESSERA_BENCH_REPLAY_BLOCK_BYTES") {
+        options.block_size = bytes.parse().expect("integer block target");
+    }
+    metric("block_size", options.block_size);
     if let Ok(mib) = std::env::var("TESSERA_BENCH_REPLAY_MEMTABLE_MIB") {
         options.memtable_size = mib.parse::<usize>().unwrap().checked_mul(1 << 20).unwrap();
     }
@@ -414,6 +418,12 @@ pub fn run() {
     let ready = Barrier::new(threads + 1);
     let go = Barrier::new(threads + 1);
     let phase = AtomicU8::new(0);
+    let quiet: usize = std::env::var("TESSERA_BENCH_REPLAY_QUIET_SECONDS")
+        .map_or(7, |s| s.parse().expect("integer idle seconds"));
+    assert!((1..=60).contains(&quiet));
+    let poll = std::env::var("TESSERA_BENCH_REPLAY_SAMPLE_MS")
+        .map_or(1000, |s| s.parse().expect("integer sampling interval"));
+    assert!((1..=1000).contains(&poll));
     let (stop, receiver) = mpsc::channel();
     let mut errors = Vec::new();
     let (elapsed, peak) = std::thread::scope(|scope| {
@@ -465,12 +475,14 @@ pub fn run() {
         let started = Instant::now();
         let sampler = scope.spawn(move || {
             let mut peak = 0;
+            let mut used = 0;
             let mut previous = (started, 0u64);
             println!("series,phase,seconds,ops,ops_s,runs,max_waiting_rows,charged,rust_heap,stored,memory_wait_ns,memtable,held,rss,snapshot,pool_slack,build_output,build_workspace,directory,readers");
             loop {
                 let heap = super::memory::live().saturating_sub(base_heap);
                 peak = peak.max(heap);
                 let stats = engine.engine_stats();
+                used = used.max(stats.used);
                 let now = Instant::now();
                 let ops: u64 = progress.iter().map(|p| p.0.load(Relaxed)).sum();
                 let rate = (ops - previous.1) as f64 / now.duration_since(previous.0).as_secs_f64();
@@ -481,9 +493,22 @@ pub fn run() {
                     stats.snapshot_bytes, stats.pool_unaccounted_bytes, stats.build_output_bytes,
                     stats.build_workspace_bytes, stats.directory_bytes, stats.reader_bytes);
                 previous = (now, ops);
-                if receiver.recv_timeout(Duration::from_secs(1)).is_ok() { break; }
+                let deadline = now + Duration::from_secs(1);
+                loop {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    let wait = left.min(Duration::from_millis(poll));
+                    if receiver.recv_timeout(wait) != Err(mpsc::RecvTimeoutError::Timeout) {
+                        metric("sampled_peak_used", used);
+                        return peak;
+                    }
+                    if Instant::now() < deadline {
+                        used = used.max(engine.stats().memory_used);
+                    }
+                }
             }
-            peak
         });
         go.wait();
         for handle in handles {
@@ -544,31 +569,35 @@ pub fn run() {
         metric("drained_ops_s", ops as f64 / drained);
         metric("load_cpu_s", (cpu_seconds() - base_cpu).max(0.0));
         // Watch for quiet work after draining the runnable queue.
-        let mut last = None;
-        let mut still = 0;
-        let mut stable = false;
-        for _ in 0..60 {
-            std::thread::sleep(Duration::from_secs(1));
+        let signature = || {
             let s = engine.engine_stats();
-            let signature = (
+            (
                 s.run_bytes,
                 s.runs,
                 s.memtable_bytes,
                 s.build_output_bytes,
                 s.build_workspace_bytes,
-            );
+            )
+        };
+        let mut last = None;
+        let mut still = 0;
+        let mut stable = false;
+        for _ in 0..60.max(quiet + 1) {
+            std::thread::sleep(Duration::from_secs(1));
+            let current = signature();
             let idle = !engine.background_status().busy;
-            still = if idle && last == Some(signature) {
+            still = if idle && last == Some(current) {
                 still + 1
             } else {
                 0
             };
-            if still == 7 {
+            if still >= quiet {
                 stable = true;
                 break;
             }
-            last = Some(signature);
+            last = Some(current);
         }
+        metric("idle_seconds", still);
         let tidy = cut(&engine, "settled");
         if !tidy && std::env::var_os("TESSERA_BENCH_REPLAY_TIDY").is_some() {
             while diagnostics::advance_folds(engine).unwrap() {}
@@ -907,6 +936,8 @@ fn footprint(
     let mut last_prefix: Vec<u8> = Vec::new();
 
     let (mut keys, mut key_bytes, mut value_bytes) = (0usize, 0usize, 0usize);
+    let mut live = std::env::var_os("TESSERA_BENCH_REPLAY_LIVE")
+        .map(|path| BufWriter::with_capacity(1 << 20, std::fs::File::create(path).unwrap()));
     {
         let mut reader = engine.reader();
         for (ks_idx, ks) in spaces.iter().enumerate() {
@@ -914,6 +945,15 @@ fn footprint(
             last_prefix.clear();
             let mut scan = reader.prefix(ks, b"");
             while let Some((k, v)) = scan.next().unwrap() {
+                if let Some(out) = &mut live {
+                    out.write_all(&[ks_idx as u8]).unwrap();
+                    for n in [k.len(), v.len()] {
+                        out.write_all(&u32::try_from(n).unwrap().to_le_bytes())
+                            .unwrap();
+                    }
+                    out.write_all(k).unwrap();
+                    out.write_all(v).unwrap();
+                }
                 keys += 1;
                 key_bytes += k.len();
                 value_bytes += v.len();
@@ -953,6 +993,9 @@ fn footprint(
                 value_bytes - before.2
             );
         }
+    }
+    if let Some(mut out) = live {
+        out.flush().unwrap();
     }
     metric("live_keys", keys);
     metric("live_key_bytes", key_bytes);
@@ -1117,6 +1160,26 @@ fn split_frames(engine: &Engine, spaces: &[tessera::Keyspace]) {
     let raw = diagnostics::bottom_raw(engine);
     let every = raw.div_ceil(SEGMENT_BYTES).max(1);
     let segments = diagnostics::bottom_segments(engine, every);
+    for (id, segment) in segments.iter().enumerate() {
+        let dict = &segment.dictionary;
+        println!(
+            "segment,{id},{},{:016x},{}",
+            dict.len(),
+            hash(0, dict),
+            segment.blocks.len()
+        );
+    }
+    if let Some(path) = std::env::var_os("TESSERA_BENCH_REPLAY_BLOCKS") {
+        let mut out = BufWriter::new(std::fs::File::create(path).unwrap());
+        for (id, segment) in segments.iter().enumerate() {
+            for b in &segment.blocks {
+                let records = u32::from_le_bytes(b[1..5].try_into().unwrap());
+                let values = b.len() - frames::parts(b)[2];
+                writeln!(out, "{id},{},{records},{values},{}", b[0], b.len()).unwrap();
+            }
+        }
+        out.flush().unwrap();
+    }
     let sampled: usize = segments.iter().flat_map(|s| &s.blocks).map(Vec::len).sum();
     let step = sampled.div_ceil(SPLIT_BYTES).max(1);
     metric("split_every_run", every);

@@ -89,8 +89,8 @@ Calibration stays out of `results.csv`.
    sum across writers and can overlap.
 2. `drain_` follows a flush and wait for runnable work. `drained_ops_s`
    includes that work. `drained_stored` measures run bytes at this point.
-3. `settled_` state follows up to 60 one-second samples. `settle_stable`
-   requires seven consecutive idle comparisons with unchanged run count,
+3. `settled_` state normally follows up to 60 one-second samples. `settle_stable`
+   requires seven consecutive idle comparisons by default with unchanged run count,
    run bytes, memtable and build charges. Check [drained and tidy](../README.md#checking-a-wave-catalog)
    separately. A quiet interval can precede another fold.
 4. `TESSERA_BENCH_REPLAY_TIDY=1` requests early folds if needed.
@@ -112,12 +112,20 @@ flag to disable it.
 
 | Suffix | Probe |
 | --- | --- |
+| `BLOCK_BYTES=N` | Set the engine's block size in bytes. The `block_size` metric records the requested target |
+| `QUIET_SECONDS=N` | Require 1 to 60 consecutive idle comparisons. Allow an initial sample before counting them |
+| `SAMPLE_MS=N` | Poll reported memory every 1 to 1000 ms for `sampled_peak_used` (default 1000). The series remains about once a second |
+| `LIVE=PATH` | Stream the final scan in keyspace and key order. Each row is a keyspace byte, little-endian `u32` key and value lengths, then their bytes |
 | `COUNTS=1` | Blocks and decoded bytes for sampled hits and short scans by keyspace |
 | `READS=1` | Timed gets and, with a matching scan rule, prefix scans. See `SCAN_SPECS` in [replay.py](replay.py) |
 | `SHORT_SCANS=1` with `READS` | Single-thread gets and ten-record range scans |
 | `STEADY=1` with `READS` | Read probes alongside updates to sampled keys |
-| `SPLIT=1` | [Attribute sampled frame bits](replay/frames.rs) to headers, lengths, keys and values |
+| `SPLIT=1` | [Attribute sampled frame bits](replay/frames.rs) to headers, lengths, keys and values. Segment rows include dictionary length, fingerprint and block count |
+| `BLOCKS=PATH` with `SPLIT` | Stream one CSV row per decoded block in the sampled segments, in order. Columns are segment number, layout flags, records, encoded value bytes before compression and total decoded bytes |
 | `DUMP=DIR` | Write uncompressed live data to a dedicated RAM disk. Allow room for several representations |
+
+Use a fresh path on a RAM disk or a named pipe with a reader for each
+`LIVE` and `BLOCKS` stream. Each process truncates its output files.
 
 ## A/B comparisons
 
