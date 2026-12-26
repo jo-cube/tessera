@@ -334,6 +334,7 @@ impl Core {
         charge: usize,
     ) -> Result<u64, UpdateError> {
         self.check_writing()?;
+        self.waves.pace(self, charge);
         let max_bytes = self.wide_group_max_bytes();
         if batch.len() > MAX_OPS
             || batch.payload_bytes() > max_bytes

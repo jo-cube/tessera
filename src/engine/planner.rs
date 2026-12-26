@@ -734,6 +734,25 @@ impl Planner {
         self.flush_stop().or(Some(Stop::Tables))
     }
 
+    /// The first gather with more pieces to hand out when even the
+    /// oldest table cannot start. A worker can advance it without a write.
+    pub(super) fn blocking_gather(&self) -> Option<Id> {
+        if self.stop() == Some(Stop::Waiting) && self.tables.front()?.pieces.untouched() {
+            self.queues[Lane::Gathers as usize].jobs.front().copied()
+        } else {
+            None
+        }
+    }
+
+    /// Spread the next active table over the gather, starting with one
+    /// share. The final share and any excess requests pass on completion.
+    pub(super) fn gather_allowance(&self, id: Id) -> Option<usize> {
+        let p = &self.jobs.get(&id)?.pieces;
+        let shares = u64::from(p.of - p.unfinished) + 1;
+        let bytes = u128::from(self.limits.table) * u128::from(shares) / (u128::from(p.of) + 1);
+        Some((bytes as usize).max(1))
+    }
+
     /// Takes over a table. Only a tail may come while writers must wait.
     pub(super) fn add_table(&mut self, size: u64) -> Id {
         let id = self.new_id();

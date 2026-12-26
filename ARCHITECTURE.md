@@ -100,6 +100,16 @@ keeps them visible, oldest cohort first. Normal rotation permits two
 frozen cohorts. Recovery can start with more. A table waiting for publication
 and a published table still being released have separate progress markers.
 
+If a rotation fills the queue and the waiting-file ceiling prevents the
+oldest cohort from starting, an unlimited engine can pace the next active
+table against a queued gather. Before joining either write queue, requests
+take positions by byte charge. The first share is available immediately.
+Each gather interval completed makes another share available. A request
+can start when its first byte fits. Finishing the gather or lifting the
+ceiling releases the rest. Closure and worker failure wake these callers
+for the usual admission checks. The [workers](#workers) never need a
+writer to advance the gather.
+
 The first [flush worker](src/engine/waves/flush.rs) chooses slices outside
 the scheduler lock. In cohort order it records each keyspace's high key,
 including deletions. An input wholly above that high key can extend

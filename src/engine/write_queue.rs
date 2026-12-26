@@ -677,6 +677,7 @@ impl Core {
         to_owned: impl Fn() -> Request,
     ) -> Result<u64, UpdateError> {
         let charge = op.base_charge();
+        self.waves.pace(self, charge);
         let _turn = self.large_write(charge);
         let can_group = can_group && _turn.is_none();
         let queue = &self.partition_at(p).write_queue;

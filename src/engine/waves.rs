@@ -78,6 +78,7 @@ impl Pool {
                 large: Mutex::new(()),
                 work: Condvar::new(),
                 done: Condvar::new(),
+                pacing: AtomicU64::new(0),
                 published: AtomicU64::new(0),
                 pictures: Mutex::default(),
                 tail_period: TAIL_PERIOD,
@@ -92,6 +93,7 @@ impl Pool {
                     tidies: std::collections::BTreeSet::new(),
                     train_check: std::collections::BTreeSet::new(),
                     training: false,
+                    issued: 0,
                     reserved: 0,
                     mode: Mode::Working,
                     tail: Tail::Off,
@@ -120,7 +122,10 @@ pub(super) struct Pool {
     pictures: Mutex<Pictures>,
     /// Wakes a worker: there is something to do, or a new deadline.
     work: Condvar,
-    /// Wakes writers that wait for memory, and whoever waits for the pool.
+    /// Gather pacing the active table, or zero. Changes under the pool
+    /// lock. A writer checks this before it joins either queue.
+    pacing: AtomicU64,
+    /// Wakes writers that wait for memory or progress, and pool waiters.
     done: Condvar,
     /// All writes through this sequence are in the catalogs.
     published: AtomicU64,
@@ -175,6 +180,8 @@ struct State {
     /// Keyspaces to ask whether a dictionary training is due, one at a time.
     train_check: std::collections::BTreeSet<u32>,
     training: bool,
+    /// Bytes requested since the pacing gather was chosen.
+    issued: usize,
     /// Memory set aside for the tasks under way, beside what they have charged
     /// already. Kept until retired pictures and the worker's scratch have dropped.
     reserved: usize,
@@ -478,6 +485,35 @@ impl State {
 }
 
 impl Pool {
+    /// Reserve a place by starting byte, once per request. A request
+    /// larger than one share can pass as soon as its first byte fits.
+    pub(super) fn pace(&self, core: &Core, charge: usize) {
+        let id = self.pacing.load(Ordering::Acquire);
+        if id == 0 {
+            return;
+        }
+        let mut s = self.lock();
+        if self.pacing.load(Ordering::Relaxed) != id {
+            return;
+        }
+        let start = s.issued;
+        s.issued = start.saturating_add(charge);
+        #[cfg(feature = "diagnostics")]
+        let mut wait = None;
+        while self.pacing.load(Ordering::Relaxed) == id
+            && !core.is_closing()
+            && !s.stop
+            && !s.failed()
+            && s.planner
+                .gather_allowance(id)
+                .is_some_and(|limit| start >= limit)
+        {
+            #[cfg(feature = "diagnostics")]
+            wait.get_or_insert_with(|| core.resources.waiting());
+            s = usable(self.done.wait(s));
+        }
+    }
+
     pub(super) fn wake_writers(&self) {
         drop(self.lock());
         self.done.notify_all();
@@ -564,6 +600,12 @@ impl Pool {
             s.writing(core, id, live, now, writers);
         }
         let job = s.planner.add_table(size);
+        if self.budget.is_none()
+            && let Some(id) = s.planner.blocking_gather()
+        {
+            s.issued = 0;
+            self.pacing.store(id, Ordering::Release);
+        }
         #[cfg(feature = "diagnostics")]
         s.planner
             .trace(format_args!("freeze {job} {}", cohort.epoch));
@@ -711,6 +753,7 @@ impl Pool {
         #[cfg(test)]
         self.hooks.under_lock.run(());
         s.planner.drop_space(id);
+        self.advance_writers(&s);
         s.train_check.remove(&id);
         if let Some((at, _)) = space.tidy {
             s.tidies.remove(&(at, id));
@@ -1059,6 +1102,7 @@ impl Pool {
 
     /// Wakes all who wait for the pool, once its mode says that it failed.
     fn tell_failure(&self, core: &Core) {
+        self.pacing.store(0, Ordering::Release);
         core.cohorts.set_failed(true);
         self.done.notify_all();
     }
@@ -1225,7 +1269,18 @@ impl Pool {
         }
     }
 
+    fn advance_writers(&self, s: &State) {
+        let id = self.pacing.load(Ordering::Relaxed);
+        if id != 0 {
+            if s.planner.stop() != Some(planner::Stop::Waiting) || s.planner.plan(id).is_none() {
+                self.pacing.store(0, Ordering::Release);
+            }
+            self.done.notify_all();
+        }
+    }
+
     fn changed(&self, s: &mut State) {
+        self.advance_writers(s);
         if s.is_idle() {
             // The last piece can leave a reservation or training behind.
             // Count the pass once at the actual transition to idle.

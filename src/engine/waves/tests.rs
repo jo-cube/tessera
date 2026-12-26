@@ -421,6 +421,125 @@ fn shutdown_joins_a_claimed_piece_and_wakes_writers_before_it_finishes() {
 }
 
 #[test]
+fn a_writer_waiting_on_a_gather_resumes_on_progress_failure_or_close() {
+    use crate::test_support::{Scratch, wait_until};
+    use std::sync::mpsc;
+
+    #[derive(Clone, Copy)]
+    enum Event {
+        Progress,
+        Failure,
+        Close,
+    }
+    for event in [Event::Progress, Event::Failure, Event::Close] {
+        let dir = Scratch::new("waiting-gather");
+        let options = Options {
+            memtable_size: 8192,
+            background_threads: 1,
+            compression: Compression::Uncompressed,
+            ..Options::default()
+        };
+        let e = Engine::open(&dir.0, options).unwrap();
+        let ks = e.keyspace("rows").unwrap();
+        let pool = e.core.waves.as_ref();
+        pool.freeze_time();
+        let mut map = Map::new();
+        // Hold the first wave until waiting files reach the ceiling.
+        ks.put(b"z", b"high").unwrap();
+        map.insert(b"z".to_vec(), b"high".to_vec());
+        e.flush().unwrap();
+        pool.lock().planner.set_hold_gather(ks.id(), true);
+        let (entered, here) = mpsc::channel();
+        let (resume, go) = mpsc::channel();
+        let go = Mutex::new(go);
+        pool.hooks.before.set(move |piece| {
+            if piece.kind == Kind::Gather {
+                entered.send(piece).unwrap();
+                if go.lock().unwrap().recv().unwrap() {
+                    return Err(CompactionError::Stale);
+                }
+            }
+            Ok(())
+        });
+        for &key in b"cba" {
+            ks.put(&[key], &[key; 6000]).unwrap();
+            map.insert(vec![key], vec![key; 6000]);
+            e.flush().unwrap();
+        }
+        let first = here.recv().unwrap();
+        assert_eq!(first.of, 2);
+        for &key in b"de" {
+            ks.put(&[key], &[key]).unwrap();
+            map.insert(vec![key], vec![key]);
+            assert_eq!(e.core.freeze_if(|_| true), Some(true));
+        }
+        assert_eq!(pool.pacing.load(Ordering::Acquire), first.job);
+        // One request larger than the initial share gets through.
+        ks.put(b"f", &[1; 3000]).unwrap();
+        map.insert(b"f".to_vec(), vec![1; 3000]);
+        let seq = e.core.current_seq();
+        let issued = pool.lock().issued;
+        let writer = ks.clone();
+        let task = std::thread::spawn(move || writer.put(b"c", b"new"));
+        wait_until(|| pool.lock().issued > issued);
+        assert_eq!(e.core.current_seq(), seq);
+        match event {
+            Event::Progress => {
+                // Fill the remaining grants with contenders. The first
+                // waiter keeps its place even if others wake first.
+                let mut others = Vec::new();
+                for key in 0..63u8 {
+                    let writer = ks.clone();
+                    let issued = pool.lock().issued;
+                    others.push(std::thread::spawn(move || writer.put(&[key], &[key])));
+                    wait_until(|| pool.lock().issued > issued);
+                    map.insert(vec![key], vec![key]);
+                }
+                resume.send(false).unwrap();
+                assert_eq!(here.recv().unwrap().index, 1);
+                task.join().unwrap().unwrap();
+                map.insert(b"c".to_vec(), b"new".to_vec());
+                pool.hooks.before.clear();
+                resume.send(false).unwrap();
+                for writer in others {
+                    writer.join().unwrap().unwrap();
+                }
+            }
+            Event::Failure => {
+                pool.hooks.before.clear();
+                resume.send(true).unwrap();
+                assert_eq!(
+                    task.join().unwrap().unwrap_err().kind(),
+                    ErrorKind::Background
+                );
+            }
+            Event::Close => {
+                e.checkpoint().unwrap();
+                let close = e.clone();
+                let shutdown = std::thread::spawn(move || close.close());
+                assert_eq!(task.join().unwrap().unwrap_err().kind(), ErrorKind::Stopped);
+                pool.hooks.before.clear();
+                resume.send(false).unwrap();
+                shutdown.join().unwrap().unwrap();
+            }
+        }
+        if !matches!(event, Event::Close) {
+            e.flush().unwrap();
+            e.checkpoint().unwrap();
+        }
+        drop(ks);
+        e.close().unwrap();
+        let opened = Engine::open(&dir.0, options).unwrap();
+        check(
+            &mut opened.reader(),
+            &opened.keyspace("rows").unwrap(),
+            &map,
+        );
+        opened.close().unwrap();
+    }
+}
+
+#[test]
 fn deleted_high_keys_prevent_an_ordered_extension() {
     let e = engine(2);
     let ks = e.keyspace("above").unwrap();
