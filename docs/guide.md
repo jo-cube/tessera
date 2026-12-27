@@ -231,6 +231,43 @@ Use [the sizing procedure](performance.md#sizing-a-store) to interpret
 buffers, decoded blocks and table reconstruction. If `open` returns
 `MemoryLimit`, the checkpoint remains in place. Try a larger budget.
 
+### Planning process memory
+
+`engine.stats().memory_used` counts [engine charges](../ARCHITECTURE.md#memory-accounting)
+for tables, files, pinned versions, caches and builds. Free pool chunks,
+thread stacks, application buffers and pages the allocator keeps for reuse
+are extra. `memory_limit` cannot cap the process's resident memory (RSS).
+
+The [settled size](performance.md#sizing-a-store) alone can underestimate
+both the load peak and the RSS that remains afterwards. Waiting files can
+take more space than the same records in packed blocks. Overwrites can
+leave several versions in memory at once. Even after a merge releases
+those versions, the allocator can keep their pages.
+
+1. **During loading**, replay a representative history at the intended
+   scale, with the same writer and worker counts, batches, readers and
+   snapshot lifetimes. Include deletes and bursts of replacements. Sample
+   RSS alongside `memory_used` from startup through compaction, including
+   [deferred folds](../tools/README.md#checking-a-wave-catalog).
+2. **For a process budget**, add the highest sampled `memory_used` to
+   the largest positive gap between RSS and `memory_used` in any paired
+   sample. Use zero if there was no positive gap. These peaks can occur
+   at different times. Use at least the process high-water mark if it
+   was higher. This covers the measured run. Repeat at the target load
+   and allow room for variation and any service buffers the replay omitted.
+3. **After loading**, keep the peak budget until you have measured RSS
+   at rest in the same process. Check recovery in a fresh process too.
+   Closing and reopening in the loader can leave its freed pages resident.
+
+If your service uses glibc's allocator, try `MALLOC_MMAP_THRESHOLD_=131072`
+at process startup. Fixing the [mapping threshold](https://sourceware.org/glibc/manual/2.39/html_node/Memory-Allocation-Tunables.html)
+can help glibc return pages when large allocations are freed. This affects
+the whole process and does not apply to other allocators, musl or macOS.
+In single-writer loads of new keys, it reduced settled RSS more than
+peak RSS and increased system CPU time and minor page faults. Compare
+[process measurements](../tools/README.md#settings) with and without it
+on your workload.
+
 ### Waits
 
 Writers can wait for a partition, a batch leader, room in the queue of
