@@ -1,5 +1,8 @@
 //! One literal text per group, interrupted by fields from the key or a
 //! column. All positions are relative to this block's values section.
+mod encode;
+pub(super) use encode::{encode, promising};
+
 use super::{MAX_SHARED_WIDTH, RESTART_INTERVAL};
 
 pub(super) const ROWS: usize = 8 * RESTART_INTERVAL;

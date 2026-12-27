@@ -86,7 +86,8 @@ fn runs(seed: u64, cases: usize) {
     let mut reach = [0; 4];
     // Absent keys, and those a key filter ruled out.
     let mut absent = [0; 2];
-    for case in 0..cases {
+    // Also exercise adaptive layouts with and without prepared tables.
+    for case in 0..cases + 2 {
         let count = 1 + rng.below(300);
         let mut keys = case_keys(&mut rng, count);
         // Include delimited edge keys: fewer than count delimiters, empty
@@ -113,14 +114,41 @@ fn runs(seed: u64, cases: usize) {
         if case % 16 == 15 {
             records.clear();
         }
+        if case >= cases {
+            records = (0..320)
+                .map(|i| {
+                    let key = format!("item/{i:04}");
+                    let label = if i % 7 == 6 { "label" } else { "title" };
+                    let text = format!(
+                        r#"{{"key":"{key}","{label}":"{}","n":{}}}"#,
+                        "ab".repeat(160),
+                        i % 31
+                    );
+                    let value = (i != 133).then(|| text.into_bytes());
+                    (key.into_bytes(), value)
+                })
+                .collect();
+            keys = records.iter().map(|r| r.0.clone()).collect();
+        }
+        let make = |rng: &mut Rng| {
+            if case < cases {
+                return edge_builder(rng, &dictionary);
+            }
+            let mut builder = crate::run::RunBuilder::new(crate::run::Codec::Zstd);
+            builder.set_dictionary((case > cases).then_some(&dictionary));
+            (builder, String::from("repeated fields"))
+        };
         let mut again = rng;
-        let (mut builder, encoding) = edge_builder(&mut rng, &dictionary);
+        let (mut builder, encoding) = make(&mut rng);
         let rule = RULES[rng.below(RULES.len())];
         let bottom = rng.below(2) == 0;
         builder.prefix_filter(rule, bottom);
         let run = build_with(builder, &records);
+        if case >= cases {
+            assert!(run.has_columns());
+        }
         let context = format!("case {case} {encoding} {rule:?} bottom={bottom}");
-        let (mut builder, _) = edge_builder(&mut again, &dictionary);
+        let (mut builder, _) = make(&mut again);
         builder.prefix_filter(rule, bottom);
         let rebuilt = build_with(builder, &records);
         assert_eq!(rebuilt.as_bytes(), run.as_bytes(), "{context}");

@@ -82,6 +82,12 @@ pub struct RunBuilder<'d> {
     compressor: Compressor<'d>,
     /// The open block, sealed one block at a time into its scratch buffer.
     block: BlockBuilder,
+    /// A promising pair can extend a block past its ordinary cut.
+    columns: bool,
+    warm: bool,
+    column_rows: usize,
+    probe_at: usize,
+    column_workspace: Option<Charge>,
     /// The recent blocks that decide where the next one is cut.
     recent: Seen,
     /// Key bytes of the records in the open block.
@@ -139,6 +145,15 @@ impl<'d> RunBuilder<'d> {
             hint_len: 0,
             compressor,
             block: BlockBuilder::new(),
+            columns: false,
+            warm: false,
+            column_rows: BlockBuilder::COLUMN_ROWS / 2,
+            probe_at: if encoding.codec == Codec::Zstd {
+                0
+            } else {
+                usize::MAX
+            },
+            column_workspace: None,
             recent: Seen::default(),
             pending_key_bytes: 0,
             frames: Vec::new(),
@@ -265,6 +280,22 @@ impl<'d> RunBuilder<'d> {
         ) {
             return Err(BuildError::RunFull);
         }
+        if self.record_count >= self.probe_at && self.block.len() == 1 && self.raw_target.is_none()
+        {
+            self.columns =
+                BlockBuilder::column_row(key, value) && self.block.try_columns(value, self.warm);
+            if self.columns {
+                // Reserve for a larger open block, its possible re-cut,
+                // the field slices and the temporary encoded columns.
+                self.column_workspace
+                    .get_or_insert_with(|| self.ledger.charge(Account::BuildWorkspace, 2 << 20));
+            } else {
+                self.warm = false;
+                self.probe_at = self
+                    .record_count
+                    .saturating_add(4 * BlockBuilder::COLUMN_ROWS);
+            }
+        }
         let mut projection = self.block.project_with_common(key, value, common);
         if !self.block.is_empty() && self.cuts_before(key, value, projection.after) {
             self.flush_open_block(true);
@@ -278,7 +309,9 @@ impl<'d> RunBuilder<'d> {
             self.shorten_index(key);
         }
         self.block.append_projected(key, value, projection)?;
-        self.charge_oversized();
+        if !self.columns {
+            self.charge_oversized();
+        }
         if self.record_count == 0 {
             self.keys.extend_from_slice(key);
             self.min_key_len = key.len();
@@ -316,6 +349,11 @@ impl<'d> RunBuilder<'d> {
     }
     /// Whether the open block ends before this record.
     fn cuts_before(&self, key: &[u8], value: Value<'_>, projected: usize) -> bool {
+        if self.columns {
+            return self.block.len() >= self.column_rows
+                || projected > 256 << 10
+                || !BlockBuilder::column_row(key, value);
+        }
         let target = self.block_target;
         if self.raw_target.is_some() {
             let record_len = key.len()
@@ -380,7 +418,7 @@ impl<'d> RunBuilder<'d> {
         // Repeated copies can interrupt every block before it reaches the
         // initial raw cap. Calibrate and re-cut the first substantial prefix.
         // Short tails compress poorly and must not shrink an established target.
-        if !self.calibrated && self.block.encoded_len() >= self.target {
+        if self.columns || (!self.calibrated && self.block.encoded_len() >= self.target) {
             self.flush_open_block(false);
         } else {
             self.emit_open_block(false);
@@ -526,6 +564,10 @@ impl<'d> RunBuilder<'d> {
             if !self.block.is_empty() && self.cuts_before(record.key, record.value, p.after) {
                 self.emit_open_block(true);
                 p = self.block.project(record.key, record.value);
+                if !self.block.is_empty() && self.cuts_before(record.key, record.value, p.after) {
+                    self.emit_open_block(true);
+                    p = self.block.project(record.key, record.value);
+                }
             }
             if !first_record && self.block.is_empty() {
                 self.shorten_index(record.key);
@@ -590,6 +632,11 @@ impl<'d> RunBuilder<'d> {
         if self.block.is_empty() {
             return;
         }
+        let column_rows = if std::mem::take(&mut self.columns) {
+            self.block.len()
+        } else {
+            0
+        };
         let settled = if self.open_settled {
             (
                 u32::try_from(self.block.len()).expect("bounded block"),
@@ -603,6 +650,7 @@ impl<'d> RunBuilder<'d> {
         self.pending_key_bytes = 0;
         let projected = self.block.encoded_len();
         let codec = self.compressor.codec();
+        let adapt = adapt && column_rows == 0;
         let calibrate = adapt && !self.calibrated && self.block.len() > 1;
         let (layout, stored) = if codec == Codec::Zstd {
             if self.hint_len == 0 || calibrate {
@@ -614,7 +662,23 @@ impl<'d> RunBuilder<'d> {
                 self.compressor.set_hint(self.block_target);
                 self.hint_len = self.block_target;
             }
-            self.block.seal_packed(self.compressor.dictionary.is_some());
+            if column_rows == 0 {
+                self.block.seal_packed(self.compressor.dictionary.is_some());
+            } else if !self
+                .block
+                .seal_columns(&mut self.frames, self.raw_cap, self.warm)
+            {
+                // No other record has been accepted. Replay through the
+                // ordinary cuts exactly as for first-block calibration.
+                self.warm = false;
+                self.probe_at = self
+                    .record_count
+                    .saturating_add(4 * BlockBuilder::COLUMN_ROWS);
+                self.block.seal();
+                self.column_rows = BlockBuilder::COLUMN_ROWS / 2;
+                self.recut();
+                return;
+            }
             let (layout, start) = self.compressor.encode_zstd(
                 self.block.sealed(),
                 self.block.sealed_keys_len(),
@@ -627,6 +691,19 @@ impl<'d> RunBuilder<'d> {
         };
         let len = self.block.sealed().len();
         let frame_len = frame::HEADER_LEN + stored.len();
+        if column_rows != 0 {
+            // Limit both work per hit and stored bytes. One hit inflates
+            // at most one frame and searches at most eight restart spans.
+            self.warm = len * 4 <= projected;
+            let stored_limit = if self.compressor.dictionary.is_some() {
+                (column_rows * self.target + frame_len / 2) / frame_len
+            } else {
+                BlockBuilder::COLUMN_ROWS
+            };
+            self.column_rows = stored_limit
+                .min(column_rows * SAMPLE_CHUNK / len)
+                .clamp(RESTART_INTERVAL, BlockBuilder::COLUMN_ROWS);
+        }
         if calibrate {
             self.calibrated = true;
             self.block_target = self.target_for(self.seen(projected, frame_len));

@@ -26,6 +26,14 @@ impl Run {
         Self::recover_persisted(bytes, filters, pool, dictionary)
     }
 
+    pub(crate) fn has_columns(&self) -> bool {
+        let mut workspace = ReadWorkspace::new();
+        (0..self.block_count()).any(|block| {
+            let bytes = self.sample_block(block, &mut workspace).unwrap();
+            bytes[0] & crate::block::COLUMNS != 0
+        })
+    }
+
     /// Independent count of uncompressed key and value bytes decoded from
     /// every block of the physical run, ignoring any slice bounds.
     pub(crate) fn decoded_payload_bytes(&self) -> usize {

@@ -96,7 +96,7 @@ pub(crate) const SHARED_SUFFIX: u8 = 64;
 /// Bound each reader's scratch for assembling one value.
 const MAX_SHARED_WIDTH: usize = 4096;
 const RESTARTS: u8 = 1;
-const COLUMNS: u8 = 128;
+pub(crate) const COLUMNS: u8 = 128;
 
 /// The low word of a fixed-width, big-endian counter.
 fn low_word(bytes: &[u8]) -> u32 {
