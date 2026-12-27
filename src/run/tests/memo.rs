@@ -1,6 +1,7 @@
 use super::*;
 use crate::run::RunBuilder;
 
+/// A single restart span keeps identical values individually borrowable.
 fn run(value: &[u8], records: u32) -> Run {
     let mut builder = RunBuilder::with_target_block_compressed(Codec::Zstd, 1024);
     for i in 0..records {
@@ -55,7 +56,7 @@ fn memo_admits_blocks_from_larger_configured_block_sizes() {
     // above the default 64 KiB cap (up to 256 KiB), which must still memoize.
     let mut builder =
         RunBuilder::with_target_block_compressed(Codec::Zstd, crate::run::MAX_BLOCK_SIZE);
-    let value = [9u8; 2048];
+    let value = [9u8; 4096];
     for i in 0..256u32 {
         builder.add(&i.to_be_bytes(), Value::Bytes(&value)).unwrap();
     }
@@ -132,7 +133,7 @@ fn share(workspace: &mut LookupWorkspace, buffer: usize) -> Arc<CachedBlock> {
 
 #[test]
 fn shared_slot_values_borrow_the_block_without_copying_or_decoding() {
-    let run = run(&[7; 1024], 32);
+    let run = run(&[7; 1024], 16);
     let mut workspace = LookupWorkspace::default();
     let found = workspace
         .get(run.view(), &0u32.to_be_bytes(), 0, None)
@@ -197,7 +198,7 @@ fn shared_slot_decodes_use_owned_scratch_and_preserve_the_other_slot() {
 
 #[test]
 fn shared_slot_trimming_releases_blocks_and_clears_only_their_memos() {
-    let run = run(&[3; 1024], 32);
+    let run = run(&[3; 1024], 16);
     let key = 0u32.to_be_bytes();
     for buffer in 0..2 {
         let mut workspace = LookupWorkspace::default();
@@ -228,7 +229,7 @@ fn shared_slot_trimming_releases_blocks_and_clears_only_their_memos() {
 fn a_block_admitted_by_one_workspace_is_shared_with_another_without_decoding() {
     let ledger = crate::ledger::Ledger::new();
     let cache = BlockCache::new(1 << 20, 64 << 10, &ledger);
-    let run = run(&[5; 1024], 32);
+    let run = run(&[5; 1024], 16);
     let key = |i: u32| i.to_be_bytes();
     // The first request is remembered; the second admits the block.
     for _ in 0..2 {
@@ -270,7 +271,7 @@ fn diagnostics_tell_shared_hits_from_local_memo_hits() {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    let run = run(&[5; 1024], 32);
+    let run = run(&[5; 1024], 16);
     let cache = BlockCache::new(1 << 20, 64 << 10, &crate::ledger::Ledger::new());
     let hits = Rc::new(RefCell::new(Vec::new()));
     let sink = Rc::clone(&hits);

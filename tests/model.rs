@@ -522,14 +522,15 @@ impl Life<'_> {
         self.checkpoint();
     }
 
-    /// Keep one snapshot across replacements and deletions in repeated text.
+    /// Sort repeated text before the training rows so the first cut can share it.
+    /// Keep one snapshot across replacements and deletions.
     fn repeated(&mut self) {
         let docs = self.keyspace(DOCS);
         for round in 0..2 {
             let changes = (0..256)
                 .step_by(if round == 0 { 1 } else { 5 })
                 .map(|i| {
-                    let key = format!("note/{i:04}");
+                    let key = format!("card/{i:04}");
                     let value = format!(
                         r#"{{"key":"{key}","revision":{round},"body":"{}"}}"#,
                         "xyz".repeat(100)
@@ -645,16 +646,16 @@ fn check_reads(
     };
     assert_eq!(collect(reader.range(ks, ..)), part(&|_| true));
     let mut probes: Vec<_> = (0..12).map(|_| near(rng, keys)).collect();
-    if records.contains_key(b"note/0001".as_slice()) {
+    if records.contains_key(b"card/0001".as_slice()) {
         for (probe, key) in probes.iter_mut().zip([
-            "note/0001",
-            "note/0201",
-            "note/0",
-            "note/0110",
-            "note/0000",
-            "note/0211",
-            "note/0255",
-            "note/0005",
+            "card/0001",
+            "card/0201",
+            "card/0",
+            "card/0110",
+            "card/0000",
+            "card/0211",
+            "card/0255",
+            "card/0005",
         ]) {
             *probe = key.as_bytes().to_vec();
         }
