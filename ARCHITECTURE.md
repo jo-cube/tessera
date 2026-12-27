@@ -257,8 +257,8 @@ waiting records, with a floor of one table before the configured caps.
 Without a memory limit the flush worker tries packing a short stretch
 of adjacent keys from one slice per keyspace, outside the pool lock.
 The sample covers at most 1/128 of the input weight, up to one chunk.
-Only the sample omits deletion markers to estimate how the surviving
-values will pack together. The planner uses just the floor when the
+The sample skips deletion markers to estimate how the surviving values
+will pack together. The planner uses just the floor when the
 projected savings exceed a third of the total waiting charge. Estimates
 leave with the charge and start afresh after recovery. The open wave
 seals at the reservation. With work already sealed, twice the reservation

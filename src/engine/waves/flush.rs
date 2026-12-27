@@ -479,10 +479,7 @@ impl Plan {
         let pool = &core.chunks;
         let mut spaces = BTreeMap::new();
         for (id, file) in slices.iter().flat_map(|slice| slice.iter()) {
-            spaces
-                .entry(*id)
-                .or_insert_with(Vec::new)
-                .push(file.clone());
+            spaces.entry(*id).or_insert_with(Vec::new).push(file);
         }
         spaces
             .into_iter()
@@ -495,10 +492,10 @@ impl Plan {
                         catalog::Data::Packed(r) => r.raw_block_bytes() as usize,
                     })
                     .sum();
-                let sample = files[table as usize % files.len()].clone();
-                let batch = catalog::Batch::from_data(pool, files.into_iter());
+                let sample = files[table as usize % files.len()];
+                let batch = catalog::Batch::from_data(pool, files.into_iter().cloned());
                 let (mut held, report) = batch.report(id);
-                held.saving = self.saving(core, &held, &sample).unwrap_or(0);
+                held.saving = self.saving(core, &held, sample).unwrap_or(0);
                 #[cfg(feature = "diagnostics")]
                 pool.work(0, 0, raw, report.run_bytes);
                 (held, (id, held.size, report, batch))
@@ -534,8 +531,11 @@ fn split_keys(cohort: &cohorts::Cohort, slices: usize) -> Vec<Vec<u8>> {
 }
 
 #[test]
-fn a_packing_estimate_can_skip_markers_without_removing_them() {
-    let keys: Vec<_> = (0..32768u64).map(u64::to_be_bytes).collect();
+fn a_packing_estimate_distinguishes_markers_from_small_random_values() {
+    let mut rng = crate::test_support::Rng(23);
+    let mut keys: Vec<_> = (0..32768).map(|_| rng.next().to_be_bytes()).collect();
+    keys.sort_unstable();
+    let values: Vec<_> = (0..keys.len()).map(|_| rng.next().to_be_bytes()).collect();
     for memory_limit in [None, Some(64 << 20)] {
         let core = Core::new(&Options {
             memory_limit,
@@ -555,16 +555,25 @@ fn a_packing_estimate_can_skip_markers_without_removing_them() {
                 },
             )]),
         };
-        let rows = keys.iter().map(|key| Record {
-            key,
-            value: Value::Tombstone,
-            seq: 1,
-        });
-        let mut files = Files::new();
-        plan.encode_stream(&core, 1, rows, &mut files).unwrap();
-        let (held, _) = plan.assemble(&core, &[Arc::new(files)], 1);
-        let part = held[0];
-        assert_eq!(part.records, keys.len() as u64);
-        assert_eq!(part.saving > part.waiting_cost / 3, memory_limit.is_none());
+        for deletes in [false, true] {
+            let rows = keys.iter().zip(&values).map(|(key, value)| Record {
+                key,
+                value: if deletes {
+                    Value::Tombstone
+                } else {
+                    Value::Bytes(value)
+                },
+                seq: 1,
+            });
+            let mut files = Files::new();
+            plan.encode_stream(&core, 1, rows, &mut files).unwrap();
+            let (held, _) = plan.assemble(&core, &[Arc::new(files)], 1);
+            let part = held[0];
+            assert_eq!(part.records, keys.len() as u64);
+            assert_eq!(
+                part.saving > part.waiting_cost / 3,
+                deletes && memory_limit.is_none()
+            );
+        }
     }
 }
