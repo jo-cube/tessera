@@ -212,7 +212,10 @@ impl Core {
             return Ok(false);
         }
         let mut sample = Sample::with_capacity(limit);
-        let packed = u128::from(holding.packed) * limit as u128 / u128::from(holding.raw().max(1));
+        // Share by input weight. A few ungrouped waiting records
+        // should not displace most of a packed column sample.
+        let packed = u128::from(holding.input() - holding.waiting) * limit as u128
+            / u128::from(holding.input().max(1));
         picture
             .sample_packed_blocks(packed as usize, &mut sample)
             .and_then(|()| {
