@@ -31,7 +31,7 @@ pub(in crate::engine) fn leader_wakes_this_thread() -> u64 {
 }
 
 enum Reply {
-    Lead(WriteBatch),
+    Lead(Option<WriteBatch>),
     // An invitation can be superseded by another invitation or the answer.
     // A sleeping caller must not keep a finished group's inputs alive.
     Help { group: Weak<Group>, start: u64 },
@@ -230,8 +230,8 @@ impl Drop for ReplySender {
     }
 }
 
-struct Ticket {
-    batch: WriteBatch,
+struct Ticket<B = WriteBatch> {
+    batch: B,
     reply: ReplySender,
 }
 
@@ -247,7 +247,8 @@ enum Phase {
 #[derive(Default)]
 struct State {
     phase: Phase,
-    waiting: VecDeque<Ticket>,
+    // A batch too large to combine waits with just a reply address.
+    waiting: VecDeque<Ticket<Option<WriteBatch>>>,
 }
 
 #[repr(align(128))]
@@ -318,12 +319,20 @@ impl Leader<'_> {
             .iter()
             .take(max_batches)
             .take_while(|t| {
-                ops += t.batch.len();
-                bytes += t.batch.payload_bytes();
+                let Some(batch) = &t.batch else { return false };
+                ops += batch.len();
+                bytes += batch.payload_bytes();
                 ops <= MAX_OPS && bytes <= max_bytes
             })
             .count();
-        state.waiting.drain(..count).collect()
+        state
+            .waiting
+            .drain(..count)
+            .map(|t| Ticket {
+                batch: t.batch.expect("only copied batches can join"),
+                reply: t.reply,
+            })
+            .collect()
     }
 }
 
@@ -339,23 +348,24 @@ impl Core {
     ) -> Result<u64, UpdateError> {
         self.check_writing()?;
         self.waves.pace(self, charge);
-        let max_bytes = self.wide_group_max_bytes();
-        if batch.len() > MAX_OPS
-            || batch.payload_bytes() > max_bytes
-            || self.needs_large_turn(charge)
-        {
-            return self.wide_alone(batch);
+        if self.needs_large_turn(charge) {
+            return self.wide_alone(batch, None);
+        }
+        let combine =
+            batch.len() <= MAX_OPS && batch.payload_bytes() <= self.wide_group_max_bytes();
+        if !combine && batch.len() < PARALLEL_OPS {
+            return self.wide_alone(batch, None);
         }
         // A leader can also copy its own batch to lend work to helpers.
         let Some(_copy) = self.chunks.ledger().reserve_copy(self.memory_limit, charge) else {
-            return self.wide_alone(batch);
+            return self.wide_alone(batch, None);
         };
         let mut state = self.wide.lock();
         if !matches!(state.phase, Phase::Idle) {
             drop(state);
             let (reply, slot) = wait_pair();
             let ticket = Ticket {
-                batch: copy_batch_for_queue(&self.wide.spares, batch),
+                batch: combine.then(|| copy_batch_for_queue(&self.wide.spares, batch)),
                 reply,
             };
             state = self.wide.lock();
@@ -372,7 +382,7 @@ impl Core {
                 let received = self.wait_wide(&slot, help);
                 recycle_slot(slot);
                 return match received.map_err(|()| UpdateError::ApplierPanicked)? {
-                    Reply::Lead(owned) => self.lead_wide(batch, Some(owned)),
+                    Reply::Lead(owned) => self.lead_wide(batch, owned),
                     Reply::Help { .. } => unreachable!(),
                     Reply::Done(result, recycled) => {
                         if let Some(recycled) = recycled {
@@ -384,7 +394,7 @@ impl Core {
                         if let Some(recycled) = recycled {
                             recycle_batch(recycled);
                         }
-                        self.wide_alone(batch)
+                        self.wide_alone(batch, None)
                     }
                 };
             }
@@ -396,11 +406,16 @@ impl Core {
             } = ticket;
             drop(reply);
             recycle_slot(slot);
-            return self.lead_wide(batch, Some(owned));
+            return self.lead_wide(batch, owned);
         }
         state.phase = Phase::Leading;
         drop(state);
-        self.lead_wide(batch, None)
+        if combine {
+            return self.lead_wide(batch, None);
+        }
+        // No contender yet. Borrow even a very large input directly.
+        // A waiting successor can lend its partitions when it takes over.
+        self.wide_alone(batch, Some(Leader(&self.wide)))
     }
 
     // Helpers keep their place in the queue. Even after a panic, collect
@@ -451,9 +466,9 @@ impl Core {
                 recycle_batch(owned);
             }
             let order = Order::new(&[batch], self.partitions.len());
-            let Some(start) = self.apply_wide(&[batch], &order, None, false)? else {
+            let Some(start) = self.apply_wide(&[batch], &order, Apply::Combined(None))? else {
                 drop(leader);
-                return self.wide_alone(batch);
+                return self.wide_alone(batch, None);
             };
             // After a small singleton batch, drain one warm follow-up group
             // before handing off so two-writer small batches reuse hot trees.
@@ -472,7 +487,7 @@ impl Core {
                 } else {
                     let batches: Vec<_> = follow.iter().map(|t| &t.batch).collect();
                     let order = Order::new(&batches, self.partitions.len());
-                    match self.apply_wide(&batches, &order, None, false) {
+                    match self.apply_wide(&batches, &order, Apply::Combined(None)) {
                         Ok(Some(follow_start)) => {
                             let mut last = follow_start - 1;
                             for ticket in follow {
@@ -503,12 +518,13 @@ impl Core {
         if let Some(start) = self.apply_grouped(&group)? {
             return Ok(start + (batch.len() - 1) as u64);
         }
+        drop(group);
         drop(leader);
-        self.wide_alone(batch)
+        self.wide_alone(batch, None)
     }
 
     fn apply_grouped(&self, group: &Arc<Group>) -> Result<Option<u64>, UpdateError> {
-        let result = self.apply_wide(&group.batches(), &group.order, Some(group), false);
+        let result = self.apply_wide(&group.batches(), &group.order, Apply::Combined(Some(group)));
         if !matches!(result, Ok(Some(_))) {
             for ticket in &group.tickets {
                 ticket.reply.unapplied(result.as_ref().err(), None);
@@ -517,10 +533,14 @@ impl Core {
         result
     }
 
-    fn wide_alone(&self, batch: &WriteBatch) -> Result<u64, UpdateError> {
+    fn wide_alone(
+        &self,
+        batch: &WriteBatch,
+        leader: Option<Leader<'_>>,
+    ) -> Result<u64, UpdateError> {
         let order = Order::new(&[batch], self.partitions.len());
         let start = self
-            .apply_wide(&[batch], &order, None, true)?
+            .apply_wide(&[batch], &order, Apply::Alone(leader))?
             .expect("individual admission");
         Ok(start + (batch.len() - 1) as u64)
     }
@@ -639,6 +659,13 @@ impl Order {
     }
 }
 
+enum Apply<'a> {
+    // Split on failed admission. Larger groups can lend work.
+    Combined(Option<&'a Arc<Group>>),
+    // An individual writer releases any leadership before waiting.
+    Alone(Option<Leader<'a>>),
+}
+
 impl Core {
     // A coordinator never waits for admission with other callers queued.
     // None splits the group before reserving sequences. Each original caller
@@ -647,9 +674,12 @@ impl Core {
         &self,
         batches: &[&WriteBatch],
         order: &Order,
-        group: Option<&Arc<Group>>,
-        wait: bool,
+        mode: Apply<'_>,
     ) -> Result<Option<u64>, UpdateError> {
+        let (wait, group, mut leader) = match mode {
+            Apply::Combined(group) => (false, group, None),
+            Apply::Alone(leader) => (true, None, leader),
+        };
         let mut ceiling = None;
         let parts = &order.parts;
         let need = if self.memory_limit.is_some() {
@@ -661,7 +691,7 @@ impl Core {
         let _turn = if wait { self.large_write(need) } else { None };
         loop {
             self.check_writing()?;
-            let mut guards = self.write_partitions(parts);
+            let mut guards: Vec<_> = parts.iter().map(|&p| self.lock_wide_partition(p)).collect();
             self.check_writing()?;
             if batches.iter().any(|batch| batch.check_live().is_err()) {
                 if !wait {
@@ -681,6 +711,7 @@ impl Core {
                 }
                 let gate = self.ingest_gate.generation();
                 drop(guards);
+                drop(leader.take());
                 self.wait_for_ingest_gate_since(gate)?;
                 continue;
             }
@@ -698,6 +729,7 @@ impl Core {
                     return Ok(None);
                 }
                 drop(guards);
+                drop(leader.take());
                 ceiling =
                     Some(self.admit_sized(resources::WriteKind::for_batch(batches[0]), need)?);
                 continue;
@@ -711,6 +743,7 @@ impl Core {
                 }
                 let seen = self.cohorts.current_epoch();
                 drop(guards);
+                drop(leader.take());
                 self.rotate_all(Some(seen), total, local_full);
                 continue;
             }
@@ -875,13 +908,14 @@ impl Group {
                 state.phase = Phase::Helping(Arc::clone(self), start);
                 // Include sleepers beyond the group boundary. The leader
                 // and group members can each take one job too.
-                for ticket in self
+                for reply in self
                     .tickets
                     .iter()
-                    .chain(&state.waiting)
+                    .map(|t| &t.reply)
+                    .chain(state.waiting.iter().map(|t| &t.reply))
                     .take(self.jobs.len() - 1)
                 {
-                    ticket.reply.invite(self, start);
+                    reply.invite(self, start);
                 }
             }
             #[cfg(test)]

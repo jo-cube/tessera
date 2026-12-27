@@ -735,3 +735,98 @@ fn closing_wakes_wide_waiters_before_the_leader_resumes() {
     assert_eq!(engine.core.current_seq(), 0);
     assert!(matches!(engine.core.wide.lock().phase, Phase::Idle));
 }
+
+/// The first group must stop at an uncopied ticket. The writer behind
+/// that ticket can then help the large batch while retaining its own turn.
+#[test]
+fn a_large_batch_waits_without_a_copy_then_lends_partitions() {
+    let (engine, ks, keys) = setup();
+    let first = batch(&ks, &keys, 1);
+    let mut large = WriteBatch::new();
+    // Skew the work and overwrite one key across all three commits.
+    for _ in 0..MAX_OPS {
+        large.put(&ks, &keys[0], b"initial");
+    }
+    for k in &keys {
+        large.put(&ks, k, b"large");
+    }
+    let last = batch(&ks, &keys, 3);
+    let successors = AtomicUsize::new(0);
+    let (sent, inserted) = mpsc::channel();
+    let inserted = Mutex::new(inserted);
+    let (arrived, paused) = mpsc::channel();
+    let (resume, go) = mpsc::channel();
+    let go = Mutex::new(go);
+    let (events, release) = pause(&engine, move |e| match e {
+        Event::Leading => {
+            successors.fetch_add(1, Ordering::Relaxed);
+        }
+        Event::Inserted if successors.load(Ordering::Relaxed) == 1 => sent.send(()).unwrap(),
+        Event::Published if successors.load(Ordering::Relaxed) == 1 => {
+            inserted.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
+            arrived.send(()).unwrap();
+            go.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
+        }
+        _ => {}
+    });
+    thread::scope(|s| {
+        let a = s.spawn(|| engine.write_seq(&first));
+        expect(&events, Event::Leading);
+        let b = s.spawn(|| engine.write_seq(&large));
+        expect(&events, Event::Queued);
+        let c = s.spawn(|| engine.write_seq(&last));
+        expect(&events, Event::Queued);
+        assert!(engine.core.wide.lock().waiting[0].batch.is_none());
+        release.send(()).unwrap();
+        paused.recv_timeout(HANG_GUARD).unwrap();
+        let snapshot = engine.snapshot();
+        resume.send(()).unwrap();
+        let end = (first.len() + large.len()) as u64;
+        assert_eq!(a.join().unwrap(), Ok(first.len() as u64));
+        assert_eq!(b.join().unwrap(), Ok(end));
+        assert_eq!(c.join().unwrap(), Ok(end + last.len() as u64));
+        for k in &keys {
+            assert_eq!(snapshot.reader().get(&ks, k).unwrap(), Some(&[1, 15][..]));
+            assert_eq!(ks.get(k).unwrap(), Some(vec![3, 15]));
+        }
+    });
+}
+
+#[test]
+fn a_large_batch_releases_leadership_before_seeking_memory() {
+    let engine = Engine::in_memory(Options {
+        partitions: Some(4),
+        memory_limit: Some(256 << 20),
+        ..Options::default()
+    })
+    .unwrap();
+    let ks = engine.ks();
+    let keys = partition_keys(&ks);
+    let mut large = WriteBatch::new();
+    for k in keys.iter().cycle().take(MAX_OPS + 1) {
+        large.put(&ks, k, b"value");
+    }
+    let core = &engine.core;
+    let charge = large.validate(core.memtable_budget).unwrap().charge;
+    assert!(!core.needs_large_turn(charge));
+    let ledger = core.chunks.ledger();
+    let _pin = ledger.charge(crate::ledger::Account::Runs, ledger.writer_limits().0);
+    let admission = core.hooks.after_admit_sample.stop();
+    thread::scope(|s| {
+        let writer = s.spawn(|| engine.write_seq(&large));
+        admission.reached();
+        assert!(matches!(core.wide.lock().phase, Phase::Idle));
+        for part in &core.partitions {
+            assert!(part.state.try_write().is_ok());
+        }
+        admission.release();
+        assert!(matches!(
+            writer.join().unwrap(),
+            Err(UpdateError::MemoryLimit { .. })
+        ));
+    });
+    assert_eq!(core.current_seq(), 0);
+    for k in &keys {
+        assert_eq!(ks.get(k).unwrap(), None);
+    }
+}

@@ -928,6 +928,14 @@ impl Core {
     }
 
     fn write_partition_at(&self, slot: usize) -> PartWriteGuard<'_> {
+        self.acquire_partition(slot, false)
+    }
+
+    fn lock_wide_partition(&self, slot: usize) -> PartWriteGuard<'_> {
+        self.acquire_partition(slot, true)
+    }
+
+    fn acquire_partition(&self, slot: usize, wide: bool) -> PartWriteGuard<'_> {
         struct WaitingWriter<'a>(&'a AtomicUsize);
         impl Drop for WaitingWriter<'_> {
             fn drop(&mut self) {
@@ -938,6 +946,17 @@ impl Core {
             let part = self.partition_at(slot);
             #[cfg(any(test, feature = "diagnostics"))]
             let start = std::time::Instant::now();
+            // A wide leader has already serialized the other wide writers.
+            // Skip the priority gate only when nobody is waiting and the
+            // partition can be taken immediately.
+            if wide
+                && part.waiting_writers.load(Ordering::Acquire) == 0
+                && let Ok(guard) = part.state.try_write()
+            {
+                #[cfg(any(test, feature = "diagnostics"))]
+                self.resources.note_write_lock(start);
+                return LockedPart(guard);
+            }
             shared_writes::note(Scope::Partition, 2);
             part.waiting_writers.fetch_add(1, Ordering::AcqRel);
             let _waiting = WaitingWriter(&part.waiting_writers);

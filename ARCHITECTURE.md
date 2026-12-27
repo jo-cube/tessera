@@ -46,6 +46,10 @@ Reusing the name creates a distinct keyspace.
    and lends whole partitions to other writers. A caller waiting beyond
    the group can help without joining its commit or losing its place.
    The final reply replaces any invitation the caller has yet to take.
+   A batch too large to combine waits without copying its input. The
+   first such writer on an idle queue uses its own buffers. A successor
+   can copy its batch on taking the lead to share the insertion work,
+   subject to the [queue allowance](#memory-accounting).
 3. Check closure, worker health, keyspace liveness, overlapping ingestion,
    [memory](#wave-admission) and table room. A group that cannot fit can
    split. Release partition locks before waiting for relief, a rotation or
