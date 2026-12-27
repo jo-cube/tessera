@@ -206,6 +206,7 @@ impl Batch {
                 size,
                 above,
                 waiting_cost,
+                saving: 0,
                 records,
             },
             report,

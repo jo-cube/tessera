@@ -427,33 +427,84 @@ impl Plan {
 
 pub(super) type Batches = Vec<(u32, u64, FlushReport, catalog::Batch)>;
 
-/// Account from the sealed files, once per table and outside the pool lock.
-pub(super) fn assemble(pool: &ChunkPool, slices: &[Slice]) -> (Vec<Flushed>, Batches) {
-    let mut spaces = BTreeMap::new();
-    for (id, file) in slices.iter().flat_map(|slice| slice.iter()) {
-        spaces
-            .entry(*id)
-            .or_insert_with(Vec::new)
-            .push(file.clone());
+/// Spend less than one percent of the input on a contiguous packing trial.
+/// A run builder sees adjacent keys just as it would during a gather.
+const SAMPLE_SHARE: u64 = 128;
+
+impl Plan {
+    fn saving(&self, core: &Core, held: &Flushed, file: &catalog::Data) -> Option<u64> {
+        let catalog::Data::Waiting(keys) = file else {
+            return None;
+        };
+        let limit = (held.size / SAMPLE_SHARE).min(crate::chunk::CHUNK_BYTES as u64);
+        if core.memory_limit.is_some() || limit < core.target_block_compressed as u64 {
+            return None;
+        }
+        let target = &self.spaces[&held.space];
+        // Estimate the space for surviving values. Deletion markers break
+        // up groups of similar neighbours until the bottom removes them.
+        let mut out = packed(core, target.dictionary.as_ref(), false, target.prefix);
+        let mut values = waiting::Values::scan();
+        let mut pos = waiting::Position::seek(keys, &[]).ok()??;
+        let mut size = 0;
+        while pos.weight() <= limit - size {
+            let (key, deleted) = pos.head();
+            if !deleted {
+                out.add(key, values.load(&pos).ok()?).ok()?;
+            }
+            size += pos.weight();
+            if !pos.advance().ok()? {
+                break;
+            }
+        }
+        if size == 0 {
+            return None;
+        }
+        let run = out.finish();
+        let cost = (run.stored_len() + run.held_bytes()) as u128;
+        let estimate = cost * u128::from(held.size) / u128::from(size);
+        Some(
+            held.waiting_cost
+                .saturating_sub(u64::try_from(estimate).ok()?),
+        )
     }
-    spaces
-        .into_iter()
-        .map(|(id, files)| {
-            #[cfg(feature = "diagnostics")]
-            let raw = files
-                .iter()
-                .map(|data| match data {
-                    catalog::Data::Waiting(k) => k.weight as usize,
-                    catalog::Data::Packed(r) => r.raw_block_bytes() as usize,
-                })
-                .sum();
-            let batch = catalog::Batch::from_data(pool, files.into_iter());
-            let (held, report) = batch.report(id);
-            #[cfg(feature = "diagnostics")]
-            pool.work(0, 0, raw, report.run_bytes);
-            (held, (id, held.size, report, batch))
-        })
-        .unzip()
+
+    /// Account from the sealed files, once per table and outside the pool lock.
+    pub(super) fn assemble(
+        &self,
+        core: &Core,
+        slices: &[Slice],
+        table: Id,
+    ) -> (Vec<Flushed>, Batches) {
+        let pool = &core.chunks;
+        let mut spaces = BTreeMap::new();
+        for (id, file) in slices.iter().flat_map(|slice| slice.iter()) {
+            spaces
+                .entry(*id)
+                .or_insert_with(Vec::new)
+                .push(file.clone());
+        }
+        spaces
+            .into_iter()
+            .map(|(id, files)| {
+                #[cfg(feature = "diagnostics")]
+                let raw = files
+                    .iter()
+                    .map(|data| match data {
+                        catalog::Data::Waiting(k) => k.weight as usize,
+                        catalog::Data::Packed(r) => r.raw_block_bytes() as usize,
+                    })
+                    .sum();
+                let sample = files[table as usize % files.len()].clone();
+                let batch = catalog::Batch::from_data(pool, files.into_iter());
+                let (mut held, report) = batch.report(id);
+                held.saving = self.saving(core, &held, &sample).unwrap_or(0);
+                #[cfg(feature = "diagnostics")]
+                pool.work(0, 0, raw, report.run_bytes);
+                (held, (id, held.size, report, batch))
+            })
+            .unzip()
+    }
 }
 
 /// Up to `slices - 1` ascending stored keys that cut the cohort's input into
@@ -480,4 +531,40 @@ fn split_keys(cohort: &cohorts::Cohort, slices: usize) -> Vec<Vec<u8>> {
         }
     }
     splits
+}
+
+#[test]
+fn a_packing_estimate_can_skip_markers_without_removing_them() {
+    let keys: Vec<_> = (0..32768u64).map(u64::to_be_bytes).collect();
+    for memory_limit in [None, Some(64 << 20)] {
+        let core = Core::new(&Options {
+            memory_limit,
+            ..Options::default()
+        });
+        let plan = Plan {
+            cuts: vec![],
+            spaces: BTreeMap::from([(
+                1,
+                Target {
+                    destination: Destination::Waiting {
+                        drop_tombstones: false,
+                    },
+                    raised: None,
+                    dictionary: None,
+                    prefix: crate::PrefixFilter::None,
+                },
+            )]),
+        };
+        let rows = keys.iter().map(|key| Record {
+            key,
+            value: Value::Tombstone,
+            seq: 1,
+        });
+        let mut files = Files::new();
+        plan.encode_stream(&core, 1, rows, &mut files).unwrap();
+        let (held, _) = plan.assemble(&core, &[Arc::new(files)], 1);
+        let part = held[0];
+        assert_eq!(part.records, keys.len() as u64);
+        assert_eq!(part.saving > part.waiting_cost / 3, memory_limit.is_none());
+    }
 }

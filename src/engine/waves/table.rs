@@ -54,7 +54,7 @@ impl Pool {
         }
         let slices: Vec<_> = slices.values().cloned().collect();
         drop(s);
-        let (held, batches) = flush::assemble(&core.chunks, &slices);
+        let (held, batches) = plan.assemble(core, &slices, piece.job);
         #[cfg(feature = "diagnostics")]
         diagnostics::observe_flush(core);
         #[cfg(test)]

@@ -342,6 +342,7 @@ impl Model {
                 space,
                 size,
                 waiting_cost: size * self.cost / 16,
+                saving: size * self.cost / 16 / 2,
                 records: size.min(self.cost),
                 above: table.above.contains(&space),
             })
@@ -510,8 +511,9 @@ impl Model {
         );
         assert_eq!(
             planner.waiting_cost,
-            parts.map(|part| part.cost).sum::<u64>()
+            parts.clone().map(|part| part.cost).sum::<u64>()
         );
+        assert_eq!(planner.saving, parts.map(|part| part.saving).sum::<u64>());
         let mut wave = Wave::default();
         for (&id, space) in planner.spaces.iter().filter(|(_, s)| s.open.tables > 0) {
             wave.spaces.insert(id);
@@ -705,6 +707,17 @@ fn flush_records(
     waiting_cost: u64,
     records: u64,
 ) -> Published {
+    flush_sample(planner, size, above, waiting_cost, records, 0)
+}
+
+fn flush_sample(
+    planner: &mut Planner,
+    size: u64,
+    above: bool,
+    waiting_cost: u64,
+    records: u64,
+    saving: u64,
+) -> Published {
     let table = planner.add_table(size);
     loop {
         let piece = planner.claim().expect("a table is waiting");
@@ -720,6 +733,7 @@ fn flush_records(
             space: 0,
             size,
             waiting_cost,
+            saving,
             records,
             above,
         };
@@ -784,13 +798,13 @@ fn reservation_tracks_the_store_and_the_cost_of_the_waiting_files() {
 }
 
 #[test]
-fn small_stored_records_share_one_table_of_waiting_room() {
-    let rows = 16;
-    let table = rows * 3 * crate::run::RECORD_INPUT_OVERHEAD as u64;
-    for (cap, records, early) in [
-        (u64::MAX, rows + 1, true),
-        (u64::MAX, rows, false),
-        (table * 4, rows + 1, false),
+fn a_saving_over_one_third_limits_waiting_room_to_one_table() {
+    let table = 3072;
+    for (cap, saving, records, early) in [
+        (u64::MAX, table / 3 + 1, 8, true),
+        (u64::MAX, table / 3, 128, false),
+        (u64::MAX, 0, 128, false),
+        (table * 4, table / 2, 8, false),
     ] {
         let mut planner = Planner::new(Limits {
             reservation: cap,
@@ -799,10 +813,10 @@ fn small_stored_records_share_one_table_of_waiting_room() {
         planner.add_space(0, &[table * 64]);
         planner.set_writers(0, Writers::Pressing);
         planner.set_hold_gather(0, true);
-        flush_records(&mut planner, table, false, table, records);
+        flush_sample(&mut planner, table, false, table, records, saving);
         assert_eq!(planner.wave.cost == 0, early);
         assert_eq!(planner.flush_stop(), None);
-        flush_records(&mut planner, table, false, table, records);
+        flush_sample(&mut planner, table, false, table, records, saving);
         assert_eq!(planner.flush_stop(), early.then_some(Stop::Waiting));
         planner.set_hold_gather(0, false);
         work(&mut planner);
@@ -1133,11 +1147,7 @@ fn cheap_records_hit_a_separate_gather_limit() {
         }
     }
 
-    // Let the record ceiling be the first to bind even for tiny records.
-    let limits = Limits {
-        reservation: 64 * 1600,
-        ..Limits::new(1600, 2)
-    };
+    let limits = Limits::new(1600, 2);
     let records = limits.wave_records();
     let mut p = Planner::new(limits);
     p.add_space(0, &[1_000_000]);

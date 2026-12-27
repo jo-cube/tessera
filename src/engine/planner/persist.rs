@@ -405,6 +405,47 @@ mod tests {
     }
 
     #[test]
+    fn resuming_a_gather_preserves_its_waiting_charge_until_the_last_piece() {
+        let mut space = Space::default();
+        space.stripes.push(Stripe {
+            id: 1,
+            size: 128 << 10,
+            stale: 0,
+        });
+        space.sealed.push_back(Part {
+            tables: 1,
+            records: 256,
+            cost: 8192,
+            saving: 6144,
+            runs: vec![Run {
+                size: 16384,
+                ..waiting(2, 0)
+            }],
+            ..Part::default()
+        });
+        let mut planner = restored(space).unwrap();
+        let plan = Arc::new(Plan {
+            space: 1,
+            id: 3,
+            kind: Kind::Gather,
+            bottom: false,
+            inputs: vec![2],
+        });
+        planner
+            .resume(plan, &[true, false], 8192, 0, OTHER)
+            .unwrap();
+        planner.set_writers(1, Writers::Light);
+        planner.restart(1);
+        // The cost survives a checkpoint. The sampling hint starts afresh.
+        assert_eq!((planner.waiting_cost, planner.saving), (8192, 0));
+        let last = planner.claim().unwrap();
+        assert_eq!((last.job, last.index), (3, 1));
+        assert!(planner.finish(last, 8192, 0));
+        assert_eq!(planner.flush_stop(), None);
+        assert_eq!((planner.waiting_records, planner.waiting_cost), (0, 0));
+    }
+
+    #[test]
     fn a_resumed_gather_cannot_drop_deletions_above_older_waiting_keys() {
         let mut space = Space::default();
         for id in 1..=2 {

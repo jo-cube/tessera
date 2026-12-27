@@ -281,6 +281,7 @@ impl Model {
             space: self.space,
             size,
             waiting_cost: size / 16,
+            saving: 0,
             records: 1,
             above: table.ordered,
         };

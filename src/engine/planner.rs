@@ -183,6 +183,8 @@ pub(super) struct Flushed {
     pub(super) size: u64,
     /// Reservation of fresh waiting files (zero for packed extensions).
     pub(super) waiting_cost: u64,
+    /// Estimated reduction from packing this keyspace's files together.
+    pub(super) saving: u64,
     /// Records that a gather may need to visit.
     pub(super) records: u64,
     /// Every key lies above all older keys of the keyspace, deleted ones
@@ -355,6 +357,7 @@ struct Part {
     size: u64,
     /// Held until the whole gather ends, even if merges eliminate records.
     cost: u64,
+    saving: u64,
     records: u64,
 }
 
@@ -545,6 +548,8 @@ pub(super) struct Planner {
     wave: Wave,
     /// Waiting reservation in all unfinished parts, the open ones included.
     waiting_cost: u64,
+    /// Sampled savings follow the reservation until the last gather piece.
+    saving: u64,
     /// Bound gather work separately, even if the waiting files are tiny.
     waiting_records: u64,
     /// Raw bytes in all published stripes.
@@ -577,6 +582,7 @@ impl Planner {
             queues: Default::default(),
             wave: Wave::default(),
             waiting_cost: 0,
+            saving: 0,
             waiting_records: 0,
             packed: 0,
             waiting: 0,
@@ -619,6 +625,7 @@ impl Planner {
         self.wave.remove(space, &gone.open);
         for part in gone.sealed.iter().chain([&gone.open]) {
             self.waiting_cost -= part.cost;
+            self.saving -= part.saving;
             self.waiting_records -= part.records;
             self.waiting -= match part.stage {
                 Stage::Collecting => part.size,
@@ -891,6 +898,7 @@ impl Planner {
                     first.size += newer.size;
                     first.records += newer.records;
                     first.cost += newer.cost;
+                    first.saving += newer.saving;
                 }
             }
             self.review(space);
@@ -1039,13 +1047,9 @@ impl Planner {
     /// compared with the raw input would be gathered early on an empty store.
     /// One table of headroom amortizes the first gather across small flushes.
     fn reservation(&self) -> u64 {
-        // Where a record's fixed overhead alone could account for a third
-        // of the waiting charge, raw payload is a poor guide to packed size.
-        // Keep the table floor for those waves.
-        let overhead = crate::run::RECORD_INPUT_OVERHEAD as u64;
-        let share = if self.limits.reservation == u64::MAX
-            && self.waiting_cost < self.waiting_records.saturating_mul(3 * overhead)
-        {
+        // Saving more than a third means waiting costs over half as
+        // much again as packing. Keep just the table floor in that case.
+        let share = if self.limits.reservation == u64::MAX && self.saving > self.waiting_cost / 3 {
             self.limits.table
         } else {
             (self.packed + self.waiting) / WAVE_SHARE
@@ -1171,10 +1175,12 @@ impl Planner {
                 space.open.tables += 1;
                 space.open.size += held.size;
                 space.open.cost += held.waiting_cost;
+                space.open.saving += held.saving;
                 space.open.records += held.records;
                 tables = tables.max(space.open.tables);
                 self.waiting += held.size;
                 self.waiting_cost += held.waiting_cost;
+                self.saving += held.saving;
                 self.waiting_records += held.records;
                 self.wave.spaces.insert(id);
                 self.wave.size += held.size;
@@ -1250,6 +1256,7 @@ impl Planner {
                 let mut parts = space.sealed.iter_mut();
                 if let Some(part) = parts.find(|part| part.stage == gathering) {
                     self.waiting_cost -= std::mem::take(&mut part.cost);
+                    self.saving -= std::mem::take(&mut part.saving);
                     self.waiting_records -= std::mem::take(&mut part.records);
                     part.stage = Stage::Gathered {
                         stripe: output,
