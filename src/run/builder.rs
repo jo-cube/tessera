@@ -346,9 +346,12 @@ impl<'d> RunBuilder<'d> {
     /// pair. Otherwise spread failed probes over many blocks.
     fn cool_columns(&mut self) {
         if !self.warm {
-            self.probe_at = self
-                .record_count
-                .saturating_add(4 * BlockBuilder::COLUMN_ROWS);
+            let skip = if self.column_expansion == 0 {
+                4 * BlockBuilder::COLUMN_ROWS
+            } else {
+                RESTART_INTERVAL
+            };
+            self.probe_at = self.record_count.saturating_add(skip);
         }
         self.warm = false;
         self.column_rows = BlockBuilder::COLUMN_ROWS / 2;
