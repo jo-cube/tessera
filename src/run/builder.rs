@@ -346,11 +346,10 @@ impl<'d> RunBuilder<'d> {
     /// pair. Otherwise spread failed probes over many blocks.
     fn cool_columns(&mut self) {
         if !self.warm {
-            // Retry early in a new run. After repeated failures, skip
-            // up to 64 full column blocks worth of records.
+            // Double the distance from the start of the run, including
+            // the records just tried, up to a gap of 64 full blocks.
             let skip = if self.column_expansion == 0 {
-                self.probe_at
-                    .clamp(RESTART_INTERVAL, 64 * BlockBuilder::COLUMN_ROWS)
+                self.record_count.min(64 * BlockBuilder::COLUMN_ROWS)
             } else {
                 RESTART_INTERVAL
             };
