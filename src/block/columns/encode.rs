@@ -29,13 +29,15 @@ fn end(x: &[u8], delim: u8) -> Option<usize> {
     x.iter().position(|&c| c == delim)
 }
 fn delimiter(c: u8) -> bool {
-    matches!(c, b'"' | b',' | b']' | b'}')
+    matches!(c, b'"' | b',' | b']' | b'}' | b'\t' | b';')
 }
 fn field(text: &[u8], from: usize, at: usize, stop: usize) -> Option<(usize, usize)> {
     let mut a = at;
     while a > from {
         let c = text[a - 1];
-        if c == b'"' || c == b',' || c == b'[' || (c == b':' && a >= 2 && text[a - 2] == b'"') {
+        if matches!(c, b'"' | b',' | b'[' | b'\t' | b'=' | b';')
+            || (c == b':' && a >= 2 && text[a - 2] == b'"')
+        {
             break;
         }
         a -= 1;
@@ -282,39 +284,4 @@ pub(in crate::block) fn encode(rows: &[Row], b: &mut Vec<u8>, limit: usize) -> b
         }
     }
     true
-}
-// Probe two rows without allocating, summing only identical spans.
-fn similar(mut a: &[u8], mut b: &[u8]) -> bool {
-    let need = a.len().max(b.len()) * 3 / 4;
-    let mut shared = 0;
-    for _ in 0..=FIELDS {
-        let p = common_prefix_len(a, b);
-        let Some((start, z)) = field(a, 0, p, a.len()) else {
-            return shared + p >= need;
-        };
-        shared += start;
-        if shared >= need {
-            return true;
-        }
-        let Some(rest) = b.get(start..) else {
-            return false;
-        };
-        let Some(w) = end(rest, a[z]) else {
-            return false;
-        };
-        a = &a[z..];
-        b = &rest[w..];
-    }
-    false
-}
-
-// A repeated key can disappear entirely from the values. Check only a
-// cache line before spending time comparing the literal spans.
-pub(in crate::block) fn promising(k: &[u8], a: &[u8], b: &[u8]) -> bool {
-    let key = k.rsplit(|&c| c == 0).next().unwrap_or_default();
-    a.len().min(b.len()) >= 128
-        && a.len().max(b.len()) <= MAX_SHARED_WIDTH / 2
-        && (4..=64).contains(&key.len())
-        && a[..64].windows(key.len()).any(|x| x == key)
-        && similar(a, b)
 }

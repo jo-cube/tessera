@@ -161,12 +161,14 @@ shared ending once. The last two forms can require assembling a value even
 from an uncompressed block.
 
 For live values with repeated text, the Zstandard builder can store
-[columns](src/block/columns.rs) behind the usual prefix keys. It probes
-a pair for a copy of the key and matching spans before extending a cut.
-The first block must hold at least 32 records and shrink the value
-bytes at least eightfold before compression. After a good block, shorter or less uniform
-blocks can follow. A failed attempt goes through the ordinary cuts.
-The builder reserves extra workspace only when it extends a cut.
+[columns](src/block/columns.rs) behind the usual prefix keys. It tries
+neighbouring values of 128 to 2,048 bytes that start with the same byte.
+Punctuation and tabs suggest field boundaries. Matching key bytes can
+supply a field anywhere in the value. The first block in this form needs
+at least 32 records and a sixteenfold reduction including keys before
+compression. After a good block, shorter or less uniform blocks can
+follow. A failed attempt goes through the ordinary cuts. The builder
+reserves extra workspace only when it extends a cut.
 
 A column block holds at most eight key restart spans. The next cut uses
 the previous frame to estimate how many rows fit in 16 KiB of decoded

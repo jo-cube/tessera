@@ -126,7 +126,10 @@ impl BlockBuilder {
         self.len() == 1
             && self.last_key.len() <= u8::MAX as usize
             && (1..=MAX_SHARED_WIDTH).contains(&self.shape.values)
-            && (warm || super::columns::promising(&self.last_key, &self.values[HEADROOM..], next))
+            && (warm
+                || ((128..=MAX_SHARED_WIDTH / 2).contains(&self.shape.values)
+                    && (128..=MAX_SHARED_WIDTH / 2).contains(&next.len())
+                    && self.values[HEADROOM] == next[0]))
     }
 
     /// Keep the ordinary representation intact until the columns fit.

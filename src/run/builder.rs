@@ -148,7 +148,7 @@ impl<'d> RunBuilder<'d> {
             block: BlockBuilder::new(),
             columns: false,
             warm: false,
-            column_rows: BlockBuilder::COLUMN_ROWS / 2,
+            column_rows: BlockBuilder::COLUMN_ROWS,
             probe_at: if encoding.codec == Codec::Zstd {
                 0
             } else {
@@ -346,15 +346,18 @@ impl<'d> RunBuilder<'d> {
     /// pair. Otherwise spread failed probes over many blocks.
     fn cool_columns(&mut self) {
         if !self.warm {
+            // Retry early in a new run. After repeated failures, skip
+            // up to 64 full column blocks worth of records.
             let skip = if self.column_expansion == 0 {
-                4 * BlockBuilder::COLUMN_ROWS
+                self.probe_at
+                    .clamp(RESTART_INTERVAL, 64 * BlockBuilder::COLUMN_ROWS)
             } else {
                 RESTART_INTERVAL
             };
             self.probe_at = self.record_count.saturating_add(skip);
         }
         self.warm = false;
-        self.column_rows = BlockBuilder::COLUMN_ROWS / 2;
+        self.column_rows = BlockBuilder::COLUMN_ROWS;
     }
 
     /// Whether the open block ends before this record.
@@ -670,12 +673,16 @@ impl<'d> RunBuilder<'d> {
                 self.compressor.set_hint(self.block_target);
                 self.hint_len = self.block_target;
             }
+            // Only enter on a sixteenfold saving including keys. Once
+            // established, allow local changes in the repeated text.
+            let cap = if self.column_expansion == 0 {
+                self.raw_cap.min(projected / 16)
+            } else {
+                self.raw_cap
+            };
             if column_rows == 0 {
                 self.block.seal_packed(self.compressor.dictionary.is_some());
-            } else if !self
-                .block
-                .seal_columns(&mut self.frames, self.raw_cap, self.warm)
-            {
+            } else if !self.block.seal_columns(&mut self.frames, cap, self.warm) {
                 // No other record has been accepted. Replay through the
                 // ordinary cuts exactly as for first-block calibration.
                 self.cool_columns();
@@ -942,11 +949,10 @@ mod tests {
                     b.probe_at = usize::MAX;
                 }
                 for i in 0..count {
-                    let key = format!("item/{i:04}");
+                    // The values share almost everything, but the long
+                    // suffixes prevent a large saving on the whole block.
+                    let key = format!("item/{i:04}/{}", "x".repeat(128));
                     let mut text = format!(r#"{{"key":"{key}","title":"{}"}}"#, "xy".repeat(600));
-                    if i >= 2 {
-                        text.replace_range(..5, &format!("{i:05}"));
-                    }
                     if i == 50 {
                         text.push_str(&"p".repeat(200_000));
                     }

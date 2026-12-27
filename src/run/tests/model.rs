@@ -87,7 +87,7 @@ fn runs(seed: u64, cases: usize) {
     // Absent keys, and those a key filter ruled out.
     let mut absent = [0; 2];
     // Also exercise adaptive layouts with and without prepared tables.
-    for case in 0..cases + 2 {
+    for case in 0..cases + 4 {
         let count = 1 + rng.below(300);
         let mut keys = case_keys(&mut rng, count);
         // Include delimited edge keys: fewer than count delimiters, empty
@@ -119,11 +119,13 @@ fn runs(seed: u64, cases: usize) {
                 .map(|i| {
                     let key = format!("item/{i:04}");
                     let label = if i % 7 == 6 { "label" } else { "title" };
-                    let text = format!(
-                        r#"{{"key":"{key}","{label}":"{}","n":{}}}"#,
-                        "ab".repeat(160),
-                        i % 31
-                    );
+                    let body = "ab".repeat(160);
+                    let n = i % 31;
+                    let text = match case - cases {
+                        0 | 1 => format!(r#"{{"key":"{key}","{label}":"{body}","n":{n}}}"#),
+                        2 => format!("{label}\t{body}\t{n}\tend"),
+                        _ => format!("{label}={body};n={n};key={key};"),
+                    };
                     let value = (i != 133).then(|| text.into_bytes());
                     (key.into_bytes(), value)
                 })
@@ -135,7 +137,7 @@ fn runs(seed: u64, cases: usize) {
                 return edge_builder(rng, &dictionary);
             }
             let mut builder = crate::run::RunBuilder::new(crate::run::Codec::Zstd);
-            builder.set_dictionary((case > cases).then_some(&dictionary));
+            builder.set_dictionary(((case - cases) % 2 == 1).then_some(&dictionary));
             (builder, String::from("repeated fields"))
         };
         let mut again = rng;
