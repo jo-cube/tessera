@@ -252,6 +252,14 @@ ceiling targets smaller intervals so more workers can finish the oldest
 reservation together. The wave's table count is the largest contribution
 from any one keyspace. Its cost and record thresholds span keyspaces.
 
+Normally a wave can reserve an eighth of the raw weight of stripes and
+waiting records, with a floor of one table before the configured caps.
+Without a memory limit the planner uses just that floor when the fixed
+input overhead of the waiting records exceeds a third of their file
+charge. This estimates when packing small records together may pay off.
+The open wave seals at the reservation. With work already sealed, twice
+the reservation across all unfinished parts stops new flushes.
+
 A fold normally takes the widest eligible suffix where newer stripes
 together weigh at least as much as the oldest. The width threshold
 depends on writer activity. A non-bottom gather counts retained tombstones

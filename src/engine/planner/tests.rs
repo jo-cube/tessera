@@ -784,6 +784,35 @@ fn reservation_tracks_the_store_and_the_cost_of_the_waiting_files() {
 }
 
 #[test]
+fn small_stored_records_share_one_table_of_waiting_room() {
+    let rows = 16;
+    let table = rows * 3 * crate::run::RECORD_INPUT_OVERHEAD as u64;
+    for (cap, records, early) in [
+        (u64::MAX, rows + 1, true),
+        (u64::MAX, rows, false),
+        (table * 4, rows + 1, false),
+    ] {
+        let mut planner = Planner::new(Limits {
+            reservation: cap,
+            ..Limits::new(table, 2)
+        });
+        planner.add_space(0, &[table * 64]);
+        planner.set_writers(0, Writers::Pressing);
+        planner.set_hold_gather(0, true);
+        flush_records(&mut planner, table, false, table, records);
+        assert_eq!(planner.wave.cost == 0, early);
+        assert_eq!(planner.flush_stop(), None);
+        flush_records(&mut planner, table, false, table, records);
+        assert_eq!(planner.flush_stop(), early.then_some(Stop::Waiting));
+        planner.set_hold_gather(0, false);
+        work(&mut planner);
+        assert_eq!(planner.flush_stop(), None);
+        assert_eq!(planner.waiting_cost == 0, early);
+        assert!(planner.reservation() > table);
+    }
+}
+
+#[test]
 fn shrinking_the_store_never_blocks_a_wave_without_a_gather() {
     let mut p = Planner::new(Limits::new(1600, 2));
     p.add_space(0, &[]);
@@ -1104,7 +1133,11 @@ fn cheap_records_hit_a_separate_gather_limit() {
         }
     }
 
-    let limits = Limits::new(1600, 2);
+    // Let the record ceiling be the first to bind even for tiny records.
+    let limits = Limits {
+        reservation: 64 * 1600,
+        ..Limits::new(1600, 2)
+    };
     let records = limits.wave_records();
     let mut p = Planner::new(limits);
     p.add_space(0, &[1_000_000]);

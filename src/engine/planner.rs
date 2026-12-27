@@ -44,9 +44,8 @@ const MERGE_LEVELS: u8 = 2;
 /// several pages from each of its tables.
 const PIECE_TABLES: u64 = 4;
 
-/// Two waves together reserve at most a quarter of the raw store, so that a
-/// small store does not need most of its memory for values that wait. Pages
-/// that wait more cheaply than that fill a wave up to its other limits.
+/// Two waves together can reserve a quarter of the raw store, subject to
+/// the table floor and the limits on waiting files.
 const WAVE_SHARE: u64 = 8;
 
 /// Writers owe this fraction more than would end a gather or fold just in
@@ -1040,7 +1039,18 @@ impl Planner {
     /// compared with the raw input would be gathered early on an empty store.
     /// One table of headroom amortizes the first gather across small flushes.
     fn reservation(&self) -> u64 {
-        ((self.packed + self.waiting) / WAVE_SHARE)
+        // Where a record's fixed overhead alone could account for a third
+        // of the waiting charge, raw payload is a poor guide to packed size.
+        // Keep the table floor for those waves.
+        let overhead = crate::run::RECORD_INPUT_OVERHEAD as u64;
+        let share = if self.limits.reservation == u64::MAX
+            && self.waiting_cost < self.waiting_records.saturating_mul(3 * overhead)
+        {
+            self.limits.table
+        } else {
+            (self.packed + self.waiting) / WAVE_SHARE
+        };
+        share
             .max(self.limits.table)
             .min(self.limits.wave_cost())
             .min(self.limits.reservation)
