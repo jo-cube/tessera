@@ -105,6 +105,7 @@ pub struct RunBuilder<'d> {
     largest_block: usize,
     sample_weight: u64,
     raw_block_bytes: u64,
+    column_expansion: u64,
     key_hashes: KeyHashes,
     /// The key prefixes' hashes, if the run gets a prefix filter.
     prefix_hashes: Option<PrefixHashes>,
@@ -169,6 +170,7 @@ impl<'d> RunBuilder<'d> {
             largest_block: 0,
             sample_weight: 0,
             raw_block_bytes: 0,
+            column_expansion: 0,
             key_hashes: KeyHashes::new(),
             prefix_hashes: None,
             settled: Vec::new(),
@@ -545,6 +547,7 @@ impl<'d> RunBuilder<'d> {
                 largest_block: self.largest_block,
                 sample_weight: self.sample_weight,
                 raw_block_bytes: self.raw_block_bytes,
+                column_expansion: self.column_expansion,
                 settled: SettledCounts::from_blocks(&self.settled),
             },
         )
@@ -694,6 +697,7 @@ impl<'d> RunBuilder<'d> {
         if column_rows != 0 {
             // Limit both work per hit and stored bytes. One hit inflates
             // at most one frame and searches at most eight restart spans.
+            self.column_expansion += settled.1.saturating_sub(len) as u64;
             self.warm = len * 4 <= projected;
             let stored_limit = if self.compressor.dictionary.is_some() {
                 (column_rows * self.target + frame_len / 2) / frame_len

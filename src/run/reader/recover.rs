@@ -289,6 +289,10 @@ pub(super) fn validate(
             }
         })
         .map_err(|error| frame.block_error(error))?;
+        if decoded[0] & crate::block::COLUMNS != 0 {
+            let payload = walk.payload_bytes.saturating_sub(payload_before);
+            sizes.column_expansion += payload.saturating_sub(decoded.len()) as u64;
+        }
         if walk.record_count == records_before {
             return Err(frame.error(RunCorruption::EmptyBlock));
         }

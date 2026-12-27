@@ -192,6 +192,7 @@ impl Run {
             physical: self.backing.data.held_bytes()
                 + size_of_val(&self.backing.sample_weight)
                 + size_of_val(&self.backing.raw_block_bytes)
+                + size_of_val(&self.backing.column_expansion)
                 + size_of_val(&self.backing.cache_id),
         }
     }

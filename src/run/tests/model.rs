@@ -172,6 +172,11 @@ fn runs(seed: u64, cases: usize) {
         };
         let other = RULES[(RULES.iter().position(|r| *r == rule).unwrap() + 1) % RULES.len()];
         let reloaded = [reload(&key_words, &prefix_words, tag), reload(&[], &[], 0)];
+        assert_eq!(
+            reloaded[0].column_expansion(),
+            run.column_expansion(),
+            "{context}"
+        );
         assert_eq!(reloaded[0].filter_bytes(), run.filter_bytes(), "{context}");
         assert_eq!(
             reloaded[0].prefix_filter_bytes(),

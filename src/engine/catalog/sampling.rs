@@ -12,11 +12,18 @@ pub(in crate::engine) struct Holding {
     pub(in crate::engine) stored: usize,
     /// Bytes of the packed blocks and of the waiting records, uncompressed.
     pub(in crate::engine) packed: u64,
+    expansion: u64,
     pub(in crate::engine) waiting: u64,
     pub(in crate::engine) largest_block: usize,
 }
 
 impl Holding {
+    /// Turnover counts input bytes. A column block can yield many
+    /// times its decoded length in records.
+    pub(in crate::engine) fn input(&self) -> u64 {
+        self.raw() + self.expansion
+    }
+
     pub(in crate::engine) fn raw(&self) -> u64 {
         self.packed + self.waiting
     }
@@ -48,6 +55,7 @@ impl Picture {
         for run in self.packed_runs() {
             holding.stored += run.stored_len();
             holding.packed += run.raw_block_bytes();
+            holding.expansion += run.column_expansion();
             holding.largest_block = holding.largest_block.max(run.largest_block());
         }
         let mut values = std::collections::HashSet::new();

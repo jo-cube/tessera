@@ -104,6 +104,7 @@ struct RunBacking {
     /// Sum of bounded sample chunks, rebuilt during recovery.
     sample_weight: u64,
     raw_block_bytes: u64,
+    column_expansion: u64,
     /// Logical record bytes (keys, values and per-record input overhead),
     /// matching the metric run builders cut against `target_run_len`.
     logical_len: usize,
@@ -168,6 +169,7 @@ pub(super) struct BlockSizes {
     pub largest_block: usize,
     pub sample_weight: u64,
     pub raw_block_bytes: u64,
+    pub column_expansion: u64,
     pub settled: Option<SettledCounts>,
 }
 
@@ -237,6 +239,7 @@ impl Run {
                 largest_block: sizes.largest_block,
                 sample_weight: sizes.sample_weight,
                 raw_block_bytes: sizes.raw_block_bytes,
+                column_expansion: sizes.column_expansion,
                 logical_len: sizes.logical_len,
                 payload_bytes: sizes.payload_bytes,
                 settled: sizes.settled,
@@ -265,6 +268,11 @@ impl Run {
 
     pub(crate) fn sample_weight(&self) -> u64 {
         self.backing.sample_weight
+    }
+
+    /// Extra value bytes a rewrite must reconstruct from shared text.
+    pub(crate) fn column_expansion(&self) -> u64 {
+        self.backing.column_expansion
     }
 
     pub(crate) fn raw_block_bytes(&self) -> u64 {
@@ -357,6 +365,7 @@ impl Run {
             + self.backing.data.held_bytes()
             + size_of_val(&self.backing.sample_weight)
             + size_of_val(&self.backing.raw_block_bytes)
+            + size_of_val(&self.backing.column_expansion)
             + size_of_val(&self.backing.cache_id)
     }
 

@@ -92,12 +92,12 @@ pub(super) fn due(
     let Some(last) = trained else {
         // A recovered dictionary stands for what was recovered with it.
         if state.active.is_some() {
-            state.trained = Some(trained_on(holding.raw(), arrived));
+            state.trained = Some(trained_on(holding.input(), arrived));
             return None;
         }
         return Some(holding);
     };
-    (full || holding.raw() >= last.held + last.held.div_ceil(4)).then_some(holding)
+    (full || holding.input() >= last.held + last.held.div_ceil(4)).then_some(holding)
 }
 
 /// Training costs several times as much per byte as encoding. Waiting for
@@ -168,7 +168,7 @@ impl Core {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .trained
-            .replace(trained_on(holding.raw(), arrived));
+            .replace(trained_on(holding.input(), arrived));
         Some(Training {
             arrived,
             previous,
