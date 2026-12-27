@@ -80,7 +80,7 @@ struct State {
 }
 
 /// Resumable traversal that retains one reconstructed key and, for
-/// byte-planed blocks, the current gathered value.
+/// layouts with shared or transposed bytes, the current assembled value.
 #[derive(Clone, Debug, Default)]
 pub struct BlockPosition {
     state: State,

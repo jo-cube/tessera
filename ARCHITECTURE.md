@@ -160,6 +160,21 @@ keys as ranges, transpose fixed-width values into byte planes or store a
 shared ending once. The last two forms can require assembling a value even
 from an uncompressed block.
 
+For live values with repeated text, the Zstandard builder can store
+[columns](src/block/columns.rs) behind the usual prefix keys. It probes
+a pair for a copy of the key and matching spans before extending a cut.
+The first block must hold at least 32 records and shrink the value
+bytes at least eightfold before compression. After a good block, shorter or less uniform
+blocks can follow. A failed attempt goes through the ordinary cuts.
+The builder reserves extra workspace only when it extends a cut.
+
+A column block holds at most eight key restart spans. The next cut uses
+the previous frame to estimate how many rows fit in 16 KiB of decoded
+bytes and, with a dictionary, the stored target. A hit needs only one
+group description and one reconstructed value. A scan keeps the group's
+offsets in its cursor until it leaves the block. No field can refer
+outside its block or the current key. Deletes use ordinary blocks.
+
 A **fold** combines packed stripes. [Packed inputs](src/run/merge.rs)
 arrive newest first, so the first equal key wins. When rewriting one
 stripe, the [fold builder](src/engine/catalog/build.rs) can reuse whole
@@ -257,6 +272,12 @@ for scoring, then releases the picture. The comparison includes a share of
 [dictionary and prepared table memory](src/run/dictionary.rs). A candidate
 must reduce estimated cost by more than 2% against both plain encoding and
 the current choice. The engine can also retire an active dictionary.
+
+Both layouts share the keyspace dictionary. Training sees the actual
+packed blocks, including their columns, and ordinary blocks built from
+waiting rows. The sample budget counts decoded bytes. Its division
+between packed and waiting data, growth and turnover account for the
+bytes reconstructed from columns.
 
 Growth or turnover can trigger a new trial. A pause can defer gathers for
 a fresh sample, unless flush pressure requires progress. A superseded trial

@@ -112,9 +112,9 @@ impl Groups {
 /// This is a lending cursor like [`RunCursor`](super::reader::RunCursor).
 /// Each input holds its head, the next record it would yield, decoded in its
 /// own workspace, and the merge compares heads in place. Its state is one
-/// cursor and at most one decoded block per input, and values are never
-/// copied. Records need no allocation; creating a cursor makes one, unless it
-/// reuses the last one's, and a seek makes none on a warm workspace.
+/// cursor and at most one decoded block per input. A winning value is
+/// borrowed from its block or assembled in reusable cursor scratch.
+/// A seek makes no allocations on a warm workspace.
 #[derive(Debug)]
 pub struct MergeCursor<'a> {
     cursors: Vec<GroupCursor<'a>>,

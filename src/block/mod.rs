@@ -46,7 +46,6 @@
 //! u16 row ordinal and a full key. The last four key bytes advance as a
 //! big-endian integer. Values follow in byte planes, or one base per range
 //! when the same increment reconstructs them too.
-
 //!
 //! Bit 7 denotes live rows with a common tag of one. Their prefix keys
 //! address no individual value bytes. Instead, the values section holds
