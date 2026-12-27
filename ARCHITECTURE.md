@@ -173,9 +173,10 @@ reserves extra workspace only when it extends a cut.
 A column block holds at most eight key restart spans. The next cut uses
 the previous frame to estimate how many rows fit in 16 KiB of decoded
 bytes and, with a dictionary, the stored target. A hit needs only one
-group description and one reconstructed value. A scan keeps the group's
-offsets in its cursor until it leaves the block. No field can refer
-outside its block or the current key. Deletes use ordinary blocks.
+group description and one reconstructed value. Within a block the cursor
+keeps a running count per group and the next offset in each short column.
+A jump can recover the offset from a restart. No field can refer outside
+its block or the current key. Deletes use ordinary blocks.
 
 A **fold** combines packed stripes. [Packed inputs](src/run/merge.rs)
 arrive newest first, so the first equal key wins. When rewriting one

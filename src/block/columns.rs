@@ -53,6 +53,7 @@ enum Field {
         end: u16,
         kind: u8,
         arg: u16,
+        next: (u8, u16),
     },
 }
 
@@ -143,11 +144,12 @@ impl Field {
             end: input.at as u16,
             kind,
             arg,
+            next: (0, 0),
         })
     }
 
     #[inline]
-    fn get<'a>(self, bytes: &'a [u8], key: &'a [u8], row: usize) -> Option<&'a [u8]> {
+    fn get<'a>(&mut self, bytes: &'a [u8], key: &'a [u8], row: usize) -> Option<&'a [u8]> {
         let Self::Column {
             ids,
             count,
@@ -155,9 +157,10 @@ impl Field {
             end,
             kind,
             arg,
-        } = self
+            ref mut next,
+        } = *self
         else {
-            return match self {
+            return match *self {
                 Self::Key(front, back) => {
                     key.get(front as usize..key.len().checked_sub(back as usize)?)
                 }
@@ -180,16 +183,22 @@ impl Field {
         let (start, stop) = match kind {
             FIXED => (i * a, (i + 1) * a),
             SHORT => {
-                let base = i / RESTART_INTERVAL;
-                let mut start = if base == 0 {
-                    0
-                } else {
-                    word(bytes, a + count as usize + 2 * (base - 1))?
-                };
-                for &len in bytes.get(a + base * RESTART_INTERVAL..a + i)? {
-                    start += len as usize;
+                // Columns of list entries can jump even in a forward scan.
+                let mut start = next.1 as usize;
+                if i != next.0 as usize {
+                    let base = i / RESTART_INTERVAL;
+                    start = if base == 0 {
+                        0
+                    } else {
+                        word(bytes, a + count as usize + 2 * (base - 1))?
+                    };
+                    for &len in bytes.get(a + base * RESTART_INTERVAL..a + i)? {
+                        start += len as usize;
+                    }
                 }
-                (start, start + *bytes.get(a + i)? as usize)
+                let stop = start + *bytes.get(a + i)? as usize;
+                *next = ((i + 1) as u8, stop as u16);
+                (start, stop)
             }
             _ => (
                 if i == 0 {
@@ -204,10 +213,12 @@ impl Field {
     }
 }
 
-/// Keep offsets only, valid until the cursor changes blocks.
+/// Offsets and running counts are valid until the cursor changes blocks.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Plan {
     groups: [(u16, u16, u8); GROUPS],
+    // Next block index and number of members already counted per group.
+    ranks: [(u8, u8); GROUPS],
     pieces: Vec<Piece>,
 }
 
@@ -219,6 +230,7 @@ impl Plan {
     pub(super) fn reset(&mut self) {
         self.pieces.clear();
         self.groups.fill((0, 0, 0));
+        self.ranks.fill((0, 0));
     }
 
     fn compile(&mut self, bytes: &[u8], count: usize, group: usize, check: bool) -> Option<()> {
@@ -306,14 +318,17 @@ impl Plan {
             if groups > GROUPS || id as usize >= groups {
                 return None;
             }
-            // At most eight restart spans. No rank table or scan state.
-            (
-                id as usize,
-                order[..index]
+            let rank = &mut self.ranks[id as usize];
+            if index < rank.0 as usize {
+                *rank = (0, 0);
+            }
+            let row = rank.1
+                + order[rank.0 as usize..index]
                     .iter()
                     .map(|&x| u8::from(x == id))
-                    .sum::<u8>() as usize,
-            )
+                    .sum::<u8>();
+            *rank = ((index + 1) as u8, row + 1);
+            (id as usize, row as usize)
         };
         if self.groups[group].2 == 0 && self.compile(bytes, count, group, false).is_none() {
             self.reset();
@@ -324,7 +339,7 @@ impl Plan {
             return None;
         }
         out.clear();
-        for piece in &self.pieces[start as usize..end as usize] {
+        for piece in &mut self.pieces[start as usize..end as usize] {
             let at = piece.start as usize;
             let literal = bytes.get(at..at + piece.len as usize)?;
             let field = piece.field.get(bytes, key, row)?;
