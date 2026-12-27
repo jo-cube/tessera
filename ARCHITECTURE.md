@@ -357,7 +357,7 @@ the estimate.
 ## Checkpoints
 
 The [manifest](src/engine/checkpoint/manifest.rs) is version 7,
-[packed runs](src/run/mod.rs) version 8 and [tables](src/engine/checkpoint/tables.rs)
+[packed runs](src/run/mod.rs) version 9 and [tables](src/engine/checkpoint/tables.rs)
 version 2. See [directory layout and recovery decisions](docs/guide.md#opening-and-backups)
 and [migration](docs/releases.md#moving-to-a-new-format).
 

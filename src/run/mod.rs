@@ -19,7 +19,7 @@
 //! Raw blocks can be read in place without repeating the recovery check.
 //! Reads report damage they detect through [`CorruptRun`].
 //!
-//! # Format version 8
+//! # Format version 9
 //!
 //! The following fields are little-endian.
 //! A run stores independently decodable blocks, the sparse block index, keys
@@ -176,7 +176,7 @@ pub(crate) fn input_len(key: &[u8], value: crate::block::Value<'_>) -> usize {
 }
 
 const MAGIC: u32 = u32::from_le_bytes(*b"TSRA");
-const FORMAT_VERSION: u32 = 8;
+const FORMAT_VERSION: u32 = 9;
 const TABLE_ENTRY_LEN: usize = 8;
 const FOOTER_LEN: usize = 40;
 

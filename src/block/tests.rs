@@ -97,7 +97,8 @@ fn assert_reads_are_safe(bytes: &[u8], probes: &[&[u8]]) {
         let found = view.locate(probe);
         assert!(!valid || found.is_ok());
         if let Ok(Some(located)) = found {
-            view.value(located, &mut scratch);
+            let value = view.value(located, probe, &mut scratch);
+            assert!(!valid || value.is_ok());
         }
     }
     let records = walk(view);
@@ -262,7 +263,7 @@ fn assert_reads_like(bytes: &[u8], records: &[Owned], reader: &mut Reader, rng: 
     for probe in &probes {
         let expected = by_key.get(probe).copied();
         let found = view.locate(probe).unwrap();
-        let found = found.map(|located| view.value(located, scratch));
+        let found = found.map(|located| view.value(located, probe, scratch).unwrap());
         assert_eq!(found, expected, "{probe:02x?}");
 
         position.seek(view, probe).unwrap();
@@ -744,4 +745,72 @@ fn a_point_probe_rejects_a_prefix_longer_than_the_previous_key() {
     let expected = pos.seek(view, b"b").unwrap_err();
     assert_eq!(expected.kind, Corruption::InvalidPrefix);
     assert_eq!(view.locate(b"b").unwrap_err(), expected);
+}
+
+#[test]
+fn columns_resolve_group_ranks_key_parts_lists_and_short_lengths() {
+    let mut records = Vec::new();
+    let mut order = Vec::new();
+    for i in 0..36 {
+        let key = format!("s/{i:02}");
+        let value = if i % 2 == 0 {
+            let tail = if i % 4 == 0 { "red" } else { "green" };
+            format!("{}={tail}", &key[2..])
+        } else {
+            format!("{key}:{}", "x".repeat(i / 2))
+        };
+        records.push(owned(key.as_bytes(), Some(value.as_bytes())));
+        order.push((i % 2) as u8);
+    }
+    let mut block = build(
+        &records
+            .iter()
+            .map(|(k, _)| owned(k, Some(&[])))
+            .collect::<Vec<_>>(),
+    );
+    block[0] |= super::COLUMNS;
+    let start = block.len();
+    block.push(2);
+    block.extend_from_slice(&order);
+    let second = block.len();
+    block.extend_from_slice(&[0, 0]);
+    block.extend_from_slice(&[18, 0, 0, 2, b'/', 1, 1, 0, b'=', 8 | 5]);
+    let ids = block.len();
+    block.extend((0..18).map(|i| i % 2));
+    block.extend_from_slice(&[2, 3, 0, 8, 0]);
+    block.extend_from_slice(b"redgreen");
+    block.extend_from_slice(&[0, 0, 0]);
+    let offset = (block.len() - start) as u16;
+    block[second..second + 2].copy_from_slice(&offset.to_le_bytes());
+    block.extend_from_slice(&[18, 0, 0, 1, 0, 0, 1, 0, b':', 4]);
+    block.extend(0..18);
+    let sums = block.len();
+    block.extend_from_slice(&[120, 0, 153, 0]);
+    block.extend_from_slice(&[b'x'; 153]);
+    block.extend_from_slice(&[0, 0, 0]);
+    assert_reads_like(&block, &records, &mut Reader::default(), &mut Rng(42));
+    for at in [
+        0,
+        13,
+        start,
+        start + 1,
+        second,
+        second + 2,
+        second + 7,
+        ids,
+        ids + 18,
+        ids + 19,
+        sums,
+        sums + 2,
+        block.len() - 1,
+    ] {
+        let mut changed = block.clone();
+        changed[at] ^= 0xff;
+        assert!(checked(&changed).is_err(), "byte {at}");
+        assert_reads_are_safe(&changed, &[b"s/00", b"s/35"]);
+    }
+    for len in 0..block.len() {
+        assert!(checked(&block[..len]).is_err());
+        assert_reads_are_safe(&block[..len], &[b"s/00", b"s/35"]);
+    }
 }

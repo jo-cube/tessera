@@ -2,9 +2,9 @@
 mod series;
 
 use super::{
-    BYTE_PLANES, FIXED_VALUE, HEADER_LEN, MAX_BLOCK_LEN, MAX_KEY_LEN, MAX_PLANE_WIDTH,
+    BYTE_PLANES, COLUMNS, FIXED_VALUE, HEADER_LEN, MAX_BLOCK_LEN, MAX_KEY_LEN, MAX_PLANE_WIDTH,
     MAX_SHARED_WIDTH, MAX_VALUE_LEN, RESTART_INTERVAL, RESTARTS, SERIES, SERIES_VALUES,
-    SHARED_SUFFIX, U8_META, Value, common_prefix_len, plane_width, varint,
+    SHARED_SUFFIX, U8_META, Value, columns, common_prefix_len, plane_width, varint,
 };
 use std::cmp::Ordering;
 use std::fmt;
@@ -24,6 +24,7 @@ pub struct Record<'a> {
 pub(crate) struct ValueBuffer {
     small: [u8; MAX_PLANE_WIDTH],
     wide: Vec<u8>,
+    columns: Option<Box<columns::Plan>>,
 }
 
 impl Default for ValueBuffer {
@@ -31,6 +32,7 @@ impl Default for ValueBuffer {
         Self {
             small: [0; MAX_PLANE_WIDTH],
             wide: Vec::new(),
+            columns: None,
         }
     }
 }
@@ -47,6 +49,16 @@ impl ValueBuffer {
 
     pub(crate) fn capacity(&self) -> usize {
         self.wide.capacity()
+            + self
+                .columns
+                .as_ref()
+                .map_or(0, |p| size_of::<columns::Plan>() + p.capacity())
+    }
+
+    pub(crate) fn new_block(&mut self) {
+        if let Some(plan) = &mut self.columns {
+            plan.reset();
+        }
     }
 }
 
@@ -87,6 +99,7 @@ impl BlockPosition {
     }
     pub fn reset(&mut self) {
         self.state = State::default();
+        self.value_buf.new_block();
         self.key.clear();
         self.value = 0..0;
         self.gathered_len = 0;
@@ -153,11 +166,12 @@ impl BlockPosition {
         Ok(Some(Head { tombstone }))
     }
     /// Reconstructs the current value when it cannot be borrowed.
-    pub(crate) fn fetch_value(&mut self, block: BlockView<'_>) {
+    pub(crate) fn fetch_value(&mut self, block: BlockView<'_>) -> Result<(), CorruptBlock> {
         if self.gathered_len == 0 && needs_gather(block.flags) && self.state.index > 0 {
             self.gathered_len =
-                block.gather_value(self.state.index - 1, &mut self.value_buf) as u16;
+                block.gather_value(self.state.index - 1, &self.key, &mut self.value_buf)? as u16;
         }
+        Ok(())
     }
     pub fn next_record<'p>(
         &'p mut self,
@@ -166,7 +180,7 @@ impl BlockPosition {
         let Some(head) = self.next_head(block)? else {
             return Ok(None);
         };
-        self.fetch_value(block);
+        self.fetch_value(block)?;
         let value = if head.tombstone {
             Value::Tombstone
         } else {
@@ -254,7 +268,7 @@ pub struct BlockView<'a> {
     values_start: usize,
 }
 fn needs_gather(flags: u8) -> bool {
-    flags & (BYTE_PLANES | SERIES_VALUES | SHARED_SUFFIX) != 0
+    flags & (BYTE_PLANES | SERIES_VALUES | SHARED_SUFFIX | COLUMNS) != 0
 }
 
 impl<'a> BlockView<'a> {
@@ -270,7 +284,7 @@ impl<'a> BlockView<'a> {
         if flags & SERIES != 0 {
             return Self::open_series(bytes);
         }
-        if flags & !(RESTARTS | FIXED_VALUE | U8_META | BYTE_PLANES | SHARED_SUFFIX) != 0
+        if flags & !(RESTARTS | FIXED_VALUE | U8_META | BYTE_PLANES | SHARED_SUFFIX | COLUMNS) != 0
             || (count != 0 && flags & RESTARTS == 0)
         {
             return Err(corrupt(0, Corruption::InvalidRestarts));
@@ -300,6 +314,15 @@ impl<'a> BlockView<'a> {
         let metadata = take(&mut rest, meta_len)?;
         let suffixes = take(&mut rest, suffix_len)?;
         let values_start = bytes.len() - rest.len();
+        if flags & COLUMNS != 0
+            && (flags != COLUMNS | RESTARTS | U8_META | FIXED_VALUE
+                || common_tag != Some(1)
+                || !(1..=columns::ROWS).contains(&count)
+                || rest.is_empty()
+                || rest.len() > u16::MAX as usize)
+        {
+            return Err(corrupt(values_start, Corruption::InvalidColumns));
+        }
         if flags & SHARED_SUFFIX != 0 {
             let invalid = || corrupt(values_start, Corruption::InvalidRestarts);
             let width = common_tag.ok_or_else(invalid)?.saturating_sub(1) as usize;
@@ -426,9 +449,27 @@ impl<'a> BlockView<'a> {
         }
         self.values.len() - (self.common_tag.expect("fixed width") as usize - 1) * self.count
     }
-    /// Reconstructs record `index`'s fixed-width value in `out`,
-    /// returning its byte width.
-    pub(crate) fn gather_value(self, index: usize, out: &mut ValueBuffer) -> usize {
+    pub(crate) fn gather_value(
+        self,
+        index: usize,
+        key: &[u8],
+        out: &mut ValueBuffer,
+    ) -> Result<usize, CorruptBlock> {
+        if self.flags & COLUMNS == 0 {
+            return Ok(self.gather_fixed(index, out));
+        }
+        out.columns
+            .get_or_insert_with(Box::default)
+            .assemble(self.values, self.count, index, key, &mut out.wide)
+            .ok_or(corrupt(self.values_start, Corruption::InvalidColumns))?;
+        let len = out.wide.len();
+        if len <= MAX_PLANE_WIDTH {
+            out.small[..len].copy_from_slice(&out.wide);
+        }
+        Ok(len)
+    }
+
+    fn gather_fixed(self, index: usize, out: &mut ValueBuffer) -> usize {
         if self.flags & SERIES_VALUES != 0 {
             return self.gather_series(index, out);
         }
@@ -583,18 +624,23 @@ impl<'a> BlockView<'a> {
     }
 
     /// Resolve a location after the values section is available.
-    pub(crate) fn value<'b>(self, located: LocatedValue, scratch: &'b mut ValueBuffer) -> Value<'b>
+    pub(crate) fn value<'b>(
+        self,
+        located: LocatedValue,
+        key: &[u8],
+        scratch: &'b mut ValueBuffer,
+    ) -> Result<Value<'b>, CorruptBlock>
     where
         'a: 'b,
     {
-        match located {
+        Ok(match located {
             LocatedValue::Tombstone => Value::Tombstone,
             LocatedValue::Bytes(start, end) => Value::Bytes(&self.values[start..end]),
             LocatedValue::Gather(index) => {
-                let len = self.gather_value(index, scratch);
+                let len = self.gather_value(index, key, scratch)?;
                 Value::Bytes(scratch.as_slice(len))
             }
-        }
+        })
     }
 }
 fn corrupt(offset: usize, kind: Corruption) -> CorruptBlock {
@@ -649,6 +695,7 @@ pub(crate) struct RecordWalk {
     pub(crate) payload_bytes: usize,
     /// Whether every record of the last block walked has a value.
     pub(crate) block_settled: bool,
+    scratch: ValueBuffer,
 }
 
 impl RecordWalk {
@@ -666,6 +713,14 @@ impl RecordWalk {
         }
         let corrupt = |offset, kind| block.error(offset, kind);
         let mut state = State::default();
+        let columns = block.flags & COLUMNS != 0;
+        if columns {
+            self.scratch
+                .columns
+                .get_or_insert_with(Box::default)
+                .validate(block.values, block.count)
+                .ok_or_else(|| corrupt(0, Corruption::InvalidColumns))?;
+        }
         self.block_settled = true;
         while state.index < block.count {
             let offset = state.meta;
@@ -699,7 +754,11 @@ impl RecordWalk {
             self.key.truncate(record.shared);
             self.key.extend_from_slice(record.suffix);
             visit(&self.key);
-            let value_bytes = record.tag.saturating_sub(1) as usize;
+            let value_bytes = if columns {
+                block.gather_value(state.index - 1, &self.key, &mut self.scratch)?
+            } else {
+                record.tag.saturating_sub(1) as usize
+            };
             let payload = self.key.len() + value_bytes + block.shared_len();
             self.payload_bytes = self.payload_bytes.saturating_add(payload);
             self.record_count += 1;
@@ -707,7 +766,7 @@ impl RecordWalk {
 
         if state.meta != block.metadata.len()
             || state.suffix != block.suffixes.len()
-            || state.value + block.shared_len() != block.values.len()
+            || (!columns && state.value + block.shared_len() != block.values.len())
         {
             return Err(corrupt(state.meta, Corruption::InvalidRestarts));
         }
@@ -742,6 +801,7 @@ pub(crate) enum Corruption {
     InvalidPrefix,
     /// The restart directory does not match the records.
     InvalidRestarts,
+    InvalidColumns,
     /// A record sorts before its predecessor.
     OutOfOrder,
     /// A record repeats its predecessor's key.
@@ -757,6 +817,7 @@ impl fmt::Display for Corruption {
             Self::ValueTooLong => "value exceeds limit",
             Self::BlockTooLong => "block exceeds limit",
             Self::InvalidPrefix => "shared prefix exceeds previous key",
+            Self::InvalidColumns => "invalid value column",
             Self::InvalidRestarts => "restart directory does not match records",
             Self::OutOfOrder => "record out of order",
             Self::DuplicateKey => "duplicate key",

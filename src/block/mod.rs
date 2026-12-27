@@ -47,7 +47,19 @@
 //! big-endian integer. Values follow in byte planes, or one base per range
 //! when the same increment reconstructs them too.
 
+//!
+//! Bit 7 denotes live rows with a common tag of one. Their prefix keys
+//! address no individual value bytes. Instead, the values section holds
+//! up to eight groups. After the group count, multiple groups have one
+//! group byte per row and a u16 start for each group after the first.
+//! Each group has a row count and pairs of a u16-length literal and a
+//! field, ending in a literal with field zero. A field selects key bytes
+//! or a column, optionally through a byte ID per row. Column boundaries
+//! use a fixed width, u16 ends or byte lengths with cumulative u16 ends
+//! every restart span (including the last partial span).
+
 mod builder;
+mod columns;
 mod reader;
 mod varint;
 
@@ -84,6 +96,7 @@ pub(crate) const SHARED_SUFFIX: u8 = 64;
 /// Bound each reader's scratch for assembling one value.
 const MAX_SHARED_WIDTH: usize = 4096;
 const RESTARTS: u8 = 1;
+const COLUMNS: u8 = 128;
 
 /// The low word of a fixed-width, big-endian counter.
 fn low_word(bytes: &[u8]) -> u32 {

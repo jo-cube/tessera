@@ -253,6 +253,7 @@ impl<'a> RunView<'a> {
                 && !self.filtered
                 && frame.layout.is_split();
             let mut view = workspace.open(&frame, keys_only || raw_values.is_some())?;
+            gathered.new_block();
             let mut absent = true;
             for &index in &indices[start..next] {
                 let key = keys[index].as_ref();
@@ -273,7 +274,9 @@ impl<'a> RunView<'a> {
                     view = layout.view(loaded_bytes(&workspace.scratch, &frame));
                     keys_only = false;
                 }
-                let value = view.value(location, &mut gathered);
+                let value = view
+                    .value(location, key, &mut gathered)
+                    .map_err(|error| frame.block_error(error))?;
                 found(index, Some(value));
             }
             if !self.filtered {
@@ -337,6 +340,7 @@ impl<'a> RunView<'a> {
         });
         let mut admit = None;
         if held.is_none() {
+            gathered.new_block();
             // A failed decode must never leave an identity for overwritten bytes.
             *memo = None;
             match cache.map(|cache| (cache, cache.get(self.cache_id, block))) {
@@ -421,9 +425,10 @@ impl<'a> RunView<'a> {
                     Located::Decoded(offset + start, offset + end)
                 }
             }
-            LocatedValue::Gather(index) => {
-                Located::Gathered(view.gather_value(index, gathered) as u16)
-            }
+            LocatedValue::Gather(index) => Located::Gathered(
+                view.gather_value(index, target, gathered)
+                    .map_err(|error| frame.block_error(error))? as u16,
+            ),
         };
         Ok(Some(located))
     }

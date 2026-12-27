@@ -359,7 +359,8 @@ impl<'a> RunCursor<'a> {
         if block.layout.needs_gather() {
             workspace
                 .position
-                .fetch_value(block.view(&workspace.scratch));
+                .fetch_value(block.view(&workspace.scratch))
+                .map_err(|error| block.frame.block_error(error))?;
         }
         Ok(())
     }
