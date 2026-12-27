@@ -522,6 +522,40 @@ impl Life<'_> {
         self.checkpoint();
     }
 
+    /// Keep one snapshot across replacements and deletions in repeated text.
+    fn repeated(&mut self) {
+        let docs = self.keyspace(DOCS);
+        for round in 0..2 {
+            let changes = (0..256)
+                .step_by(if round == 0 { 1 } else { 5 })
+                .map(|i| {
+                    let key = format!("note/{i:04}");
+                    let value = format!(
+                        r#"{{"key":"{key}","revision":{round},"body":"{}"}}"#,
+                        "xyz".repeat(100)
+                    );
+                    (
+                        DOCS,
+                        key.into_bytes(),
+                        (round == 0 || i % 3 != 0).then(|| value.into_bytes()),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let batch = self.batch(&changes);
+            let written = self.engine.write(&batch);
+            self.wrote(changes, written);
+            self.compact();
+            if round == 0 {
+                let picture = self.engine.core.waves.picture(docs.id()).unwrap();
+                if picture.packed_runs().iter().any(|run| run.has_columns()) {
+                    self.reach("a column block".into());
+                }
+                self.take_snapshot();
+            }
+        }
+        self.checkpoint();
+    }
+
     /// Ends in a close or a crash. Neither writes anything.
     fn end(mut self) -> State {
         self.check();
@@ -611,6 +645,20 @@ fn check_reads(
     };
     assert_eq!(collect(reader.range(ks, ..)), part(&|_| true));
     let mut probes: Vec<_> = (0..12).map(|_| near(rng, keys)).collect();
+    if records.contains_key(b"note/0001".as_slice()) {
+        for (probe, key) in probes.iter_mut().zip([
+            "note/0001",
+            "note/0201",
+            "note/0",
+            "note/0110",
+            "note/0000",
+            "note/0211",
+            "note/0255",
+            "note/0005",
+        ]) {
+            *probe = key.as_bytes().to_vec();
+        }
+    }
     probes.push(probes[0].clone());
     // Twice, so that the second may be served by a cache.
     for probe in probes.iter().chain(&probes) {
@@ -692,7 +740,18 @@ fn play(
     let keys = edge_keys(&mut rng, 200, max_key);
     let mut saved = State::default();
     for number in 0..lives {
-        let options = draw_options(&mut rng);
+        let mut options = draw_options(&mut rng);
+        if dictionary && number == 1 {
+            // Keep enough neighbours in one file to test a shared text
+            // under both caches. Later lives reopen it under other options.
+            options.compression = Compression::Zstd;
+            options.block_size = 1 << 10;
+            options.target_run_len = 1 << 20;
+            options.bulk_ingest_min = Some(512);
+            options.memtable_size = 256 << 10;
+            options.block_cache_size = 256 << 10;
+            options.record_cache_size = 64 << 10;
+        }
         let engine = Engine::open(&scratch.0, options).unwrap();
         assert_eq!(engine.core.current_seq(), saved.seq, "seed {seed}");
         let mut life = Life {
@@ -710,6 +769,7 @@ fn play(
         life.check();
         if dictionary && number == 1 {
             life.train();
+            life.repeated();
         }
         for _ in 0..steps {
             if life.step() {
@@ -728,6 +788,7 @@ fn assert_reached(reached: &Reached) {
         "a block cache",
         "a record too large for a table",
         "a dictionary",
+        "a column block",
         "writes beside a checkpoint",
     ];
     let mut states = checkpoints.chain(panics).chain(others.map(String::from));
