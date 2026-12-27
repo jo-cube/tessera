@@ -170,6 +170,20 @@ fn runs(seed: u64, cases: usize) {
             let bytes = run.as_bytes();
             Run::recover_persisted(bytes, filters, &ChunkPool::new(0), dict.clone()).unwrap()
         };
+        if case >= cases {
+            let mut bytes = run.as_bytes();
+            for at in 0..bytes.len() {
+                assert!(
+                    Run::recover_with(&bytes[..at], &[], &ChunkPool::new(0), dict.clone()).is_err()
+                );
+                bytes[at] ^= 1;
+                assert!(
+                    Run::recover_with(&bytes, &[], &ChunkPool::new(0), dict.clone()).is_err(),
+                    "changed byte {at}"
+                );
+                bytes[at] ^= 1;
+            }
+        }
         let other = RULES[(RULES.iter().position(|r| *r == rule).unwrap() + 1) % RULES.len()];
         let reloaded = [reload(&key_words, &prefix_words, tag), reload(&[], &[], 0)];
         assert_eq!(
