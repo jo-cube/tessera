@@ -42,8 +42,10 @@ Reusing the name creates a distinct keyspace.
 2. The [partition queue](src/engine/write_queue.rs) lets the first caller
    apply a group in ticket order, up to 64 requests and 1 MiB of combined
    payload. Larger requests run alone. A [wide batch](src/engine/batch/wide.rs)
-   locks its partitions in ascending order. Its leader can give helpers
-   insertion work while retaining the guards.
+   locks its partitions in ascending order. Its leader retains the guards
+   and lends whole partitions to other writers. A caller waiting beyond
+   the group can help without joining its commit or losing its place.
+   The final reply replaces any invitation the caller has yet to take.
 3. Check closure, worker health, keyspace liveness, overlapping ingestion,
    [memory](#wave-admission) and table room. A group that cannot fit can
    split. Release partition locks before waiting for relief, a rotation or

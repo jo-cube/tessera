@@ -655,3 +655,83 @@ fn limited_wide_writers_share_a_group_and_split_at_the_reserve() {
         }
     }
 }
+
+/// Two batches this size do not fit together. A parked caller can work
+/// on the first without publishing its own updates or losing its turn.
+#[test]
+fn a_waiter_beyond_the_group_can_help_and_pass_on_leadership() {
+    for panic in [false, true] {
+        let (engine, ks, keys) = setup();
+        let make = |value| {
+            let mut b = WriteBatch::new();
+            for k in keys.iter().cycle().take(MAX_OPS / 2 + 1) {
+                b.put(&ks, k, &[value]);
+            }
+            b
+        };
+        let [first, second, third] = [1, 2, 3].map(make);
+        let (tx, claimed) = mpsc::channel();
+        let claimed = Mutex::new(claimed);
+        let once = AtomicBool::new(true);
+        let (events, release) = pause(&engine, move |e| match e {
+            Event::Published if once.swap(false, Ordering::Relaxed) => {
+                claimed.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
+            }
+            Event::Claimed => {
+                tx.send(()).unwrap();
+                if panic {
+                    panic!("helper stopped before insertion");
+                }
+            }
+            _ => {}
+        });
+        thread::scope(|s| {
+            let a = s.spawn(|| engine.write_seq(&first));
+            expect(&events, Event::Leading);
+            let b = s.spawn(|| engine.write_seq(&second));
+            expect(&events, Event::Queued);
+            crate::test_support::wait_until(|| {
+                engine.core.wide.lock().waiting[0]
+                    .reply
+                    .slot
+                    .state
+                    .lock()
+                    .unwrap()
+                    .parked
+            });
+            release.send(()).unwrap();
+            let len = first.len() as u64;
+            assert_eq!(a.join().unwrap(), Ok(len));
+            if panic {
+                assert!(b.join().is_err());
+                assert_eq!(engine.core.current_seq(), len);
+            } else {
+                assert_eq!(b.join().unwrap(), Ok(2 * len));
+            }
+            for k in &keys {
+                assert_eq!(ks.get(k).unwrap(), Some(vec![if panic { 1 } else { 2 }]));
+            }
+            assert!(matches!(engine.core.wide.lock().phase, Phase::Idle));
+            engine.write(&third).unwrap();
+        });
+    }
+}
+
+#[test]
+fn closing_wakes_wide_waiters_before_the_leader_resumes() {
+    let (engine, ks, keys) = setup();
+    let writes = batch(&ks, &keys, 1);
+    let (events, release) = pause(&engine, |_| {});
+    thread::scope(|s| {
+        let a = s.spawn(|| engine.write_seq(&writes));
+        expect(&events, Event::Leading);
+        let b = s.spawn(|| engine.write_seq(&writes));
+        expect(&events, Event::Queued);
+        engine.core.stop_writers();
+        assert_eq!(b.join().unwrap(), Err(UpdateError::Stopped));
+        release.send(()).unwrap();
+        assert_eq!(a.join().unwrap(), Err(UpdateError::Stopped));
+    });
+    assert_eq!(engine.core.current_seq(), 0);
+    assert!(matches!(engine.core.wide.lock().phase, Phase::Idle));
+}

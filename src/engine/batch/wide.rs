@@ -5,7 +5,7 @@ use super::*;
 use crate::engine::hooks::Event;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::Condvar;
+use std::sync::{Condvar, Weak};
 
 const MAX_OPS: usize = 2048;
 const MAX_BATCHES: usize = 16;
@@ -32,11 +32,9 @@ pub(in crate::engine) fn leader_wakes_this_thread() -> u64 {
 
 enum Reply {
     Lead(WriteBatch),
-    Help {
-        group: Arc<Group>,
-        start: u64,
-        end: u64,
-    },
+    // An invitation can be superseded by another invitation or the answer.
+    // A sleeping caller must not keep a finished group's inputs alive.
+    Help { group: Weak<Group>, start: u64 },
     Retry(Option<WriteBatch>),
     Done(Result<u64, UpdateError>, Option<WriteBatch>),
 }
@@ -178,6 +176,14 @@ impl ReplySender {
         });
     }
 
+    fn invite(&self, group: &Arc<Group>, start: u64) {
+        shared_writes::note(Scope::Global, 1);
+        self.send(Reply::Help {
+            group: Arc::downgrade(group),
+            start,
+        });
+    }
+
     fn send(&self, reply: Reply) -> bool {
         if Arc::strong_count(&self.slot) == 1 {
             return false;
@@ -188,8 +194,10 @@ impl ReplySender {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            if !matches!(reply, Reply::Help { .. }) {
+                self.slot.ready.store(true, Ordering::Release);
+            }
             s.reply = Some(Ok(reply));
-            self.slot.ready.store(true, Ordering::Release);
             std::mem::replace(&mut s.parked, false)
         };
         if parked {
@@ -211,13 +219,9 @@ impl Drop for ReplySender {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if s.reply.is_none() {
-                s.reply = Some(Err(()));
-                self.slot.ready.store(true, Ordering::Release);
-                std::mem::replace(&mut s.parked, false)
-            } else {
-                false
-            }
+            // A pending invitation is not a final answer.
+            s.reply = Some(Err(()));
+            std::mem::replace(&mut s.parked, false)
         };
         if parked {
             note_leader_wakes(1);
@@ -365,25 +369,11 @@ impl Core {
                 drop(state);
                 #[cfg(test)]
                 self.hooks.wide.run(Event::Queued);
-                if let Some((group, start)) = help {
-                    group.help(
-                        start,
-                        #[cfg(test)]
-                        self,
-                    );
-                }
-                let received = slot.recv();
+                let received = self.wait_wide(&slot, help);
                 recycle_slot(slot);
                 return match received.map_err(|()| UpdateError::ApplierPanicked)? {
                     Reply::Lead(owned) => self.lead_wide(batch, Some(owned)),
-                    Reply::Help { group, start, end } => {
-                        group.help(
-                            start,
-                            #[cfg(test)]
-                            self,
-                        );
-                        group.wait_committed(end)
-                    }
+                    Reply::Help { .. } => unreachable!(),
                     Reply::Done(result, recycled) => {
                         if let Some(recycled) = recycled {
                             recycle_batch(recycled);
@@ -411,6 +401,38 @@ impl Core {
         state.phase = Phase::Leading;
         drop(state);
         self.lead_wide(batch, None)
+    }
+
+    // Helpers keep their place in the queue. Even after a panic, collect
+    // the answer so a simultaneous handoff cannot strand the next writer.
+    fn wait_wide(&self, slot: &WaitSlot, mut help: Option<(Arc<Group>, u64)>) -> Result<Reply, ()> {
+        let mut panic = None;
+        loop {
+            if let Some((group, start)) = help.take() {
+                panic = catch_unwind(AssertUnwindSafe(|| {
+                    group.help(
+                        start,
+                        #[cfg(test)]
+                        self,
+                    )
+                }))
+                .err();
+            }
+            let answer = slot.recv();
+            if let Ok(Reply::Help { group, start }) = answer {
+                if panic.is_none() {
+                    help = group.upgrade().map(|g| (g, start));
+                }
+                continue;
+            }
+            if let Some(panic) = panic {
+                if matches!(answer, Ok(Reply::Lead(_))) {
+                    drop(Leader(&self.wide));
+                }
+                resume_unwind(panic);
+            }
+            return answer;
+        }
     }
 
     fn lead_wide(&self, batch: &WriteBatch, owned: Option<WriteBatch>) -> Result<u64, UpdateError> {
@@ -702,17 +724,8 @@ impl Core {
                 panic!("{SEQUENCES}");
             };
             let mut outcome = Ok(());
-            let helped = if let Some(group) = group.filter(|g| !g.jobs.is_empty()) {
-                let mut guard = CommitGuard {
-                    group,
-                    decision: Decision::Aborted,
-                };
+            if let Some(group) = group.filter(|g| !g.jobs.is_empty()) {
                 outcome = group.run(self, &mut guards, start);
-                self.commit_parts(parts, &guards);
-                // `run` returns only after every job is applied, so a later
-                // unwind cannot fail helpers whose writes are in place.
-                guard.decision = Decision::Committed;
-                true
             } else {
                 for (&p, part) in parts.iter().zip(&mut guards) {
                     order.insert(p, part, &mut 0, start, |i| batches[i]);
@@ -721,9 +734,8 @@ impl Core {
                         self.hooks.after_multi_batch_partition.run(());
                     }
                 }
-                self.commit_parts(parts, &guards);
-                false
-            };
+            }
+            self.commit_parts(parts, &guards);
             for (&p, guard) in parts.iter().zip(&mut guards) {
                 self.note_active_charged(guard);
                 self.chunks.ingested_in(p, order.buckets[p].payload);
@@ -731,55 +743,19 @@ impl Core {
             }
             self.crossed_quiet_tail(est, self.est_active_charged_multi(&guards));
             drop(guards);
-            #[cfg(test)]
-            if helped {
-                self.hooks.wide.run(Event::Applied);
-            }
-            if let Some(group) = group.filter(|_| !helped) {
+            if let Some(group) = group {
                 let mut last = start - 1 + group.own.as_ref().map_or(0, WriteBatch::len) as u64;
                 for t in &group.tickets {
                     last += t.batch.len() as u64;
                     t.reply.send(Reply::Done(Ok(last), None));
                 }
+                #[cfg(test)]
+                self.hooks.wide.run(Event::Applied);
             }
             if let Err(panic) = outcome {
                 resume_unwind(panic);
             }
             return Ok(Some(start));
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Decision {
-    Pending(usize), // helpers asleep
-    Committed,
-    Aborted,
-}
-
-struct CommitGuard<'a> {
-    group: &'a Group,
-    decision: Decision,
-}
-
-impl Drop for CommitGuard<'_> {
-    fn drop(&mut self) {
-        if self.group.tickets.is_empty() {
-            return;
-        }
-        let mut decision = self
-            .group
-            .decision
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Decision::Pending(wakes) = *decision else {
-            unreachable!()
-        };
-        *decision = self.decision;
-        drop(decision);
-        if wakes > 0 {
-            note_leader_wakes(wakes as u64);
-            self.group.commit_cv.notify_all();
         }
     }
 }
@@ -797,8 +773,6 @@ struct Group {
     order: Order,
     next: AtomicUsize,
     jobs: Vec<Mutex<Option<Job>>>,
-    decision: Mutex<Decision>,
-    commit_cv: Condvar,
 }
 
 impl Drop for Group {
@@ -833,25 +807,7 @@ impl Group {
             order,
             jobs,
             next: AtomicUsize::new(0),
-            decision: Mutex::new(Decision::Pending(0)),
-            commit_cv: Condvar::new(),
         })
-    }
-
-    fn wait_committed(&self, end: u64) -> Result<u64, UpdateError> {
-        let mut decision = self.decision.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Decision::Pending(asleep) = &mut *decision {
-            *asleep += 1;
-            decision = self
-                .commit_cv
-                .wait_while(decision, |d| matches!(d, Decision::Pending(_)))
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        match *decision {
-            Decision::Committed => Ok(end),
-            Decision::Aborted => Err(UpdateError::ApplierPanicked),
-            Decision::Pending(_) => unreachable!(),
-        }
     }
 
     fn batches(&self) -> Vec<&WriteBatch> {
@@ -914,16 +870,19 @@ impl Group {
             *job.lock().unwrap() = guard.guard.0.take().map(|part| Job { part, applied: 0 });
         }
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            core.wide.lock().phase = Phase::Helping(Arc::clone(self), start);
-            let mut last = start - 1 + self.own.as_ref().map_or(0, WriteBatch::len) as u64;
-            for t in &self.tickets {
-                last += t.batch.len() as u64;
-                shared_writes::note(Scope::Global, 1);
-                t.reply.send(Reply::Help {
-                    group: Arc::clone(self),
-                    start,
-                    end: last,
-                });
+            {
+                let mut state = core.wide.lock();
+                state.phase = Phase::Helping(Arc::clone(self), start);
+                // Include sleepers beyond the group boundary. The leader
+                // and group members can each take one job too.
+                for ticket in self
+                    .tickets
+                    .iter()
+                    .chain(&state.waiting)
+                    .take(self.jobs.len() - 1)
+                {
+                    ticket.reply.invite(self, start);
+                }
             }
             #[cfg(test)]
             core.hooks.wide.run(Event::Published);
