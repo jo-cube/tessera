@@ -76,14 +76,9 @@ impl<'a> Group<'a> {
                 }
                 let p = at + common_prefix_len(lit, v);
                 let (a, z) = field(text, at, p, stop)?;
-                self.holes.insert(
-                    i,
-                    Hole {
-                        a,
-                        z,
-                        values: vec![&text[a..z]; self.keys.len()],
-                    },
-                );
+                let mut values = Vec::with_capacity(ROWS);
+                values.resize(self.keys.len(), &text[a..z]);
+                self.holes.insert(i, Hole { a, z, values });
                 v = &v[a - at..];
             } else {
                 v = &v[lit.len()..];

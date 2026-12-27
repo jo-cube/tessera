@@ -292,20 +292,13 @@ impl<'d> RunBuilder<'d> {
                 self.column_workspace
                     .get_or_insert_with(|| self.ledger.charge(Account::BuildWorkspace, 2 << 20));
             } else {
-                self.warm = false;
-                self.probe_at = self
-                    .record_count
-                    .saturating_add(4 * BlockBuilder::COLUMN_ROWS);
+                self.cool_columns();
             }
         }
         let mut projection = self.block.project_with_common(key, value, common);
-        if !self.block.is_empty() && self.cuts_before(key, value, projection.after) {
-            self.flush_open_block(true);
+        while !self.block.is_empty() && self.cuts_before(key, value, projection.after) {
+            self.emit_open_block(true);
             projection = self.block.project_with_common(key, value, common);
-            if !self.block.is_empty() && self.cuts_before(key, value, projection.after) {
-                self.emit_open_block(true);
-                projection = self.block.project_with_common(key, value, 0);
-            }
         }
         if self.block.is_empty() {
             self.shorten_index(key);
@@ -349,6 +342,18 @@ impl<'d> RunBuilder<'d> {
             );
         }
     }
+    /// After a good block, let the next ordinary cut try a fresh
+    /// pair. Otherwise spread failed probes over many blocks.
+    fn cool_columns(&mut self) {
+        if !self.warm {
+            self.probe_at = self
+                .record_count
+                .saturating_add(4 * BlockBuilder::COLUMN_ROWS);
+        }
+        self.warm = false;
+        self.column_rows = BlockBuilder::COLUMN_ROWS / 2;
+    }
+
     /// Whether the open block ends before this record.
     fn cuts_before(&self, key: &[u8], value: Value<'_>, projected: usize) -> bool {
         if self.columns {
@@ -421,7 +426,7 @@ impl<'d> RunBuilder<'d> {
         // initial raw cap. Calibrate and re-cut the first substantial prefix.
         // Short tails compress poorly and must not shrink an established target.
         if self.columns || (!self.calibrated && self.block.encoded_len() >= self.target) {
-            self.flush_open_block(false);
+            self.flush_open_block();
         } else {
             self.emit_open_block(false);
         }
@@ -481,7 +486,7 @@ impl<'d> RunBuilder<'d> {
         self.key_hashes.limit_to(bytes / size_of::<u64>());
     }
     pub fn finish(mut self) -> Run {
-        self.flush_open_block(false);
+        self.flush_open_block();
         // Store the upper bound whole as well, so range pruning can borrow it.
         // All other restart keys occur exactly every sixteen entries.
         if !self.table.is_empty() {
@@ -553,8 +558,8 @@ impl<'d> RunBuilder<'d> {
         )
     }
 
-    /// Replay only the first multi-record block if calibration calls for
-    /// a shorter cut. Leave the last partial block open for the caller.
+    /// Replay a rejected column block or shorten the first ordinary
+    /// block after calibration. Leave the last partial block open.
     fn recut(&mut self) {
         let (raw, start) = self.block.take_sealed();
         self.compressor.set_hint(self.block_target);
@@ -564,13 +569,9 @@ impl<'d> RunBuilder<'d> {
         let mut first_record = true;
         while let Some(record) = cursor.next_record(view).expect("built record") {
             let mut p = self.block.project(record.key, record.value);
-            if !self.block.is_empty() && self.cuts_before(record.key, record.value, p.after) {
+            while !self.block.is_empty() && self.cuts_before(record.key, record.value, p.after) {
                 self.emit_open_block(true);
                 p = self.block.project(record.key, record.value);
-                if !self.block.is_empty() && self.cuts_before(record.key, record.value, p.after) {
-                    self.emit_open_block(true);
-                    p = self.block.project(record.key, record.value);
-                }
             }
             if !first_record && self.block.is_empty() {
                 self.shorten_index(record.key);
@@ -622,10 +623,11 @@ impl<'d> RunBuilder<'d> {
     }
     /// A calibration cut may leave a partial block. Flush that too
     /// before a copied frame or the end of a run.
-    fn flush_open_block(&mut self, keep_tail: bool) {
+    fn flush_open_block(&mut self) {
         self.emit_open_block(true);
-        if !keep_tail && !self.block.is_empty() {
-            self.emit_open_block(false);
+        // Rejection can still leave the first ordinary block to calibrate.
+        while !self.block.is_empty() {
+            self.emit_open_block(!self.calibrated);
         }
     }
 
@@ -673,12 +675,8 @@ impl<'d> RunBuilder<'d> {
             {
                 // No other record has been accepted. Replay through the
                 // ordinary cuts exactly as for first-block calibration.
-                self.warm = false;
-                self.probe_at = self
-                    .record_count
-                    .saturating_add(4 * BlockBuilder::COLUMN_ROWS);
+                self.cool_columns();
                 self.block.seal();
-                self.column_rows = BlockBuilder::COLUMN_ROWS / 2;
                 self.recut();
                 return;
             }
@@ -704,9 +702,13 @@ impl<'d> RunBuilder<'d> {
             } else {
                 BlockBuilder::COLUMN_ROWS
             };
-            self.column_rows = stored_limit
-                .min(column_rows * SAMPLE_CHUNK / len)
-                .clamp(RESTART_INTERVAL, BlockBuilder::COLUMN_ROWS);
+            self.column_rows = if self.warm {
+                stored_limit
+                    .min(column_rows * SAMPLE_CHUNK / len)
+                    .clamp(RESTART_INTERVAL, BlockBuilder::COLUMN_ROWS)
+            } else {
+                BlockBuilder::COLUMN_ROWS / 2
+            };
         }
         if calibrate {
             self.calibrated = true;
@@ -739,7 +741,8 @@ impl<'d> RunBuilder<'d> {
         self.raw_block_bytes += len as u64;
         self.charge_output();
         self.block.clear_sealed();
-        self.block.trim_empty(2 * self.raw_cap);
+        self.block
+            .trim_empty(2 * self.raw_cap, self.column_workspace.is_some());
         retain_scratch(&mut self.frames, 2 * self.raw_cap);
         self.oversized = None;
     }
@@ -927,6 +930,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rejected_columns_preserve_the_ordinary_cuts() {
+        for count in [3, 29, 128] {
+            let pack = |probe: bool| {
+                let mut b = RunBuilder::new(Codec::Zstd);
+                if !probe {
+                    b.probe_at = usize::MAX;
+                }
+                for i in 0..count {
+                    let key = format!("item/{i:04}");
+                    let mut text = format!(r#"{{"key":"{key}","title":"{}"}}"#, "xy".repeat(600));
+                    if i >= 2 {
+                        text.replace_range(..5, &format!("{i:05}"));
+                    }
+                    if i == 50 {
+                        text.push_str(&"p".repeat(200_000));
+                    }
+                    let v = if i == 89 {
+                        Value::Tombstone
+                    } else {
+                        Value::Bytes(text.as_bytes())
+                    };
+                    b.add(key.as_bytes(), v).unwrap();
+                }
+                assert_eq!(b.column_workspace.is_some(), probe);
+                let r = b.finish();
+                assert!(!r.has_columns());
+                r.as_bytes()
+            };
+            assert_eq!(pack(true), pack(false));
+        }
+    }
+
     /// Record sets covering prefix sharing, tombstones, oversized
     /// records and every target mode, with the length and CRC of the run
     /// each builds.
@@ -986,30 +1022,30 @@ mod tests {
     /// The length and CRC-32 of each run `fingerprints` builds. Any change
     /// to the bytes the builder writes shows here.
     const EXPECTED: &[(usize, u32)] = &[
-        (210743, 2691760579),
-        (101465, 2929317475),
-        (105, 3095853023),
-        (32363, 565979544),
-        (1173112, 939657753),
-        (1617718, 1578139047),
-        (102, 3529091182),
-        (18044061, 920782830),
-        (1916438, 1162983233),
-        (481825, 2184832514),
-        (105, 3095853023),
-        (31473, 3704640904),
-        (160886, 1799648086),
-        (42353, 3639158354),
-        (105, 3095853023),
-        (30336, 1093392819),
-        (840217, 1200019447),
-        (482057, 2790603389),
-        (105, 3095853023),
-        (32383, 912108012),
-        (210805, 4085355502),
-        (98315, 2225546208),
-        (105, 3095853023),
-        (32619, 1595226765),
+        (210743, 1826292061),
+        (101465, 1647564541),
+        (105, 1949103937),
+        (32363, 3977652486),
+        (1173112, 4104653447),
+        (1617718, 2461695289),
+        (102, 519284976),
+        (18044061, 4199024496),
+        (1916438, 2314975199),
+        (481825, 1318315676),
+        (105, 1949103937),
+        (31473, 276452630),
+        (160886, 2817422280),
+        (42353, 339945164),
+        (105, 1949103937),
+        (30336, 2374097197),
+        (840217, 2334971753),
+        (482057, 1795111651),
+        (105, 1949103937),
+        (32383, 4210534770),
+        (210805, 1059820400),
+        (98315, 1208820606),
+        (105, 1949103937),
+        (32619, 2478782995),
     ];
 
     #[test]

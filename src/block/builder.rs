@@ -555,12 +555,13 @@ impl BlockBuilder {
             self.sealed.clear();
         }
     }
-    pub(crate) fn trim_empty(&mut self, limit: usize) {
+    pub(crate) fn trim_empty(&mut self, limit: usize, columns: bool) {
         debug_assert!(self.is_empty() && !self.sealed_in_values && self.sealed.is_empty());
         if self.entries.capacity() * size_of::<Entry>() > limit {
             self.entries = Vec::new();
         }
-        if self.values.capacity() > limit.saturating_add(HEADROOM) {
+        let value_limit = if columns { limit.max(512 << 10) } else { limit };
+        if self.values.capacity() > value_limit.saturating_add(HEADROOM) {
             self.values = Vec::new();
         }
         for b in [&mut self.suffixes, &mut self.sealed] {
