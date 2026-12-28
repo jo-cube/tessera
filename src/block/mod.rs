@@ -60,7 +60,7 @@
 mod builder;
 mod columns;
 mod reader;
-mod varint;
+pub(crate) mod varint;
 
 #[cfg(test)]
 pub(crate) mod tests;

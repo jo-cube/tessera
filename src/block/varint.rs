@@ -8,7 +8,7 @@ use super::Corruption;
 /// Encoded length of `u64::MAX`.
 pub(super) const MAX_LEN: usize = 10;
 
-pub(super) fn write(out: &mut Vec<u8>, mut value: u64) {
+pub(crate) fn write(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
         out.push(value as u8 | 0x80);
         value >>= 7;
@@ -16,14 +16,14 @@ pub(super) fn write(out: &mut Vec<u8>, mut value: u64) {
     out.push(value as u8);
 }
 
-pub(super) const fn encoded_len(value: u64) -> usize {
+pub(crate) const fn encoded_len(value: u64) -> usize {
     let significant_bits = (u64::BITS - (value | 1).leading_zeros()) as usize;
     significant_bits.div_ceil(7)
 }
 
 /// Reads one varint from the front of `input`, advancing it on success.
 #[inline]
-pub(super) fn read(input: &mut &[u8]) -> Result<u64, Corruption> {
+pub(crate) fn read(input: &mut &[u8]) -> Result<u64, Corruption> {
     let Some(&first) = input.first() else {
         return Err(Corruption::Truncated);
     };

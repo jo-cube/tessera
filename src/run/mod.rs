@@ -87,6 +87,8 @@ mod reader;
 mod settled;
 mod storage;
 pub(crate) mod waiting;
+#[cfg(test)]
+mod words;
 
 #[cfg(test)]
 mod tests;
