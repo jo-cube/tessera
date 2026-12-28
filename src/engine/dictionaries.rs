@@ -567,13 +567,13 @@ impl Examples {
         for r in &self.held {
             let (k, v) = r.row(&self.data);
             let result = if let Some(words) = dict.and_then(|d| d.words.as_deref()) {
-                packer.pack(words, k, v);
-                // A row length, a word and its number each require
-                // dispatch. Inline words also read a kind and length.
-                render.push(1 + packer.render);
+                packer.encode::<true>(words, k, v);
+                // Both paths compare or reconstruct keys. Add one unit
+                // per length, word or digit pair for the selected values.
+                render.push(k.len() + 1 + packer.render);
                 builder.add_encoded(k, Value::Bytes(&packer.out))
             } else {
-                render.push(0);
+                render.push(k.len());
                 builder.add(k, Value::Bytes(v))
             };
             result.expect("bounded sorted sample");

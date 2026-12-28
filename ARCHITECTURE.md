@@ -345,7 +345,10 @@ The score multiplies stored space, including the sample's share of the
 serialized dictionary, by estimated read work. A point and a scan of up to
 ten records get equal weight relative to ordinary reads. Each uses the
 median across starting rows, counting the stored frames touched once
-each and the operations needed to render the selected values. A change
+each and the lengths of the selected keys. Rendering adds one unit per
+value length, word and digit pair, with extra units for the kind and
+length of an inline spelling. These counts approximate read work without
+timing it. A change
 must improve the score by more than 2%.
 
 Each value stands alone. A word supplies the text before a number and

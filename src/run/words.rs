@@ -487,23 +487,40 @@ fn numeric(kind: u8) -> bool {
 #[derive(Default)]
 pub(crate) struct Packer {
     parts: Vec<Part>,
+    // One prediction per low byte of the preceding code. The first
+    // code uses slot zero. A miss only costs an ordinary lookup.
+    follows: Vec<u16>,
     pub(crate) out: Vec<u8>,
     pub(crate) render: usize,
 }
 
 impl Packer {
     pub(crate) fn capacity(&self) -> usize {
-        self.parts.capacity() * size_of::<Part>() + self.out.capacity()
+        self.parts.capacity() * size_of::<Part>()
+            + self.out.capacity()
+            + self.follows.capacity() * size_of::<u16>()
     }
 
     pub(crate) fn pack(&mut self, words: &Words, key: &[u8], v: &[u8]) -> &[u8] {
+        self.encode::<false>(words, key, v)
+    }
+
+    pub(crate) fn encode<const SCORE: bool>(
+        &mut self,
+        words: &Words,
+        key: &[u8],
+        v: &[u8],
+    ) -> &[u8] {
         self.out.clear();
         self.render = 0;
         if v.is_empty() {
             return &self.out;
         }
         put(&mut self.out, v.len() as u64);
-        let mut previous = None;
+        if self.follows.is_empty() {
+            self.follows.resize(256, 0);
+        }
+        let mut previous = 0;
         let mut last = [0u16; 256];
         tokens(key, v, |t| {
             if self.out.len() >= v.len() {
@@ -513,17 +530,31 @@ impl Packer {
                 self.flush(v);
                 last.fill(0);
             }
-            let (h, id) = if let Some((word, h, id)) = previous
-                && word == t.word
+            let guess = self.follows[previous];
+            let (slot, id) = if guess >= 2
+                && (guess as usize - 2) < words.spans.len()
+                && words.word(guess as usize - 2) == t.word
             {
-                (h, id)
+                (guess as u8, guess)
             } else {
                 let h = hash(t.word);
                 let id = words.slots[words.slot(t.word, h)];
-                previous = Some((t.word, h, id));
-                (h, id)
+                self.follows[previous] = id;
+                (if id == 0 { h as u8 } else { id as u8 }, id)
             };
-            self.render += 1 + usize::from(numeric(t.word.kind)) + 2 * usize::from(id == 0);
+            previous = id as u8 as usize;
+            if SCORE {
+                // The renderer writes digits in pairs. A word needs a
+                // lookup, or a kind and length when spelled inline.
+                self.render += 1
+                    + 2 * usize::from(id == 0)
+                    + match t.word.kind {
+                        END => 0,
+                        DATE => 4,
+                        KEY.. => 1,
+                        _ => 1 + t.n.checked_ilog10().unwrap_or(0) as usize / 2,
+                    };
+            }
             let start = t.word.gap.as_ptr() as usize - v.as_ptr() as usize;
             let part = Part {
                 n: t.n,
@@ -534,7 +565,7 @@ impl Packer {
                 kind: t.word.kind,
             };
             let i = self.parts.len();
-            let prev = std::mem::replace(&mut last[h as u8 as usize], (i + 1) as u16);
+            let prev = std::mem::replace(&mut last[slot as usize], (i + 1) as u16);
             if prev != 0 {
                 let j = prev as usize - 1;
                 if i - j <= WIDTH && self.parts[j].same(&part, v) {
@@ -635,8 +666,11 @@ fn group(out: &mut Vec<u8>, v: &[u8], a: &[Part], width: usize) {
         }
         modes[j] = mode;
     }
-    for i in width..a.len() {
-        match modes[i % width] {
+    if modes[..width].iter().all(|m| *m < 2) {
+        return;
+    }
+    for (i, &mode) in (width..a.len()).zip(modes[..width].iter().cycle()) {
+        match mode {
             2 => put(out, diff(a[i].n, a[i - width].n)),
             3 => put(out, a[i].n),
             _ => (),

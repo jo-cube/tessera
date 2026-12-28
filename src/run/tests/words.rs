@@ -139,3 +139,24 @@ fn a_literal_marker_fits_beside_the_largest_value() {
     let mut cursor = copy.cursor(&mut ws);
     assert!(cursor.next_record().unwrap().unwrap().value == Value::Bytes(&value));
 }
+
+#[test]
+fn a_prediction_is_checked_against_the_current_list() {
+    let a = Words::open(&[INT, 1, b'a', INT, 1, b'b']).unwrap();
+    let longer = Words::grow(Some(&a), std::iter::repeat_n((&b""[..], &b"c12"[..]), 4)).unwrap();
+    let shorter = Words::open(&[INT, 1, b'b']).unwrap();
+    let original = b"a2b3a4b5a6b7".repeat(40);
+    let mut packer = Packer::default();
+    let mut out = vec![];
+    for words in [&a, &shorter, &longer, &a] {
+        let packed = packer.pack(words, b"", &original);
+        words.unpack(b"", packed, &mut out);
+        assert_eq!(out, original);
+    }
+    let packed = packer.pack(&a, b"", &original);
+    assert_ne!(packed.first(), Some(&0));
+    assert_eq!(longer.validate(b"", packed, &mut out), Some(original.len()));
+    longer.unpack(b"", packed, &mut out);
+    assert_eq!(out, original);
+    assert!(shorter.validate(b"", packed, &mut out).is_none());
+}
