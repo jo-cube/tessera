@@ -291,6 +291,17 @@ impl BlockBuilder {
     pub fn encoded_len(&self) -> usize {
         self.shape.len()
     }
+    /// Bytes the next value can copy from the start of the first one.
+    pub(crate) fn shared_prefix(&self, value: Value<'_>) -> usize {
+        let Value::Bytes(next) = value else {
+            return 0;
+        };
+        let len = self.entries[0].tag.saturating_sub(1) as usize;
+        if len == 0 {
+            return 0;
+        }
+        common_prefix_len(&self.values[HEADROOM..HEADROOM + len], next)
+    }
     /// Use the ordinary prefix layout to project cuts, even if the final
     /// representation is smaller. This also bounds the open builder.
     pub(crate) fn seal_packed(&mut self, dictionary: bool) {

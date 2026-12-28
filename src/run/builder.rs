@@ -376,8 +376,21 @@ impl<'d> RunBuilder<'d> {
             record_len >= target
                 || self.block.encoded_len() + record_len / 2 >= target
                 || projected > self.raw_cap
+        } else if projected <= target {
+            false
+        } else if projected > self.raw_cap
+            || self.compressor.codec() != Codec::Zstd
+            || (self.block.len() > 1 && self.block.encoded_len() <= target)
+        {
+            true
         } else {
-            projected > target
+            // A singleton's ratio cannot tell us what its neighbours add.
+            // Extend only that cut. The first row pays for its prefix once.
+            // Budget a quarter target for all the other rows at the cost
+            // of this one, including its key and metadata.
+            let shared = self.block.shared_prefix(value);
+            let added = projected - self.block.encoded_len() - shared;
+            added > shared || added.saturating_mul(self.block.len()) > self.target / 4
         }
     }
     /// Whether the run holds a record.
@@ -732,10 +745,15 @@ impl<'d> RunBuilder<'d> {
         self.storage.frame_parts(&header, stored);
         self.storage
             .compressed(len, frame_len, codec == Codec::Zstd);
+        // A block extended past its cut says little about unrelated
+        // values. Feeding it back would also turn the next short cut
+        // into a pair, hiding the same sharing again.
         if codec == Codec::Zstd && adapt && self.calibrated && self.raw_target.is_none() {
             let seen = self.seen(projected, frame_len);
-            self.recent.add(seen, RECENT_CAPS * self.raw_cap);
-            self.block_target = self.target_for(self.recent);
+            if seen.records == 1 || projected <= self.block_target {
+                self.recent.add(seen, RECENT_CAPS * self.raw_cap);
+                self.block_target = self.target_for(self.recent);
+            }
         }
         push_index(
             &mut self.keys,
@@ -937,6 +955,50 @@ mod tests {
             builder.add(&next, Value::Bytes(&value)),
             Err(BuildError::RunFull)
         );
+    }
+
+    #[test]
+    fn a_hard_prefix_does_not_split_repeated_values_into_singletons() {
+        let mut state = 13u64;
+        let mut text = |len| {
+            (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    b'a' + (state >> 60) as u8
+                })
+                .collect::<Vec<_>>()
+        };
+        for width in [1200, 3000] {
+            let mut builder = RunBuilder::new(Codec::Zstd);
+            let mut rows = Vec::new();
+            let common = text(width - 16);
+            for i in 0..512u32 {
+                let mut value = if i < 64 {
+                    text(width - 16)
+                } else {
+                    common.clone()
+                };
+                value.extend(text(16));
+                builder.add(&i.to_be_bytes(), Value::Bytes(&value)).unwrap();
+                rows.push(value);
+            }
+            let run = Run::recover(builder.finish().as_bytes()).unwrap();
+            assert!(!run.has_columns());
+            assert!(run.block_count() < rows.len() / 2);
+            let mut lookup = crate::run::LookupWorkspace::default();
+            let mut ws = crate::run::ReadWorkspace::new();
+            let mut scan = run.cursor(&mut ws);
+            for (i, expected) in rows.iter().enumerate() {
+                let key = (i as u32).to_be_bytes();
+                let value = Value::Bytes(expected);
+                assert_eq!(run.get(&key, &mut lookup).unwrap(), Some(value));
+                let row = scan.next_record().unwrap().unwrap();
+                assert_eq!((row.key, row.value), (key.as_slice(), value));
+            }
+            assert!(scan.next_record().unwrap().is_none());
+        }
     }
 
     #[test]

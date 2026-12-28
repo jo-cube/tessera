@@ -161,7 +161,12 @@ can identify a matching block.
 The [builder](src/run/builder.rs) measures compressed output, can recut
 its first substantial block and adapts later cuts to the observed ratio.
 With a dictionary it also considers how many other values a hit would
-decode. The [block layout](src/block/mod.rs) can represent consecutive
+decode. If a cut would leave one record, neighbours sharing its value
+prefix can join it within the raw cap. The builder projects their cost
+from the next record's unshared bytes, allowing a quarter of the stored
+target in total. These extended blocks do not update the ratio.
+
+The [block layout](src/block/mod.rs) can represent consecutive
 keys as ranges, transpose fixed-width values into byte planes or store a
 shared ending once. The last two forms can require assembling a value even
 from an uncompressed block.
