@@ -32,13 +32,25 @@ pub(crate) fn build(
         if let Value::Bytes(v) = value
             && let Some(d) = m.words(&inputs[input])
         {
-            if out.can_copy_value(d, v) {
-                out.add_encoded(key, value)?;
-            } else {
+            let encoded = out.encoded_value(d, v, &mut values.1);
+            if !encoded {
                 d.words.as_ref().unwrap().unpack(key, v, &mut values.1);
+            }
+            if !values.1.is_empty() {
                 expanded
                     .get_or_insert_with(|| pool.ledger().charge(Account::BuildWorkspace, 0))
                     .resize(values.1.capacity());
+            }
+            if encoded {
+                out.add_encoded(
+                    key,
+                    if values.1.is_empty() {
+                        value
+                    } else {
+                        Value::Bytes(&values.1)
+                    },
+                )?;
+            } else {
                 out.add(key, Value::Bytes(&values.1))?;
             }
         } else {

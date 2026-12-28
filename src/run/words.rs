@@ -847,8 +847,12 @@ pub(crate) fn original(mut s: &[u8]) -> usize {
 
 impl Words {
     /// The old list is a prefix of this one, so its codes still work.
-    /// Only inline spellings and values kept whole can gain a new code.
-    pub(crate) fn can_reuse<'a>(&'a self, mut s: &'a [u8]) -> bool {
+    /// Copy unchanged spans around newly known inline words, leaving
+    /// `out` empty if the input can be copied as is. Only values kept
+    /// whole need the packer again.
+    pub(crate) fn recode<'a>(&'a self, mut s: &'a [u8], out: &mut Vec<u8>) -> bool {
+        out.clear();
+        let mut pending = s;
         if s.is_empty() {
             return true;
         }
@@ -873,11 +877,21 @@ impl Words {
                 } else {
                     first
                 };
+                let before = s;
                 let f = self
                     .field::<false>(&mut s, id as usize, group)
                     .expect("checked field");
-                if id == 0 && self.slots[self.slot(f.word, hash(f.word))] != 0 {
-                    return false;
+                if id == 0 {
+                    let code = self.slots[self.slot(f.word, hash(f.word))];
+                    if code != 0 {
+                        // Replace only the zero, kind, gap length and gap.
+                        // A code is at most three bytes, no longer than
+                        // even the shortest inline spelling.
+                        out.extend_from_slice(&pending[..pending.len() - before.len() - 1]);
+                        put(out, u64::from(code));
+                        let n = f.word.gap.len();
+                        pending = &before[1 + len(n as u64) + n..];
+                    }
                 }
                 varying += u64::from(f.mode >= 2);
             }
@@ -885,6 +899,9 @@ impl Words {
             for _ in 0..varying * (count - 1) {
                 take::<false>(&mut s).expect("checked number");
             }
+        }
+        if !out.is_empty() {
+            out.extend_from_slice(pending);
         }
         true
     }

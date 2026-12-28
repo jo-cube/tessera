@@ -387,8 +387,8 @@ Empty values stay empty.
 A new word table appends profitable spellings to the previous list.
 If no new spelling fits, the worker can try a fresh list. A gather or
 fold copies packed values directly for equal lists. If the source list
-is a shorter prefix, it repacks only values kept whole or spelling out a
-word the longer list knows. Other list changes require reconstructing
+is a shorter prefix, it replaces newly known inline spellings with their
+codes and repacks values kept whole. Other list changes require reconstructing
 every winning value. Whole frames still require the same dictionary ID.
 Readers reconstruct just the selected values into reusable scratch.
 Recovery checks the spellings, references, counts and original lengths

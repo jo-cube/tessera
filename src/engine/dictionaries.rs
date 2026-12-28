@@ -117,10 +117,15 @@ impl PackedTraining {
             return true;
         }
         let bytes = if let Some(w) = source {
-            if self.source.is_some_and(|(_, ok)| ok)
-                && (w.bytes.len() == self.words.bytes.len() || self.words.can_reuse(v))
-            {
+            let compatible = self.source.is_some_and(|(_, ok)| ok);
+            if compatible && w.bytes.len() == self.words.bytes.len() {
                 v
+            } else if compatible && self.words.recode(v, &mut self.expanded) {
+                if self.expanded.is_empty() {
+                    v
+                } else {
+                    &self.expanded
+                }
             } else {
                 w.unpack(k, v, &mut self.expanded);
                 self.packer.pack(&self.words, k, &self.expanded)

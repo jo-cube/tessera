@@ -195,7 +195,8 @@ impl<'a> GroupCursor<'a> {
         &mut self,
         target: &mut super::RunBuilder<'_>,
     ) -> Result<bool, CorruptRun> {
-        self.cursor.load_for(|d, v| target.can_copy_value(d, v))
+        self.cursor
+            .load_for(|d, v, out| target.encoded_value(d, v, out))
     }
     pub(super) fn current_run(&self) -> &RunCursor<'a> {
         &self.cursor

@@ -191,10 +191,17 @@ fn a_longer_list_recodes_inline_words_including_groups_and_whole_values() {
         let encoded = packer
             .pack(source.words.as_ref().unwrap(), b"", &value)
             .to_vec();
-        assert_eq!(builder.can_copy_value(&source, &encoded), copy);
+        let mut recoded = Vec::new();
+        let ready = builder.encoded_value(&source, &encoded, &mut recoded);
+        assert_eq!(ready, encoded.first() != Some(&0));
+        assert_eq!(ready && recoded.is_empty(), copy);
         let words = target.words.as_ref().unwrap();
         let fresh = packer.pack(words, b"", &value);
         assert_eq!(encoded == fresh, copy);
+        if !recoded.is_empty() {
+            assert_eq!(recoded, fresh);
+            assert_eq!(words.validate(b"", &recoded), Some(value.len()));
+        }
         words.unpack(b"", fresh, &mut decoded);
         assert_eq!(decoded, value);
     }

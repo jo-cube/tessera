@@ -344,13 +344,13 @@ impl<'a> RunCursor<'a> {
     /// gathered or its shared suffix copied, even in a fully decoded block.
     /// Must precede [`head_record`](Self::head_record).
     pub(in crate::run) fn load_value(&mut self) -> Result<(), CorruptRun> {
-        self.load_for(|_, _| false).map(|_| ())
+        self.load_for(|_, _, _| false).map(|_| ())
     }
 
     /// Returns whether the builder can take the encoded value directly.
     pub(in crate::run) fn load_for(
         &mut self,
-        copy: impl FnOnce(&SharedDictionary, &[u8]) -> bool,
+        copy: impl FnOnce(&SharedDictionary, &[u8], &mut Vec<u8>) -> bool,
     ) -> Result<bool, CorruptRun> {
         self.expanded = false;
         if self.head.is_none_or(|head| head.tombstone) {
@@ -381,7 +381,8 @@ impl<'a> RunCursor<'a> {
                     .values(loaded_bytes(&workspace.scratch, &block.frame))
             });
             let v = workspace.position.value_bytes(values);
-            if copy(d, v) {
+            if copy(d, v, &mut workspace.expanded) {
+                self.expanded = !workspace.expanded.is_empty();
                 return Ok(true);
             }
             words.unpack(workspace.position.key(), v, &mut workspace.expanded);
