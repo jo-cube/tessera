@@ -344,17 +344,14 @@ impl<'a> RunCursor<'a> {
     /// gathered or its shared suffix copied, even in a fully decoded block.
     /// Must precede [`head_record`](Self::head_record).
     pub(in crate::run) fn load_value(&mut self) -> Result<(), CorruptRun> {
-        self.load_for(None)
+        self.load_for(false)
     }
 
-    pub(in crate::run) fn word_id(&self) -> Option<u64> {
-        self.view
-            .dictionary
-            .filter(|d| d.words.is_some())
-            .map(|d| d.id)
+    pub(in crate::run) fn dictionary(&self) -> Option<&SharedDictionary> {
+        self.view.dictionary
     }
 
-    pub(in crate::run) fn load_for(&mut self, target: Option<u64>) -> Result<(), CorruptRun> {
+    pub(in crate::run) fn load_for(&mut self, copy: bool) -> Result<(), CorruptRun> {
         self.expanded = false;
         if self.head.is_none_or(|head| head.tombstone) {
             return Ok(());
@@ -377,7 +374,7 @@ impl<'a> RunCursor<'a> {
         }
         if let Some(d) = self.view.dictionary
             && let Some(words) = &d.words
-            && Some(d.id) != target
+            && !copy
         {
             let values = block.raw_values.unwrap_or_else(|| {
                 block

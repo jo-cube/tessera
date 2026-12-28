@@ -533,7 +533,7 @@ impl Examples {
         let data = &self.data;
         self.held.sort_unstable_by_key(|r| r.row(data).0);
         self.held.dedup_by_key(|r| r.row(data).0);
-        let candidate = self.candidate(core, target);
+        let candidate = self.candidate(core, target, old.and_then(|d| d.words.as_deref()));
         if candidate.is_none() && old.is_none() {
             return plain;
         }
@@ -599,7 +599,12 @@ impl Examples {
         }
     }
 
-    fn candidate(&self, core: &Core, target: usize) -> Option<Arc<SharedDictionary>> {
+    fn candidate(
+        &self,
+        core: &Core,
+        target: usize,
+        base: Option<&Words>,
+    ) -> Option<Arc<SharedDictionary>> {
         let rows = || self.train.iter().map(|r| r.row(&self.data));
         let mut packer = Packer::default();
         let mut budget = crate::run::SAMPLE_CHUNK;
@@ -614,7 +619,7 @@ impl Examples {
         }) {
             return None;
         }
-        let words = Words::learn(rows())?;
+        let words = Words::grow(base, rows())?;
         let mut train = Vec::new();
         let mut sizes = Vec::new();
         let mut raw = 0;

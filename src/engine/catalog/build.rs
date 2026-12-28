@@ -73,7 +73,7 @@ impl<'a, B: Fn() -> RunBuilder<'a>> FoldOutput<'a, B> {
     }
 
     fn add(&mut self, cursor: &mut MergeCursor<'_>) -> Result<(), waiting::Error> {
-        let (r, copy) = cursor.for_fold(self.out.word_id())?;
+        let (r, copy) = cursor.for_fold(&mut self.out)?;
         let weight = match r.value {
             Value::Bytes(v) if copy => {
                 r.key.len() + crate::run::words::original(v) + crate::run::RECORD_INPUT_OVERHEAD

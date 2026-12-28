@@ -278,11 +278,14 @@ impl<'a> MergeCursor<'a> {
     /// A matching output dictionary can copy a winner without rendering it.
     pub(crate) fn for_fold(
         &mut self,
-        target: Option<u64>,
+        target: &mut super::RunBuilder<'_>,
     ) -> Result<(Record<'_>, bool), CorruptRun> {
-        let copy = target.is_some() && self.current_run().word_id() == target;
+        let copy = self
+            .current_run()
+            .dictionary()
+            .is_some_and(|d| target.accepts_words(d));
         let cursor = &mut self.cursors[self.heap[0]];
-        cursor.load_for(target)?;
+        cursor.load_for(copy)?;
         Ok((cursor.head_record().expect("positioned winner"), copy))
     }
 

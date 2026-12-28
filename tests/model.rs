@@ -557,8 +557,8 @@ impl Life<'_> {
         self.checkpoint();
     }
 
-    /// Pin a snapshot through a change of word IDs and a fold. Install
-    /// both dictionaries directly so the model exercises both generations
+    /// Pin a snapshot through a list extension, a replacement and folds.
+    /// Install the dictionaries directly to exercise all generations
     /// independently of the training threshold and the order of jobs.
     fn word_generations(&mut self) {
         let name = "lists";
@@ -566,20 +566,26 @@ impl Life<'_> {
         let context = self.engine.core.read_shared().keyspaces[&ks.id()]
             .dictionaries
             .clone();
-        for round in 0..2 {
+        for (round, label) in ["row", "column", "entry"].into_iter().enumerate() {
             let values: Vec<Vec<u8>> = (0..256)
                 .map(|i| {
                     (0..16)
-                        .map(|j| {
-                            format!("row{round}: n={}, date=2000-02-{:02}, ", i * 31 + j, j + 1)
-                        })
+                        .map(|j| format!("{label}: n={}, date=2000-02-{:02}, ", i * 31 + j, j + 1))
                         .collect::<String>()
                         .into_bytes()
                 })
                 .collect();
-            let words =
-                crate::run::words::Words::learn(values.iter().map(|v| (&[][..], v.as_slice())))
-                    .unwrap();
+            let old = context.active();
+            let base = old.as_ref().and_then(|d| d.words.as_deref());
+            let words = crate::run::words::Words::grow(
+                if round == 1 { base } else { None },
+                values.iter().map(|v| (&[][..], v.as_slice())),
+            )
+            .unwrap();
+            if let Some(old) = base {
+                assert_eq!(words.bytes.starts_with(&old.bytes), round == 1);
+                assert_ne!(words.bytes.len(), old.bytes.len());
+            }
             let d = crate::run::SharedDictionary::train(
                 &values.concat(),
                 &values.iter().map(Vec::len).collect::<Vec<_>>(),
@@ -625,8 +631,9 @@ impl Life<'_> {
                     .any(|r| r.dictionary().is_some_and(|d| d.words.is_some()))
             );
             self.check();
-            if round == 0 {
+            if round < 2 {
                 self.take_snapshot();
+                self.checkpoint();
             }
         }
         self.checkpoint();

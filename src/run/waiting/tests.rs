@@ -718,6 +718,11 @@ fn word_pages_keep_input_lengths_and_gather_under_other_words() {
     };
     let first = dict(3);
     let second = dict(5);
+    let extra = std::iter::repeat_n((&b""[..], &b"other=12"[..]), 4);
+    let longer = crate::run::tests::dictionary::trained(6, pool.ledger().clone())
+        .with_words(crate::run::words::Words::grow(first.words.as_deref(), extra.clone()).unwrap());
+    let different = crate::run::tests::dictionary::trained(7, pool.ledger().clone())
+        .with_words(crate::run::words::Words::learn(extra).unwrap());
     let files = [Flush::new(Codec::Zstd, Some(&first)).file(
         &pool,
         rows.iter().map(|(key, v)| (key.as_slice(), update(v))),
@@ -729,7 +734,13 @@ fn word_pages_keep_input_lengths_and_gather_under_other_words() {
         total += crate::run::input_len(k, update(v));
     }
     assert_eq!(files[0].weight, total as u64);
-    for to in [Some(&first), Some(&second), None] {
+    for to in [
+        Some(&first),
+        Some(&second),
+        Some(&longer),
+        Some(&different),
+        None,
+    ] {
         let run = gather(&pool, &files, to).unwrap().0;
         let recovered = Run::recover_with(run.as_bytes(), &[], &pool, to.cloned()).unwrap();
         assert_eq!(recovered.logical_len(), total);

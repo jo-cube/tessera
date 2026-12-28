@@ -191,8 +191,8 @@ impl<'a> GroupCursor<'a> {
         self.cursor.load_value()
     }
 
-    pub(super) fn load_for(&mut self, target: Option<u64>) -> Result<(), CorruptRun> {
-        self.cursor.load_for(target)
+    pub(super) fn load_for(&mut self, copy: bool) -> Result<(), CorruptRun> {
+        self.cursor.load_for(copy)
     }
     pub(super) fn current_run(&self) -> &RunCursor<'a> {
         &self.cursor

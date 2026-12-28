@@ -166,6 +166,7 @@ pub struct RunBuilder<'d> {
     pending: Pending,
     column_workspace: Option<Charge>,
     packing: Option<Box<(Packer, Charge)>>,
+    word_sources: Vec<(u64, bool)>,
     /// Both layouts inform later ordinary cuts.
     recent: Seen,
     /// Only ordinary frames and their initial sample price a column trial.
@@ -228,6 +229,7 @@ impl<'d> RunBuilder<'d> {
             pending: Pending::default(),
             column_workspace: None,
             packing: None,
+            word_sources: Vec::new(),
             recent: Seen::default(),
             ordinary: Seen::default(),
             frames: Vec::new(),
@@ -523,7 +525,28 @@ impl<'d> RunBuilder<'d> {
         }
     }
 
-    pub(crate) fn word_id(&self) -> Option<u64> {
+    /// A source names its own immutable spelling table. Compare the
+    /// prefix once per source, even for interleaved winners after recovery.
+    pub(super) fn accepts_words(&mut self, source: &SharedDictionary) -> bool {
+        let Some(target) = self.compressor.dictionary.and_then(|d| d.words.as_deref()) else {
+            return false;
+        };
+        let Some(words) = source.words.as_deref() else {
+            return false;
+        };
+        if self.dictionary_id() == Some(source.id) {
+            return true;
+        }
+        if let Some((_, ok)) = self.word_sources.iter().find(|(id, _)| *id == source.id) {
+            return *ok;
+        }
+        let ok = target.bytes.starts_with(&words.bytes);
+        self.word_sources.push((source.id, ok));
+        self.charge_output();
+        ok
+    }
+
+    fn word_id(&self) -> Option<u64> {
         self.compressor
             .dictionary
             .filter(|d| d.words.is_some())
@@ -1055,6 +1078,7 @@ impl<'d> RunBuilder<'d> {
         self.storage.metadata(
             self.table.capacity()
                 + self.keys.capacity()
+                + self.word_sources.capacity() * size_of::<(u64, bool)>()
                 + self.settled.capacity() * size_of::<(u32, usize)>(),
         );
     }

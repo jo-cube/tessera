@@ -338,6 +338,15 @@ pub(crate) struct Words {
 
 impl Words {
     pub(crate) fn learn<'a>(rows: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Option<Self> {
+        Self::grow(None, rows)
+    }
+
+    /// Preserve every old code until the list runs out of room. A new
+    /// list still has to beat the incumbent on the held-out rows.
+    pub(crate) fn grow<'a>(
+        base: Option<&Self>,
+        rows: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+    ) -> Option<Self> {
         let mut freq = std::collections::HashMap::new();
         for (key, value) in rows {
             tokens(key, value, |t| {
@@ -350,19 +359,31 @@ impl Words {
         }
         let mut ranked: Vec<_> = freq.into_iter().filter(|&(_, n)| n > 1).collect();
         ranked.sort_unstable_by_key(|&(w, n)| (std::cmp::Reverse(n), w));
-        let mut bytes = vec![];
-        let mut id = 2;
-        for (w, n) in ranked {
-            let cost = 1 + len(w.gap.len() as u64) + w.gap.len();
-            if id <= u16::MAX as u64
-                && bytes.len() + cost <= MAX_DICTIONARY
-                && cost + len(id) * n < (cost + 1) * n
-            {
+        let mut base = base;
+        loop {
+            let mut bytes = base.map_or_else(Vec::new, |w| w.bytes.to_vec());
+            let mut id = base.map_or(0, |w| w.spans.len()) as u64 + 2;
+            let mut full = false;
+            for &(w, n) in &ranked {
+                let cost = 1 + len(w.gap.len() as u64) + w.gap.len();
+                if cost + len(id) * n >= (cost + 1) * n
+                    || base.is_some_and(|old| old.slots[old.slot(w, hash(w))] != 0)
+                {
+                    continue;
+                }
+                if id > u16::MAX as u64 || bytes.len() + cost > MAX_DICTIONARY {
+                    full = true;
+                    continue;
+                }
                 literal(&mut bytes, w);
                 id += 1;
             }
+            if full && base.is_some_and(|old| bytes.len() == old.bytes.len()) {
+                base = None;
+                continue;
+            }
+            return Self::open(&bytes);
         }
-        Self::open(&bytes)
     }
 
     pub(crate) fn open(bytes: &[u8]) -> Option<Self> {
