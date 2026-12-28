@@ -777,3 +777,41 @@ fn a_keyspace_uses_words_for_numeric_rows_and_retires_them_for_noise() {
         );
     }
 }
+
+#[test]
+fn a_retired_word_list_sets_no_replacement_margin() {
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let core = &engine.core;
+    let mut rows = Examples::default();
+    for i in 0..2048u32 {
+        let start = rows.data.len() as u32;
+        rows.data.extend(i.to_be_bytes());
+        for j in 0..9 {
+            rows.data
+                .extend(format!("count={},stamp={},", i + j, i * 17 + j).bytes());
+        }
+        let row = Example(start, start + 4, rows.data.len() as u32);
+        if i % 10 == 0 {
+            rows.held.push(row);
+        } else {
+            rows.train.push(row);
+        }
+    }
+    // One unrelated spelling fills the list. Any new list must start over.
+    let gap = vec![b'x'; MAX_DICTIONARY - 4];
+    let full = Words::learn(std::iter::repeat_n((&[][..], gap.as_slice()), 2)).unwrap();
+    assert_eq!(full.bytes.len(), MAX_DICTIONARY);
+    let new = rows
+        .candidate(core, MIN_DICTIONARY, Some(&full), 1.0)
+        .unwrap();
+    let old = SharedDictionary::new(1, new.bytes.to_vec(), core.chunks.ledger().clone())
+        .unwrap()
+        .with_words(full);
+    let total = rows.data.len() as u64;
+    let plain = rows.trial(core, total, None);
+    let price = |d| rows.trial(core, total, Some(d)).price(&plain) / plain.space;
+    assert!(price(&old) > 1.0 / (1.0 - ADOPTION_GAIN));
+    assert!((1.0 - CLEAR_CHANGE..1.0 - ADOPTION_GAIN).contains(&price(&new)));
+    let chosen = rows.choose(core, total, MIN_DICTIONARY, None, Some(&old), 1.0);
+    assert!(chosen.is_some_and(|d| d.words.is_some() && d.id != old.id));
+}

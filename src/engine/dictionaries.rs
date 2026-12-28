@@ -613,7 +613,7 @@ impl Examples {
         }
         if let Some(d) = candidate {
             let price = self.trial(core, total, Some(&d)).price(&base);
-            let adopt = match current {
+            let adopt = match choice.as_ref() {
                 None => price < best,
                 Some(c) => replace_dictionary(c.words.as_deref(), d.words.as_deref(), best, price),
             };
