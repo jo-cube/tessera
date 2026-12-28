@@ -344,17 +344,17 @@ impl<'a> RunCursor<'a> {
     /// gathered or its shared suffix copied, even in a fully decoded block.
     /// Must precede [`head_record`](Self::head_record).
     pub(in crate::run) fn load_value(&mut self) -> Result<(), CorruptRun> {
-        self.load_for(false)
+        self.load_for(|_, _| false).map(|_| ())
     }
 
-    pub(in crate::run) fn dictionary(&self) -> Option<&SharedDictionary> {
-        self.view.dictionary
-    }
-
-    pub(in crate::run) fn load_for(&mut self, copy: bool) -> Result<(), CorruptRun> {
+    /// Returns whether the builder can take the encoded value directly.
+    pub(in crate::run) fn load_for(
+        &mut self,
+        copy: impl FnOnce(&SharedDictionary, &[u8]) -> bool,
+    ) -> Result<bool, CorruptRun> {
         self.expanded = false;
         if self.head.is_none_or(|head| head.tombstone) {
-            return Ok(());
+            return Ok(false);
         }
         self.expects_values = true;
         let block = self.loaded.as_mut().expect("a head has a loaded block");
@@ -374,21 +374,20 @@ impl<'a> RunCursor<'a> {
         }
         if let Some(d) = self.view.dictionary
             && let Some(words) = &d.words
-            && !copy
         {
             let values = block.raw_values.unwrap_or_else(|| {
                 block
                     .layout
                     .values(loaded_bytes(&workspace.scratch, &block.frame))
             });
-            words.unpack(
-                workspace.position.key(),
-                workspace.position.value_bytes(values),
-                &mut workspace.expanded,
-            );
+            let v = workspace.position.value_bytes(values);
+            if copy(d, v) {
+                return Ok(true);
+            }
+            words.unpack(workspace.position.key(), v, &mut workspace.expanded);
             self.expanded = true;
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Returns the run's first key if nothing has been decoded since the

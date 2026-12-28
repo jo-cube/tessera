@@ -280,12 +280,8 @@ impl<'a> MergeCursor<'a> {
         &mut self,
         target: &mut super::RunBuilder<'_>,
     ) -> Result<(Record<'_>, bool), CorruptRun> {
-        let copy = self
-            .current_run()
-            .dictionary()
-            .is_some_and(|d| target.accepts_words(d));
         let cursor = &mut self.cursors[self.heap[0]];
-        cursor.load_for(copy)?;
+        let copy = cursor.load_for(target)?;
         Ok((cursor.head_record().expect("positioned winner"), copy))
     }
 

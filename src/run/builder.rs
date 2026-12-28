@@ -527,7 +527,7 @@ impl<'d> RunBuilder<'d> {
 
     /// A source names its own immutable spelling table. Compare the
     /// prefix once per source, even for interleaved winners after recovery.
-    pub(super) fn accepts_words(&mut self, source: &SharedDictionary) -> bool {
+    pub(super) fn can_copy_value(&mut self, source: &SharedDictionary, value: &[u8]) -> bool {
         let Some(target) = self.compressor.dictionary.and_then(|d| d.words.as_deref()) else {
             return false;
         };
@@ -537,13 +537,16 @@ impl<'d> RunBuilder<'d> {
         if self.dictionary_id() == Some(source.id) {
             return true;
         }
-        if let Some((_, ok)) = self.word_sources.iter().find(|(id, _)| *id == source.id) {
-            return *ok;
-        }
-        let ok = target.bytes.starts_with(&words.bytes);
-        self.word_sources.push((source.id, ok));
-        self.charge_output();
-        ok
+        let compatible =
+            if let Some((_, ok)) = self.word_sources.iter().find(|(id, _)| *id == source.id) {
+                *ok
+            } else {
+                let ok = target.bytes.starts_with(&words.bytes);
+                self.word_sources.push((source.id, ok));
+                self.charge_output();
+                ok
+            };
+        compatible && (target.bytes.len() == words.bytes.len() || target.can_reuse(value))
     }
 
     fn word_id(&self) -> Option<u64> {

@@ -846,6 +846,49 @@ pub(crate) fn original(mut s: &[u8]) -> usize {
 }
 
 impl Words {
+    /// The old list is a prefix of this one, so its codes still work.
+    /// Only inline spellings and values kept whole can gain a new code.
+    pub(crate) fn can_reuse<'a>(&'a self, mut s: &'a [u8]) -> bool {
+        if s.is_empty() {
+            return true;
+        }
+        if take::<false>(&mut s) == Some(0) {
+            return false;
+        }
+        while !s.is_empty() {
+            let first = take::<false>(&mut s).expect("checked code");
+            let group = first == 1;
+            let (width, count) = if group {
+                (
+                    take::<false>(&mut s).expect("checked width"),
+                    take::<false>(&mut s).expect("checked count"),
+                )
+            } else {
+                (1, 1)
+            };
+            let mut varying = 0;
+            for _ in 0..width {
+                let id = if group {
+                    take::<false>(&mut s).expect("checked code")
+                } else {
+                    first
+                };
+                let f = self
+                    .field::<false>(&mut s, id as usize, group)
+                    .expect("checked field");
+                if id == 0 && self.slots[self.slot(f.word, hash(f.word))] != 0 {
+                    return false;
+                }
+                varying += u64::from(f.mode >= 2);
+            }
+            // Only differences and absolute numbers have a tail.
+            for _ in 0..varying * (count - 1) {
+                take::<false>(&mut s).expect("checked number");
+            }
+        }
+        true
+    }
+
     /// Count reconstructed bytes without allocating the declared size.
     /// Each spelling consumes at least one output byte.
     pub(crate) fn validate(&self, key: &[u8], s: &[u8]) -> Option<usize> {

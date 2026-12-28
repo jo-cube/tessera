@@ -167,6 +167,40 @@ fn a_literal_marker_fits_beside_the_largest_value() {
 }
 
 #[test]
+fn a_longer_list_recodes_inline_words_including_groups_and_whole_values() {
+    use crate::run::{Codec, RunBuilder, tests::dictionary::trained};
+
+    let list = |text: &[u8]| Words::open(text).unwrap();
+    let old = [INT, 1, b'a'];
+    let new = [INT, 1, b'a', INT, 1, b'b'];
+    let source = trained(1, Default::default()).with_words(list(&old));
+    let target = trained(2, Default::default()).with_words(list(&new));
+    let mut builder = RunBuilder::new(Codec::Zstd);
+    builder.set_dictionary(Some(&target));
+    let mut packer = Packer::default();
+    let mut decoded = Vec::new();
+    let varying = b"a1a324a6a81a165a4".repeat(10);
+    for (value, copy) in [
+        (vec![], true),
+        (b"b12345".to_vec(), false),
+        (b"a12345b98765".repeat(20), false),
+        (b"a12345c98765".repeat(20), true),
+        ([&varying[..], b"b77"].concat(), false),
+        (varying, true),
+    ] {
+        let encoded = packer
+            .pack(source.words.as_ref().unwrap(), b"", &value)
+            .to_vec();
+        assert_eq!(builder.can_copy_value(&source, &encoded), copy);
+        let words = target.words.as_ref().unwrap();
+        let fresh = packer.pack(words, b"", &value);
+        assert_eq!(encoded == fresh, copy);
+        words.unpack(b"", fresh, &mut decoded);
+        assert_eq!(decoded, value);
+    }
+}
+
+#[test]
 fn a_prediction_is_checked_against_the_current_list() {
     let a = Words::open(&[INT, 1, b'a', INT, 1, b'b']).unwrap();
     let longer = Words::grow(Some(&a), std::iter::repeat_n((&b""[..], &b"c12"[..]), 4)).unwrap();

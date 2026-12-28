@@ -32,7 +32,7 @@ pub(crate) fn build(
         if let Value::Bytes(v) = value
             && let Some(d) = m.words(&inputs[input])
         {
-            if out.accepts_words(d) {
+            if out.can_copy_value(d, v) {
                 out.add_encoded(key, value)?;
             } else {
                 d.words.as_ref().unwrap().unpack(key, v, &mut values.1);
