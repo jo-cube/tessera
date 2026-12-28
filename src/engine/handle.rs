@@ -249,7 +249,8 @@ impl Engine {
     /// Replacing [`KeyspaceOptions::prefix_filter`] applies to later builds
     /// and scans; runs built under an earlier rule keep their filters, ignored
     /// under the new rule, until compaction rewrites them. The options are
-    /// saved with the keyspace in checkpoints.
+    /// saved with the keyspace in checkpoints. Read them back with
+    /// [`Keyspace::options`].
     ///
     /// # Errors
     /// [`ErrorKind::InvalidInput`] for an invalid name, invalid options (such
@@ -680,6 +681,15 @@ impl Keyspace {
     /// The keyspace's name.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Returns a copy of the keyspace's current options, including changes
+    /// made through other handles with [`Engine::keyspace_with`]. Prefix
+    /// lengths and segment counts above `u32::MAX` are stored at that limit.
+    pub fn options(&self) -> KeyspaceOptions {
+        KeyspaceOptions {
+            prefix_filter: self.prefix_filter(),
+        }
     }
 
     pub(super) fn id(&self) -> u32 {

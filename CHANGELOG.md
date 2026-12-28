@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `Keyspace::options()` returns the current settings for use with
+  `Engine::keyspace_with` when copying a keyspace.
+
 ## 0.8.0 - 2026-12-23
 
 **Rebuild existing stores in a fresh directory before switching to 0.8.0.**

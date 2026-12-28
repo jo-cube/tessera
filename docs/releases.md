@@ -49,7 +49,7 @@ so check that the old executable sees the expected state before exporting.
 1. Pause writes. Checkpoint with the old release and record the matching
    input position. Close it, back up the whole directory and keep the old
    executable. Record the intended prefix filters from your configuration.
-   The public API lists names but has no getter for the filter rule.
+   The 0.7.0 API lists names but has no getter for the filter rule.
 2. Rebuild from the source log, or export with the old executable. For an
    export, enumerate `engine.keyspaces()`, open each with `existing_keyspace`
    and use `snapshot.reader()` with `reader.range(&space, ..)`. Consume

@@ -184,6 +184,13 @@ data. Latest operations using old handles or batches then fail with
 keyspace with its original handle. Recreating the name gives a new ID and
 an empty keyspace. A snapshot from before its creation sees it as empty.
 
+To copy a keyspace's settings, use
+`to.keyspace_with(source.name(), source.options())?`. This replaces the
+options if the target already exists. `Keyspace::options()` reads the
+current [keyspace options](options.md#keyspace-options) through any handle.
+If you need the settings and records to match, pause changes to the
+keyspace while taking the snapshot and reading its options.
+
 Two independent choices affect a short scan.
 
 1. [Partition routing](options.md#partition_key) selects the memtables.

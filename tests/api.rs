@@ -369,6 +369,36 @@ fn a_dropped_keyspace_refuses_its_handles_and_its_name_can_be_reused() {
 }
 
 #[test]
+fn keyspace_options_follow_changes_through_other_handles_and_survive_reopen() {
+    use crate::{KeyspaceOptions, PrefixFilter};
+
+    let scratch = Scratch::new("keyspace-options");
+    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
+    let users = engine.keyspace("users").unwrap();
+    assert_eq!(users.options(), KeyspaceOptions::default());
+    let saved = KeyspaceOptions::default().prefix_filter(PrefixFilter::SegmentsUpTo {
+        delim: b'/',
+        count: 2,
+    });
+    let other = engine.clone().keyspace_with("users", saved).unwrap();
+    assert_eq!(users.options(), saved);
+    engine.checkpoint().unwrap();
+
+    let changed = KeyspaceOptions::default().prefix_filter(PrefixFilter::Prefix(3));
+    engine.keyspace_with("users", changed).unwrap();
+    assert_eq!(other.options(), changed);
+    drop((users, other));
+    engine.close().unwrap();
+
+    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
+    let source = engine.existing_keyspace("users").unwrap().unwrap();
+    assert_eq!(source.options(), saved);
+    let to = Engine::in_memory(Options::default()).unwrap();
+    let copy = to.keyspace_with(source.name(), source.options()).unwrap();
+    assert_eq!(copy.options(), saved);
+}
+
+#[test]
 fn existing_keyspace_finds_a_keyspace_and_never_creates_one() {
     let engine = Engine::in_memory(Options::default()).unwrap();
     assert!(engine.existing_keyspace("users").unwrap().is_none());
