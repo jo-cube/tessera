@@ -407,6 +407,7 @@ pub(crate) fn validate(
                     crate::run::frame::Frame::parse(start, header, stored).map_err(|_| Data)?;
                 let len = frame.decoded_len;
                 if frame.layout.keys.is_some()
+                    || len > crate::block::MAX_VALUE_LEN + usize::from(m.words(stream).is_some())
                     || m.words(stream).is_none()
                         && (len < m.bytes()
                             || len > values::TARGET && (m.slot() != 0 || m.bytes() != len))

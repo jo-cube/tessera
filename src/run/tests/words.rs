@@ -102,3 +102,40 @@ fn lengths_ids_spelling_and_repetitions_are_bounded() {
     }
     assert!(check.capacity() < 128);
 }
+
+#[test]
+fn recovery_checks_group_lengths_after_the_frame_checksum() {
+    use crate::block::Value;
+    use crate::run::{Codec, Run, RunBuilder, tests::dictionary::trained};
+
+    let dict = trained(8, Default::default()).with_words(Words::open(&[INT, 1, b',']).unwrap());
+    let pool = crate::chunk::ChunkPool::new(0);
+    for count in [0, 1, 9, 10, 11, 127] {
+        let mut b = RunBuilder::new(Codec::Zstd);
+        b.set_dictionary(Some(&dict));
+        // One constant field spelling ",1" must appear exactly ten times.
+        b.add_encoded(b"k", Value::Bytes(&[20, 1, 1, count, 2, 0, 1]))
+            .unwrap();
+        let run = b.finish();
+        let copy = Run::recover_with(run.as_bytes(), &[], &pool, Some(dict.clone()));
+        assert_eq!(copy.is_ok(), count == 10);
+    }
+}
+
+#[test]
+fn a_literal_marker_fits_beside_the_largest_value() {
+    use crate::block::Value;
+    use crate::run::{Codec, ReadWorkspace, Run, RunBuilder, tests::dictionary::trained};
+
+    let dict = trained(9, Default::default()).with_words(Words::open(&[INT, 1, b',']).unwrap());
+    let mut b = RunBuilder::new(Codec::Zstd);
+    b.set_dictionary(Some(&dict));
+    let value = vec![b'x'; MAX_VALUE_LEN];
+    b.add(b"k", Value::Bytes(&value)).unwrap();
+    let run = b.finish();
+    let pool = crate::chunk::ChunkPool::new(0);
+    let copy = Run::recover_with(run.as_bytes(), &[], &pool, Some(dict)).unwrap();
+    let mut ws = ReadWorkspace::new();
+    let mut cursor = copy.cursor(&mut ws);
+    assert!(cursor.next_record().unwrap().unwrap().value == Value::Bytes(&value));
+}
