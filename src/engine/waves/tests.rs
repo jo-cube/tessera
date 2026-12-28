@@ -421,17 +421,18 @@ fn shutdown_joins_a_claimed_piece_and_wakes_writers_before_it_finishes() {
 }
 
 #[test]
-fn a_writer_waiting_on_a_gather_resumes_on_progress_failure_or_close() {
+fn a_writer_waiting_on_a_gather_resumes_on_progress_drop_failure_or_close() {
     use crate::test_support::{Scratch, wait_until};
     use std::sync::mpsc;
 
     #[derive(Clone, Copy)]
     enum Event {
         Progress,
+        Drop,
         Failure,
         Close,
     }
-    for event in [Event::Progress, Event::Failure, Event::Close] {
+    for event in [Event::Progress, Event::Drop, Event::Failure, Event::Close] {
         let dir = Scratch::new("waiting-gather");
         let options = Options {
             memtable_size: 8192,
@@ -504,6 +505,19 @@ fn a_writer_waiting_on_a_gather_resumes_on_progress_failure_or_close() {
                 for writer in others {
                     writer.join().unwrap().unwrap();
                 }
+            }
+            Event::Drop => {
+                // The claimed piece cannot finish until the writer returns.
+                assert!(e.drop_keyspace("rows").unwrap());
+                assert_eq!(pool.pacing.load(Ordering::Acquire), 0);
+                assert_eq!(
+                    task.join().unwrap().unwrap_err().kind(),
+                    ErrorKind::KeyspaceDropped
+                );
+                assert_eq!(e.core.current_seq(), seq);
+                map.clear();
+                pool.hooks.before.clear();
+                resume.send(false).unwrap();
             }
             Event::Failure => {
                 pool.hooks.before.clear();
