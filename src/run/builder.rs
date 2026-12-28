@@ -390,11 +390,11 @@ impl<'d> RunBuilder<'d> {
         } else {
             // A singleton's ratio cannot tell us what its neighbours add.
             // Extend only that cut. The first row pays for its prefix once.
-            // Budget a quarter target for all the other rows at the cost
-            // of this one, including its key and metadata.
+            // Allow an eighth of the target for the other rows, priced
+            // like this one including its key and metadata.
             let shared = self.block.shared_prefix(value);
             let added = projected - self.block.encoded_len() - shared;
-            added > shared || added.saturating_mul(self.block.len()) > self.target / 4
+            added > shared || added.saturating_mul(self.block.len()) > self.target / 8
         }
     }
     /// Whether the run holds a record.
