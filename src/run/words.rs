@@ -30,7 +30,7 @@ fn digits(s: &[u8]) -> Option<u64> {
         v.checked_mul(10)?.checked_add((b - b'0') as u64)
     })
 }
-fn calendar(s: &[u8]) -> Option<u64> {
+fn calendar(s: &[u8], y: u32) -> Option<u64> {
     if s.len() < 10
         || s[4] != b'-'
         || s[7] != b'-'
@@ -38,7 +38,6 @@ fn calendar(s: &[u8]) -> Option<u64> {
     {
         return None;
     }
-    let y = digits(&s[..4])? as u32;
     let m = digits(&s[5..7])? as u32;
     let d = digits(&s[8..10])? as u32;
     let leap = y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
@@ -70,9 +69,11 @@ fn ymd(n: u32) -> (u32, u32, u32) {
 fn count(s: &[u8]) -> usize {
     s.iter().take_while(|b| b.is_ascii_digit()).count()
 }
-/// Group fractional digits in pairs so tenths and hundredths share a spelling.
-fn tokens<'a>(key: &[u8], s: &'a [u8], mut send: impl FnMut(Token<'a>)) {
-    let (mut at, mut i) = (0, 0);
+/// Start at the end of any verified gap. An unrepresentable number
+/// extends the gap, so the actual spelling can still differ.
+#[inline(always)]
+fn token<'a>(key: &[u8], rest: &mut &'a [u8], mut i: usize) -> Token<'a> {
+    let s = *rest;
     while i < s.len() {
         if !s[i].is_ascii_digit() {
             // Test eight lanes for 48..58. Clearing the high bits first
@@ -98,23 +99,28 @@ fn tokens<'a>(key: &[u8], s: &'a [u8], mut send: impl FnMut(Token<'a>)) {
             if b.is_ascii_digit() {
                 n += u64::from(b - b'0');
             }
-            send(Token {
+            *rest = &s[i + 3 + usize::from(b.is_ascii_digit())..];
+            return Token {
                 word: Word {
-                    gap: &s[at..i],
+                    gap: &s[..i],
                     kind: DATE + 2,
                 },
                 n,
-            });
-            i += 3 + usize::from(b.is_ascii_digit());
-            at = i;
-            continue;
+            };
         }
-        let width = count(&s[i..]);
         let start = i;
-        i += width;
+        let mut v = u64::from(s[i] - b'0');
+        i += 1;
+        while let Some(&b) = s.get(i)
+            && b.is_ascii_digit()
+        {
+            v = v.wrapping_mul(10).wrapping_add(u64::from(b - b'0'));
+            i += 1;
+        }
+        let width = i - start;
         let t = &s[start..i];
         let (kind, n) = if width == 4
-            && let Some(day) = calendar(&s[start..])
+            && let Some(day) = calendar(&s[start..], v as u32)
         {
             i = start + 10;
             (DATE, day)
@@ -122,7 +128,10 @@ fn tokens<'a>(key: &[u8], s: &'a [u8], mut send: impl FnMut(Token<'a>)) {
             if width > 1 && t[0] == b'0' {
                 continue;
             }
-            let Some(v) = digits(t) else { continue };
+            // Only a full-width integer can have wrapped.
+            if width > u64::MAX.ilog10() as usize && digits(t).is_none() {
+                continue;
+            }
             let frac = if s.get(i) == Some(&b'.') {
                 count(&s[i + 1..])
             } else {
@@ -160,23 +169,19 @@ fn tokens<'a>(key: &[u8], s: &'a [u8], mut send: impl FnMut(Token<'a>)) {
                 (INT, v)
             }
         };
-        send(Token {
+        *rest = &s[i..];
+        return Token {
             word: Word {
-                gap: &s[at..start],
+                gap: &s[..start],
                 kind,
             },
             n,
-        });
-        at = i;
+        };
     }
-    if at < s.len() {
-        send(Token {
-            word: Word {
-                gap: &s[at..],
-                kind: END,
-            },
-            n: 0,
-        })
+    *rest = &[];
+    Token {
+        word: Word { gap: s, kind: END },
+        n: 0,
     }
 }
 fn diff(x: u64, prev: u64) -> u64 {
@@ -348,14 +353,15 @@ impl Words {
         rows: impl Iterator<Item = (&'a [u8], &'a [u8])>,
     ) -> Option<Self> {
         let mut freq = std::collections::HashMap::new();
-        for (key, value) in rows {
-            tokens(key, value, |t| {
+        for (key, mut value) in rows {
+            while !value.is_empty() {
+                let t = token(key, &mut value, 0);
                 if freq.len() < u16::MAX as usize {
                     *freq.entry(t.word).or_insert(0usize) += 1;
                 } else if let Some(n) = freq.get_mut(&t.word) {
                     *n += 1;
                 }
-            });
+            }
         }
         let mut ranked: Vec<_> = freq.into_iter().filter(|&(_, n)| n > 1).collect();
         ranked.sort_unstable_by_key(|&(w, n)| (std::cmp::Reverse(n), w));
@@ -522,26 +528,30 @@ impl Packer {
         }
         let mut previous = 0;
         let mut last = [0u16; 256];
-        tokens(key, v, |t| {
-            if self.out.len() >= v.len() {
-                return;
-            }
+        let mut rest = v;
+        while !rest.is_empty() && self.out.len() < v.len() {
             if self.parts.len() == WINDOW {
                 self.flush(v);
                 last.fill(0);
             }
             let guess = self.follows[previous];
-            let (slot, id) = if guess >= 2
-                && (guess as usize - 2) < words.spans.len()
-                && words.word(guess as usize - 2) == t.word
-            {
-                (guess as u8, guess)
-            } else {
-                let h = hash(t.word);
-                let id = words.slots[words.slot(t.word, h)];
-                self.follows[previous] = id;
-                (if id == 0 { h as u8 } else { id as u8 }, id)
-            };
+            let index = (guess as usize).wrapping_sub(2);
+            let prediction = (index < words.spans.len())
+                .then(|| words.word(index))
+                .filter(|w| {
+                    rest.get(w.gap.len()).is_some_and(u8::is_ascii_digit) && rest.starts_with(w.gap)
+                });
+            let skip = prediction.map_or(0, |w| w.gap.len());
+            let t = token(key, &mut rest, skip);
+            let (slot, id) =
+                if prediction.is_some_and(|w| w.kind == t.word.kind && skip == t.word.gap.len()) {
+                    (guess as u8, guess)
+                } else {
+                    let h = hash(t.word);
+                    let id = words.slots[words.slot(t.word, h)];
+                    self.follows[previous] = id;
+                    (if id == 0 { h as u8 } else { id as u8 }, id)
+                };
             previous = id as u8 as usize;
             if SCORE {
                 // The renderer writes digits in pairs. A word needs a
@@ -573,7 +583,7 @@ impl Packer {
                 }
             }
             self.parts.push(part);
-        });
+        }
         if self.out.len() < v.len() {
             self.flush(v);
         } else {

@@ -153,6 +153,16 @@ fn a_prediction_is_checked_against_the_current_list() {
         words.unpack(b"", packed, &mut out);
         assert_eq!(out, original);
     }
+    // A matching gap can precede a different kind, or a number that
+    // belongs to the next gap because it has no exact spelling.
+    for prefix in ["a2.5", "a001b7", "a18446744073709551616b7"] {
+        let v = [prefix.as_bytes(), &original].concat();
+        packer.follows.fill(2);
+        let packed = packer.pack(&a, b"", &v);
+        assert_ne!(packed.first(), Some(&0));
+        a.unpack(b"", packed, &mut out);
+        assert_eq!(out, v);
+    }
     let packed = packer.pack(&a, b"", &original);
     assert_ne!(packed.first(), Some(&0));
     assert_eq!(longer.validate(b"", packed, &mut out), Some(original.len()));
