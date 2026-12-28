@@ -592,6 +592,42 @@ fn both_parts_of_the_training_buffer_span_the_key_ranges() {
 }
 
 #[test]
+fn an_ordered_extension_built_before_adoption_gets_refreshed() {
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    engine.core.waves.freeze_time();
+    let space = engine.ks();
+    let trainer = engine.core.hooks.before_dictionary.stop();
+    fill(&engine, &space, 1, false);
+    trainer.reached();
+    let mut tail = WriteBatch::new();
+    tail.put(&space, b"tail", b"last");
+    let built = engine.core.hooks.after_ingest_build.stop();
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| engine.ingest_sorted(&tail));
+        built.reached();
+        trainer.release();
+        finish_training(&engine);
+        let active = context_of(&engine, &space).active().unwrap().id;
+        let stale = || {
+            engine
+                .core
+                .waves
+                .picture(space.id())
+                .unwrap()
+                .stale_dict_stripes(Some(active))
+                .iter()
+                .any(|&(_, bytes)| bytes != 0)
+        };
+        assert!(!stale());
+        built.release();
+        writer.join().unwrap().unwrap();
+        finish_training(&engine);
+        assert!(!stale());
+        assert_eq!(space.get(b"tail").unwrap().unwrap(), b"last");
+    });
+}
+
+#[test]
 fn a_checkpoint_during_retraining_includes_concurrent_writes() {
     let scratch = Scratch::new("training-snapshot");
     let engine = Engine::in_memory(Options::default()).unwrap();

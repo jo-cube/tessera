@@ -310,8 +310,10 @@ bytes reconstructed from columns.
 
 Growth or turnover can trigger a new trial. A pause can defer gathers for
 a fresh sample, unless flush pressure requires progress. A superseded trial
-can discard its result. A new choice affects later builds. Old files retain
-their own dictionaries until the last reference drops.
+can discard its result. A new choice affects later builds. A bulk batch
+that finishes after a change flags files using an earlier dictionary
+for the same refresh as existing stripes. Old files retain their own
+dictionaries until the last reference drops.
 
 ## Reads and caches
 

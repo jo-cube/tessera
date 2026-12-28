@@ -652,9 +652,14 @@ impl Pool {
                 space.published_high = space.high.clone();
             }
             let size = batch.report(id).0.size;
-            if core.encoding.codec == Codec::Zstd {
+            let stale = if core.encoding.codec == Codec::Zstd {
                 space.context.arrive(size);
-            }
+                let active = space.context.active().map(|d| d.id);
+                s.train_check.insert(id);
+                batch.has_stale_run(active)
+            } else {
+                false
+            };
             let (table, stripe) = s.planner.ingest(id, size, above);
             let catalog = &mut s.spaces.get_mut(&id).unwrap().catalog;
             retired.push(
@@ -663,8 +668,10 @@ impl Pool {
                     .expect("ordered ingestion"),
             );
             next.push((id, catalog.pin()));
-            if core.encoding.codec == Codec::Zstd {
-                s.train_check.insert(id);
+            if stale {
+                // Training may already have refreshed the previous stripe
+                // while the writer was building its extension.
+                s.refresh_stale(core, id);
             }
         }
         let mut pictures = self.pictures.lock().unwrap();

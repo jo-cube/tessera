@@ -29,6 +29,15 @@ impl Holding {
     }
 }
 
+impl super::Batch {
+    /// A bulk build can span a change of dictionary, even between files.
+    pub(in crate::engine) fn has_stale_run(&self, active: Option<u64>) -> bool {
+        self.0.iter().any(|file| {
+            matches!(&file.data, Data::Packed(run) if run.dictionary().map(|d| d.id) != active)
+        })
+    }
+}
+
 impl Picture {
     /// Deduplicated packed runs in age order (oldest first).
     pub(in crate::engine) fn packed_runs(&self) -> Vec<Packed> {
