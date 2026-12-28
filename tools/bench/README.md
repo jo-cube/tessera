@@ -64,6 +64,14 @@ Writers can advance independently. Timestamps do not pace them.
 map before timing and checks the final values of all written and deleted
 keys and the total live count. It does not check intermediate gets.
 
+Set `TESSERA_BENCH_REPLAY_PACE_MB_S` to a positive integer to pace Tessera
+replay in decimal MB/s. Leave it unset to run flat out. All writers share
+one rate across cycles, counting each selected operation's key and value
+once, including keys for gets and deletes. Writers wait before timing the
+operation, using cumulative deadlines rounded down to milliseconds. A slow
+writer can catch up. Overall throughput includes these waits. Write latency
+and stall measurements exclude them.
+
 ### Matrix and outcomes
 
 | Setting | Meaning for Tessera |

@@ -390,6 +390,14 @@ pub fn run() {
         .parse()
         .unwrap();
     assert!(cycles > 0);
+    let pace = std::env::var("TESSERA_BENCH_REPLAY_PACE_MB_S")
+        .ok()
+        .map(|s| {
+            s.parse::<std::num::NonZeroU64>()
+                .expect("pace must be a positive integer in MB/s")
+                .get()
+        });
+    metric("pace_mb_s", pace.unwrap_or(0));
     let rule = match args[6].as_str() {
         "whole" => PartitionKey::WholeKey,
         r if r.starts_with("prefix:") => PartitionKey::Prefix(r[7..].parse().unwrap()),
@@ -448,6 +456,8 @@ pub fn run() {
     let compacted_before = engine.background_status().input_bytes;
     let ready = Barrier::new(threads + 1);
     let go = Barrier::new(threads + 1);
+    let start = std::sync::OnceLock::<Instant>::new();
+    let payload = AtomicU64::new(0);
     let phase = AtomicU8::new(0);
     let quiet: usize = std::env::var("TESSERA_BENCH_REPLAY_QUIET_SECONDS")
         .map_or(7, |s| s.parse().expect("integer idle seconds"));
@@ -464,10 +474,12 @@ pub fn run() {
             queues.iter().zip(&mut hists).zip(&mut results).enumerate()
         {
             let (ready, go, spaces, data) = (&ready, &go, &spaces, &data);
+            let (start, payload) = (&start, &payload);
             handles.push(scope.spawn(move || {
                 let mut reader = engine.reader();
                 ready.wait();
                 go.wait();
+                let started = start.wait();
                 let count = queue.len().checked_mul(cycles).unwrap();
                 let mut input = Cursor::new(data.as_slice());
                 for (i, &offset) in queue.iter().cycle().take(count).enumerate() {
@@ -475,6 +487,16 @@ pub fn run() {
                     let (op, _) = Op::read(&mut input);
                     let (key, value) = op.slices(data);
                     let ks = &spaces[usize::from(op.ks)];
+                    if let Some(rate) = pace {
+                        // One cumulative deadline across writers and cycles. Round down
+                        // to milliseconds so small records can share a wakeup.
+                        let bytes = u64::from(op.k) + u64::from(op.v);
+                        let total = payload.fetch_add(bytes, Relaxed) + bytes;
+                        let due = Duration::from_millis(total / 1000 / rate);
+                        if let Some(wait) = due.checked_sub(started.elapsed()) {
+                            std::thread::sleep(wait);
+                        }
+                    }
                     let began = Instant::now();
                     if op.kind == 3 || op.kind == 4 {
                         reader.get(ks, key).unwrap();
@@ -506,6 +528,7 @@ pub fn run() {
         }
         ready.wait();
         let started = Instant::now();
+        start.set(started).unwrap();
         let sampler = scope.spawn(move || {
             let mut peak = 0;
             let mut used = 0;
