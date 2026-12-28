@@ -844,7 +844,7 @@ impl<'d> RunBuilder<'d> {
         // A block extended past its cut says little about unrelated
         // values. Feeding it back would also turn the next short cut
         // into a pair, hiding the same sharing again.
-        if codec == Codec::Zstd && adapt && self.calibrated && self.raw_target.is_none() {
+        if codec == Codec::Zstd && adapt_ordinary && self.calibrated && self.raw_target.is_none() {
             let seen = self.seen(projected, frame_len);
             if seen.records == 1 || projected <= self.block_target {
                 self.ordinary.add(seen, RECENT_CAPS * self.raw_cap);
