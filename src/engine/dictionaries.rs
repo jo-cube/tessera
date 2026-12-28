@@ -39,6 +39,8 @@ type Example = (Box<[u8]>, Box<[u8]>);
 /// payload and metadata independently inside the training workspace.
 #[derive(Default)]
 struct Examples {
+    limit: usize,
+    sample: usize,
     train: Vec<Example>,
     held: Vec<Example>,
     bytes: usize,
@@ -51,7 +53,10 @@ impl Sample {
         dict: Option<&SharedDictionary>,
     ) -> Result<(), crate::run::CorruptRun> {
         let examples = &mut self.examples;
-        if examples.bytes >= MIN_SAMPLE {
+        if examples.bytes >= examples.limit
+            || examples.bytes as u64 * examples.sample as u64
+                > self.bytes as u64 * examples.limit as u64
+        {
             return Ok(());
         }
         let held = (self.train.len() + self.held.len()).is_multiple_of(HELD_OUT_EVERY);
@@ -77,16 +82,21 @@ impl Sample {
             } else {
                 v.len()
             };
-            if size > MIN_SAMPLE {
+            if size > examples.limit / HELD_OUT_EVERY {
                 continue;
             }
             if let Some(w) = words {
                 w.unpack(r.key, v, &mut expanded);
                 v = &expanded;
             }
-            examples.bytes += size + r.key.len() + size_of::<Example>();
+            let used = size + r.key.len() + 2 * size_of::<Example>();
+            if used > examples.limit - examples.bytes {
+                examples.limit = examples.bytes;
+                break;
+            }
+            examples.bytes += used;
             rows.push((r.key.into(), v.into()));
-            if examples.bytes >= MIN_SAMPLE {
+            if examples.bytes >= examples.limit {
                 break;
             }
         }
@@ -184,6 +194,7 @@ pub(super) struct Training {
     arrived: u64,
     previous: Option<Trained>,
     sample: usize,
+    examples: usize,
     _charge: crate::ledger::Charge,
 }
 
@@ -225,9 +236,16 @@ impl Core {
             return None;
         }
         let sample = sample.max(desired.min(MIN_SAMPLE));
+        // Whole records coexist with flattened chunks. Later their
+        // packed copies replace those chunks before the next training.
+        let base = sample.saturating_add(sample.max(scratch));
+        let mut examples = sample.min(TRAINER_WORKSPACE / 2);
+        if self.memory_limit.is_some() {
+            examples = examples.min(available.saturating_sub(base));
+        }
         let charge = self.chunks.ledger().charge(
             crate::ledger::Account::BuildWorkspace,
-            sample.saturating_add(sample.max(scratch)),
+            base.saturating_add(examples),
         );
         let arrived = context.arrived();
         let previous = context
@@ -244,6 +262,7 @@ impl Core {
             picture,
             holding,
             sample,
+            examples,
             _charge: charge,
         })
     }
@@ -262,6 +281,7 @@ impl Core {
             arrived,
             previous,
             sample: limit,
+            examples,
             _charge,
         } = job;
         let superseded = || {
@@ -279,6 +299,8 @@ impl Core {
             return Ok(false);
         }
         let mut sample = Sample::default();
+        sample.examples.limit = examples;
+        sample.examples.sample = limit;
         // Share by input weight. A few ungrouped waiting records
         // should not displace most of a packed column sample.
         let packed = u128::from(holding.input() - holding.waiting) * limit as u128
@@ -428,26 +450,35 @@ impl Examples {
             }
             let run = builder.finish();
             let share = run.logical_len() as f64 / total.max(1) as f64;
-            // Charge one byte per eight bytes of instructions and literals
-            // the reader must walk after decoding the block.
+            // A short scan pays for the stored bytes and up to one
+            // extra block at its edges. Charge a second dispatch per
+            // reconstructed value and a byte per pair of 64-bit words
+            // walked after decompression.
             let work = if dict.is_some_and(|d| d.words.is_some()) {
-                run.raw_block_bytes() as f64 / 8.0
+                run.raw_block_bytes() as f64 / 16.0 + 8.0 * run.len() as f64
             } else {
                 0.0
             };
-            run.stored_len() as f64 + work + dict.map_or(0, |d| d.memory()) as f64 * share
+            let edge =
+                run.frame_bytes() as f64 * run.len() as f64 / run.block_count() as f64 / 10.0;
+            let space = run.stored_len() as f64 + dict.map_or(0, |d| d.memory()) as f64 * share;
+            (space, space + edge + work)
         };
         let mut best = price(plain.as_ref());
         let mut choice = plain;
         if let Some(d) = old {
             let keep = price(Some(d));
-            if keep * (1.0 - ADOPTION_GAIN) <= best {
+            if keep.0 * (1.0 - ADOPTION_GAIN) <= best.0 && keep.1 * (1.0 - ADOPTION_GAIN) <= best.1
+            {
                 best = keep;
                 choice = Some(d.clone());
             }
         }
         if let Some(d) = candidate
-            && price(Some(&d)) < best * (1.0 - ADOPTION_GAIN)
+            && {
+                let new = price(Some(&d));
+                new.0 < best.0 * (1.0 - ADOPTION_GAIN) && new.1 < best.1 * (1.0 - ADOPTION_GAIN)
+            }
         {
             return Some(d);
         }
@@ -455,8 +486,25 @@ impl Examples {
     }
 
     fn candidate(&self, core: &Core) -> Option<Arc<SharedDictionary>> {
-        let words = Words::learn(self.train.iter().map(|(k, v)| (&**k, &**v)))?;
+        // A pilot that cannot save even the literal markers need not
+        // walk the entire sample. Train and test on disjoint records.
         let mut packer = Packer::default();
+        let mut budget = crate::run::SAMPLE_CHUNK;
+        let pilot = Words::learn(self.train.iter().map(|(k, v)| (&**k, &**v)).take_while(
+            |(k, v)| {
+                let left = budget;
+                budget = budget.saturating_sub(k.len() + v.len() + size_of::<Example>());
+                left != 0
+            },
+        ))?;
+        if !self
+            .held
+            .iter()
+            .any(|(k, v)| packer.pack(&pilot, k, v).len() < v.len())
+        {
+            return None;
+        }
+        let words = Words::learn(self.train.iter().map(|(k, v)| (&**k, &**v)))?;
         let mut train = Vec::new();
         let mut sizes = Vec::new();
         let mut raw = 0;
@@ -474,7 +522,7 @@ impl Examples {
         let dict = SharedDictionary::train(
             &train,
             &sizes,
-            train.len() / 64,
+            train.len() / crate::run::DICTIONARY_MULTIPLE,
             core.chunks.ledger().clone(),
         )?;
         Some(dict.with_words(words))

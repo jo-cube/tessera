@@ -75,7 +75,38 @@ fn tokens<'a>(key: &[u8], s: &'a [u8], mut send: impl FnMut(Token<'a>)) {
     let (mut at, mut i) = (0, 0);
     while i < s.len() {
         if !s[i].is_ascii_digit() {
+            // Test eight lanes for 48..58. Clearing the high bits first
+            // prevents carries between bytes, including for binary data.
+            if let Some(bytes) = s[i..].first_chunk::<8>() {
+                let x = u64::from_le_bytes(*bytes);
+                let high = 0x8080808080808080;
+                let lo = x & !high;
+                let digits = (lo + 0x5050505050505050) & !(lo + 0x4646464646464646) & !x & high;
+                i += digits.trailing_zeros() as usize / 8;
+                continue;
+            }
             i += 1;
+            continue;
+        }
+        // Accept one or two decimal places with a single integer digit
+        // without scanning either part twice.
+        if let [whole, b'.', a, b, c, ..] = s[i..]
+            && a.is_ascii_digit()
+            && (!b.is_ascii_digit() || b != b'0' && !c.is_ascii_digit())
+        {
+            let mut n = u64::from(whole - b'0') * 100 + u64::from(a - b'0') * 10;
+            if b.is_ascii_digit() {
+                n += u64::from(b - b'0');
+            }
+            send(Token {
+                word: Word {
+                    gap: &s[at..i],
+                    kind: DATE + 2,
+                },
+                n,
+            });
+            i += 3 + usize::from(b.is_ascii_digit());
+            at = i;
             continue;
         }
         let width = count(&s[i..]);
@@ -104,9 +135,15 @@ fn tokens<'a>(key: &[u8], s: &'a [u8], mut send: impl FnMut(Token<'a>)) {
                 if scale > u64::MAX.ilog10() as usize || frac > 1 && f.last() == Some(&b'0') {
                     continue;
                 }
+                let fraction = digits(f).expect("at most eighteen digits")
+                    * if scale == frac { 1 } else { 10 };
                 let Some(x) = v
-                    .checked_mul(10u64.pow(scale as u32))
-                    .and_then(|x| x.checked_add(digits(f)? * 10u64.pow((scale - frac) as u32)))
+                    .checked_mul(if scale == 2 {
+                        100
+                    } else {
+                        10u64.pow(scale as u32)
+                    })
+                    .and_then(|x| x.checked_add(fraction))
                 else {
                     continue;
                 };
@@ -253,6 +290,27 @@ fn literal(out: &mut Vec<u8>, w: Word) {
     out.push(w.kind);
     put(out, w.gap.len() as u64);
     out.extend_from_slice(w.gap);
+}
+
+/// Reads of already verified frames need only stay within the slice.
+#[inline(always)]
+fn take<const CHECK: bool>(s: &mut &[u8]) -> Option<u64> {
+    if CHECK {
+        return read(s).ok();
+    }
+    let first = *s.split_off_first()?;
+    if first < 128 {
+        return Some(first as u64);
+    }
+    let mut n = (first & 127) as u64;
+    for shift in (7..64).step_by(7) {
+        let b = *s.split_off_first()?;
+        n |= ((b & 127) as u64) << shift;
+        if b < 128 {
+            return Some(n);
+        }
+    }
+    None
 }
 
 fn number(s: &mut &[u8]) -> Option<usize> {
@@ -422,14 +480,26 @@ impl Packer {
             return &self.out;
         }
         put(&mut self.out, v.len() as u64);
+        let mut previous = None;
         let mut last = [0u16; 256];
         tokens(key, v, |t| {
+            if self.out.len() >= v.len() {
+                return;
+            }
             if self.parts.len() == WINDOW {
                 self.flush(v);
                 last.fill(0);
             }
-            let h = hash(t.word);
-            let id = words.slots[words.slot(t.word, h)];
+            let (h, id) = if let Some((word, h, id)) = previous
+                && word == t.word
+            {
+                (h, id)
+            } else {
+                let h = hash(t.word);
+                let id = words.slots[words.slot(t.word, h)];
+                previous = Some((t.word, h, id));
+                (h, id)
+            };
             let start = t.word.gap.as_ptr() as usize - v.as_ptr() as usize;
             let part = Part {
                 n: t.n,
@@ -449,7 +519,11 @@ impl Packer {
             }
             self.parts.push(part);
         });
-        self.flush(v);
+        if self.out.len() < v.len() {
+            self.flush(v);
+        } else {
+            self.parts.clear();
+        }
         if self.out.len() >= v.len() {
             self.out.clear();
             self.out.reserve_exact(v.len() + 1);
@@ -478,7 +552,11 @@ impl Packer {
             }
             let start = out.len();
             group(out, v, &a[..end], w);
-            if out.len() - start >= end {
+            // A stream of numbers pays at least one byte each in
+            // addition to the word IDs when written as singles.
+            if out.len() - start >= end
+                && (end < 2 * w + 3 || !a[..w].iter().all(|t| numeric(t.kind)))
+            {
                 let group = out.len();
                 for part in &a[..end] {
                     part.single(out, v);
@@ -547,6 +625,7 @@ struct Field<'a> {
     mode: u8,
     n: u64,
     stride: u64,
+    end: usize,
 }
 
 impl Field<'_> {
@@ -593,6 +672,81 @@ impl Field<'_> {
     }
 }
 
+/// Emit runs of small decimals together. For fixed-width progressions
+/// copy the first row and change just the varying digits.
+fn repeat(
+    out: &mut Vec<u8>,
+    fields: &mut [Field],
+    s: &mut &[u8],
+    start: usize,
+    count: usize,
+) -> Option<bool> {
+    let bytes = out.len() - start;
+    if let [f] = fields
+        && let [sep] = f.word.gap
+        && f.word.kind == DATE + 2
+        && f.mode == 3
+    {
+        for _ in 0..count {
+            let n = take::<false>(s)?;
+            if n < 1000 {
+                let [a, b] = pair(n % 100);
+                let fragment = [*sep, b'0' + (n / 100) as u8, b'.', a, b];
+                out.extend_from_slice(&fragment[..4 + usize::from(b != b'0')]);
+            } else {
+                out.push(*sep);
+                hundredths(out, n)
+            }
+        }
+        return Some(true);
+    }
+    // A monotone integer progression with endpoints of equal width cannot
+    // change width. Check endpoints in a wider domain to exclude wrapping.
+    if fields.iter().all(|f| {
+        if f.mode == 0 {
+            return true;
+        }
+        if f.mode != 1 {
+            return false;
+        }
+        if f.word.kind == DATE {
+            return true;
+        }
+        if f.word.kind != INT {
+            return false;
+        }
+        let end = f.n as i128 + (f.stride as i64 as i128) * count as i128;
+        (0..=u64::MAX as i128).contains(&end)
+            && f.n.checked_ilog10() == (end as u64).checked_ilog10()
+    }) {
+        for _ in 0..count {
+            let p = out.len();
+            out.extend_from_within(start..start + bytes);
+            for f in fields.iter_mut().filter(|f| f.mode != 0) {
+                f.n = f.n.wrapping_add(f.stride);
+                let mut j = p + f.end;
+                if f.word.kind == DATE {
+                    out[j - 10..j].copy_from_slice(&date(f.n))
+                } else {
+                    let mut n = f.n;
+                    while n >= 100 {
+                        out[j - 2..j].copy_from_slice(&pair(n % 100));
+                        j -= 2;
+                        n /= 100
+                    }
+                    if n < 10 {
+                        out[j - 1] = b'0' + n as u8
+                    } else {
+                        out[j - 2..j].copy_from_slice(&pair(n))
+                    }
+                }
+            }
+        }
+        return Some(true);
+    }
+    Some(false)
+}
+
 /// Logical length of a value produced by the packer or checked at opening.
 pub(crate) fn original(mut s: &[u8]) -> usize {
     match s.first() {
@@ -623,7 +777,7 @@ impl Words {
         if s.is_empty() {
             return Some(0);
         }
-        let size = number(&mut s)?;
+        let size = usize::try_from(take::<CHECK>(&mut s)?).ok()?;
         if size == 0 {
             if CHECK {
                 return (s.len() <= MAX_VALUE_LEN).then_some(s.len());
@@ -647,16 +801,17 @@ impl Words {
             mode: 0,
             n: 0,
             stride: 0,
+            end: 0,
         }; WIDTH];
         while !s.is_empty() {
-            let id = number(&mut s)?;
+            let id = usize::try_from(take::<CHECK>(&mut s)?).ok()?;
             if id != 1 {
-                let f = self.field(&mut s, id, false)?;
+                let f = self.field::<CHECK>(&mut s, id, false)?;
                 f.write::<CHECK>(key, out, &mut left)?;
                 continue;
             }
-            let width = number(&mut s)?;
-            let count = number(&mut s)?;
+            let width = usize::try_from(take::<CHECK>(&mut s)?).ok()?;
+            let count = usize::try_from(take::<CHECK>(&mut s)?).ok()?;
             if CHECK && (width == 0 || count < 2 || count > left / width) {
                 return None;
             }
@@ -665,10 +820,13 @@ impl Words {
             let before = left;
             let mut constant = true;
             for f in row.iter_mut() {
-                let id = number(&mut s)?;
-                *f = self.field(&mut s, id, true)?;
+                let id = usize::try_from(take::<CHECK>(&mut s)?).ok()?;
+                *f = self.field::<CHECK>(&mut s, id, true)?;
                 constant &= f.mode == 0;
                 f.write::<CHECK>(key, out, &mut left)?;
+                if !CHECK {
+                    f.end = out.len() - start;
+                }
             }
             if constant {
                 if CHECK {
@@ -681,14 +839,16 @@ impl Words {
                         remaining -= n;
                     }
                 }
+            } else if !CHECK && repeat(out, row, &mut s, start, count - 1)? {
+                continue;
             } else {
                 for _ in 1..count {
                     for f in row.iter_mut() {
                         f.n = match f.mode {
                             0 => f.n,
                             1 => f.n.wrapping_add(f.stride),
-                            2 => f.n.wrapping_add(step(read(&mut s).ok()?)),
-                            _ => read(&mut s).ok()?,
+                            2 => f.n.wrapping_add(step(take::<CHECK>(&mut s)?)),
+                            _ => take::<CHECK>(&mut s)?,
                         };
                         f.write::<CHECK>(key, out, &mut left)?;
                     }
@@ -699,7 +859,12 @@ impl Words {
     }
 
     #[inline]
-    fn field<'a>(&'a self, s: &mut &'a [u8], id: usize, group: bool) -> Option<Field<'a>> {
+    fn field<'a, const CHECK: bool>(
+        &'a self,
+        s: &mut &'a [u8],
+        id: usize,
+        group: bool,
+    ) -> Option<Field<'a>> {
         let word = match id {
             0 => parse(s)?,
             1 => return None,
@@ -711,17 +876,18 @@ impl Words {
             mode: 0,
             n: 0,
             stride: 0,
+            end: 0,
         };
         if numeric(word.kind) {
             if group {
                 f.mode = *s.split_off_first()?;
-                if f.mode > 3 {
+                if CHECK && f.mode > 3 {
                     return None;
                 }
             }
-            f.n = read(s).ok()?;
+            f.n = take::<CHECK>(s)?;
             if f.mode == 1 {
-                f.stride = step(read(s).ok()?);
+                f.stride = step(take::<CHECK>(s)?);
             }
         }
         Some(f)
