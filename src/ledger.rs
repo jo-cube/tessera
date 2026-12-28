@@ -48,14 +48,14 @@ impl Account {
 #[derive(Default, Debug)]
 struct Held(AtomicUsize);
 
-/// Input a caller may lend to a queue until it receives its answer.
+/// Input lent to a queue. A helper can hold a copy past the caller's return.
 /// This counter publishes no data. The queues synchronize the copies.
-pub(crate) struct QueueCopy<'a>(&'a AtomicUsize, usize);
+pub(crate) struct QueueCopy(Option<(Arc<Ledger>, usize)>);
 
-impl Drop for QueueCopy<'_> {
+impl Drop for QueueCopy {
     fn drop(&mut self) {
-        if self.1 != 0 {
-            self.0.fetch_sub(self.1, Relaxed);
+        if let Some((ledger, bytes)) = &self.0 {
+            ledger.queued.0.fetch_sub(*bytes, Relaxed);
         }
     }
 }
@@ -102,17 +102,21 @@ impl Ledger {
 
     /// Bound the input copied for all waiting callers together. A caller
     /// that cannot copy still writes directly from its own buffers.
-    pub(crate) fn reserve_copy(&self, limit: Option<usize>, bytes: usize) -> Option<QueueCopy<'_>> {
-        let queued = &self.queued.0;
+    pub(crate) fn reserve_copy(
+        self: &Arc<Self>,
+        limit: Option<usize>,
+        bytes: usize,
+    ) -> Option<QueueCopy> {
         let Some(limit) = limit else {
-            return Some(QueueCopy(queued, 0));
+            return Some(QueueCopy(None));
         };
-        queued
+        self.queued
+            .0
             .fetch_update(Relaxed, Relaxed, |n| {
                 n.checked_add(bytes).filter(|&total| total <= limit / 64)
             })
             .ok()?;
-        Some(QueueCopy(queued, bytes))
+        Some(QueueCopy(Some((Arc::clone(self), bytes))))
     }
 
     // The PoolSlack cell holds an upper bound, the entire checked-out

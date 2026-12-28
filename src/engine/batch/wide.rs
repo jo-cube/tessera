@@ -3,6 +3,7 @@
 use super::*;
 #[cfg(test)]
 use crate::engine::hooks::Event;
+use crate::ledger::QueueCopy;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Condvar, Weak};
@@ -30,13 +31,15 @@ pub(in crate::engine) fn leader_wakes_this_thread() -> u64 {
     LEADER_WAKES.with(std::cell::Cell::get)
 }
 
+type CopiedBatch = (WriteBatch, QueueCopy);
+
 enum Reply {
-    Lead(Option<WriteBatch>),
+    Lead(Option<WriteBatch>, QueueCopy),
     // An invitation can be superseded by another invitation or the answer.
     // A sleeping caller must not keep a finished group's inputs alive.
     Help { group: Weak<Group>, start: u64 },
-    Retry(Option<WriteBatch>),
-    Done(Result<u64, UpdateError>, Option<WriteBatch>),
+    Retry(Option<CopiedBatch>),
+    Done(Result<u64, UpdateError>, Option<CopiedBatch>),
 }
 
 struct SlotState {
@@ -169,7 +172,7 @@ impl WaitSlot {
 impl ReplySender {
     // A split lets each caller try alone. A pool failure or shutdown
     // is an answer for every member of the group.
-    fn unapplied(&self, error: Option<&UpdateError>, batch: Option<WriteBatch>) {
+    fn unapplied(&self, error: Option<&UpdateError>, batch: Option<CopiedBatch>) {
         self.send(match error {
             Some(error) => Reply::Done(Err(error.clone()), batch),
             None => Reply::Retry(batch),
@@ -232,6 +235,7 @@ impl Drop for ReplySender {
 
 struct Ticket<B = WriteBatch> {
     batch: B,
+    copy: QueueCopy,
     reply: ReplySender,
 }
 
@@ -298,7 +302,7 @@ impl Drop for Leader<'_> {
             let Some(ticket) = next else {
                 return;
             };
-            if ticket.reply.send(Reply::Lead(ticket.batch)) {
+            if ticket.reply.send(Reply::Lead(ticket.batch, ticket.copy)) {
                 return;
             }
         }
@@ -330,6 +334,7 @@ impl Leader<'_> {
             .drain(..count)
             .map(|t| Ticket {
                 batch: t.batch.expect("only copied batches can join"),
+                copy: t.copy,
                 reply: t.reply,
             })
             .collect()
@@ -357,7 +362,7 @@ impl Core {
             return self.wide_alone(batch, None);
         }
         // A leader can also copy its own batch to lend work to helpers.
-        let Some(_copy) = self.chunks.ledger().reserve_copy(self.memory_limit, charge) else {
+        let Some(copy) = self.chunks.ledger().reserve_copy(self.memory_limit, charge) else {
             return self.wide_alone(batch, None);
         };
         let mut state = self.wide.lock();
@@ -366,6 +371,7 @@ impl Core {
             let (reply, slot) = wait_pair();
             let ticket = Ticket {
                 batch: combine.then(|| copy_batch_for_queue(&self.wide.spares, batch)),
+                copy,
                 reply,
             };
             state = self.wide.lock();
@@ -382,16 +388,16 @@ impl Core {
                 let received = self.wait_wide(&slot, help);
                 recycle_slot(slot);
                 return match received.map_err(|()| UpdateError::ApplierPanicked)? {
-                    Reply::Lead(owned) => self.lead_wide(batch, owned),
+                    Reply::Lead(owned, copy) => self.lead_wide(batch, owned, copy),
                     Reply::Help { .. } => unreachable!(),
                     Reply::Done(result, recycled) => {
-                        if let Some(recycled) = recycled {
+                        if let Some((recycled, _copy)) = recycled {
                             recycle_batch(recycled);
                         }
                         result
                     }
                     Reply::Retry(recycled) => {
-                        if let Some(recycled) = recycled {
+                        if let Some((recycled, _copy)) = recycled {
                             recycle_batch(recycled);
                         }
                         self.wide_alone(batch, None)
@@ -402,19 +408,21 @@ impl Core {
             drop(state);
             let Ticket {
                 batch: owned,
+                copy,
                 reply,
             } = ticket;
             drop(reply);
             recycle_slot(slot);
-            return self.lead_wide(batch, owned);
+            return self.lead_wide(batch, owned, copy);
         }
         state.phase = Phase::Leading;
         drop(state);
         if combine {
-            return self.lead_wide(batch, None);
+            return self.lead_wide(batch, None, copy);
         }
         // No contender yet. Borrow even a very large input directly.
         // A waiting successor can lend its partitions when it takes over.
+        drop(copy);
         self.wide_alone(batch, Some(Leader(&self.wide)))
     }
 
@@ -441,7 +449,7 @@ impl Core {
                 continue;
             }
             if let Some(panic) = panic {
-                if matches!(answer, Ok(Reply::Lead(_))) {
+                if matches!(answer, Ok(Reply::Lead(..))) {
                     drop(Leader(&self.wide));
                 }
                 resume_unwind(panic);
@@ -450,7 +458,12 @@ impl Core {
         }
     }
 
-    fn lead_wide(&self, batch: &WriteBatch, owned: Option<WriteBatch>) -> Result<u64, UpdateError> {
+    fn lead_wide(
+        &self,
+        batch: &WriteBatch,
+        owned: Option<WriteBatch>,
+        copy: QueueCopy,
+    ) -> Result<u64, UpdateError> {
         let leader = Leader(&self.wide);
         #[cfg(test)]
         self.hooks.wide.run(Event::Leading);
@@ -465,6 +478,7 @@ impl Core {
             if let Some(owned) = owned {
                 recycle_batch(owned);
             }
+            drop(copy);
             let order = Order::new(&[batch], self.partitions.len());
             let Some(start) = self.apply_wide(&[batch], &order, Apply::Combined(None))? else {
                 drop(leader);
@@ -492,13 +506,17 @@ impl Core {
                             let mut last = follow_start - 1;
                             for ticket in follow {
                                 last += ticket.batch.len() as u64;
-                                ticket.reply.send(Reply::Done(Ok(last), Some(ticket.batch)));
+                                ticket
+                                    .reply
+                                    .send(Reply::Done(Ok(last), Some((ticket.batch, ticket.copy))));
                             }
                         }
                         unapplied => {
                             let error = unapplied.err();
                             for ticket in follow {
-                                ticket.reply.unapplied(error.as_ref(), Some(ticket.batch));
+                                ticket
+                                    .reply
+                                    .unapplied(error.as_ref(), Some((ticket.batch, ticket.copy)));
                             }
                         }
                     }
@@ -508,7 +526,7 @@ impl Core {
         }
         let own = owned.unwrap_or_else(|| copy_batch_for_queue(&self.wide.spares, batch));
         let group = Group::new(
-            Some(own),
+            Some((own, copy)),
             tickets,
             self.partitions.len(),
             Arc::clone(&self.wide.spares),
@@ -801,6 +819,9 @@ struct Job {
 
 struct Group {
     own: Option<WriteBatch>,
+    // Like each ticket's copy, the leader's stays charged until the last
+    // helper lets go, even after all replies have been delivered.
+    _copy: Option<QueueCopy>,
     tickets: Vec<Ticket>,
     spares: Arc<Mutex<Vec<WriteBatch>>>,
     order: Order,
@@ -821,11 +842,12 @@ impl Drop for Group {
 
 impl Group {
     fn new(
-        own: Option<WriteBatch>,
+        own: Option<CopiedBatch>,
         tickets: Vec<Ticket>,
         partitions: usize,
         spares: Arc<Mutex<Vec<WriteBatch>>>,
     ) -> Arc<Self> {
+        let (own, copy) = own.unzip();
         let batches: Vec<_> = own.iter().chain(tickets.iter().map(|t| &t.batch)).collect();
         let order = Order::new(&batches, partitions);
         let jobs = if order.rows.len() >= PARALLEL_OPS {
@@ -835,6 +857,7 @@ impl Group {
         };
         Arc::new(Self {
             own,
+            _copy: copy,
             tickets,
             spares,
             order,

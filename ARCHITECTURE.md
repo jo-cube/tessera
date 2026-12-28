@@ -369,7 +369,8 @@ precise sum. With a limit, idle reader buffers across threads can keep up
 to one sixteenth of the ordinary writer ceiling.
 
 Queue copies have a separate engine-wide allowance of `L / 64` in input
-charges. When no share fits the caller keeps its own input. Ticket
+charges. A wide group keeps its share until the last helper releases
+the copied inputs. When no share fits the caller keeps its own input. Ticket
 metadata, spare buffers, active readers, checkpoint buffers, thread stacks
 and allocator overhead also affect [resident memory](docs/performance.md#sizing-a-store).
 

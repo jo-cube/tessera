@@ -793,6 +793,59 @@ fn a_large_batch_waits_without_a_copy_then_lends_partitions() {
 }
 
 #[test]
+fn a_late_helper_keeps_the_lent_batch_charged() {
+    let limit = 256 << 20;
+    let engine = Engine::in_memory(Options {
+        partitions: Some(4),
+        memory_limit: Some(limit),
+        ..Options::default()
+    })
+    .unwrap();
+    let ks = engine.ks();
+    let keys = partition_keys(&ks);
+    let small = batch(&ks, &keys, 1);
+    let mut large = WriteBatch::new();
+    for k in keys.iter().cycle().take(MAX_OPS + 1) {
+        large.put(&ks, k, b"value");
+    }
+    let charge = |b: &WriteBatch| b.validate(engine.core.memtable_budget).unwrap().charge;
+    let ledger = engine.core.chunks.ledger();
+    let (events, release) = pause(&engine, |_| {});
+    thread::scope(|s| {
+        let first = s.spawn(|| engine.write_seq(&small));
+        expect(&events, Event::Leading);
+        let next = s.spawn(|| engine.write_seq(&large));
+        expect(&events, Event::Queued);
+        let (sent, published) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let groups = AtomicUsize::new(0);
+        engine.core.hooks.wide.set(move |event| {
+            if event == Event::Published && groups.fetch_add(1, Ordering::Relaxed) == 1 {
+                sent.send(()).unwrap();
+                wait.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
+            }
+        });
+        release.send(()).unwrap();
+        published.recv_timeout(HANG_GUARD).unwrap();
+        // A new arrival has the group but has yet to claim a partition.
+        let delayed = engine.core.hooks.wide.stop();
+        let helper = s.spawn(|| engine.write_seq(&small));
+        delayed.reached();
+        go.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), Ok(small.len() as u64));
+        let end = (small.len() + large.len()) as u64;
+        assert_eq!(next.join().unwrap(), Ok(end));
+        let free = limit / 64 - charge(&small) - charge(&large);
+        let extra = ledger.reserve_copy(Some(limit), free + 1);
+        delayed.release();
+        assert_eq!(helper.join().unwrap(), Ok(end + small.len() as u64));
+        assert!(extra.is_none());
+        assert!(ledger.reserve_copy(Some(limit), limit / 64).is_some());
+    });
+}
+
+#[test]
 fn a_large_batch_releases_leadership_before_seeking_memory() {
     let engine = Engine::in_memory(Options {
         partitions: Some(4),
