@@ -928,7 +928,7 @@ fn filters_that_disagree_with_their_run_or_rule_are_refused() {
 #[test]
 fn recovery_names_an_unsupported_manifest_version() {
     let saved = Saved::keyspaces("manifest-version");
-    for version in [0, 1, 2, 3, 4, 5, 6, 8, u32::MAX] {
+    for version in [0, 1, 2, 3, 4, 5, 6, 7, 9, u32::MAX] {
         let bytes = saved.with_bytes(|b| b[8..12].copy_from_slice(&version.to_le_bytes()));
         let message = format!("unsupported manifest version {version}");
         // Whatever its length.

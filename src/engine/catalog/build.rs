@@ -72,15 +72,28 @@ impl<'a, B: Fn() -> RunBuilder<'a>> FoldOutput<'a, B> {
         self.bytes += weight;
     }
 
-    fn add(&mut self, r: crate::block::Record<'_>) -> Result<(), waiting::Error> {
-        let weight = input_len(r.key, r.value);
+    fn add(&mut self, cursor: &mut MergeCursor<'_>) -> Result<(), waiting::Error> {
+        let (r, copy) = cursor.for_fold(self.out.word_id())?;
+        let weight = match r.value {
+            Value::Bytes(v) if copy => {
+                r.key.len() + crate::run::words::original(v) + crate::run::RECORD_INPUT_OVERHEAD
+            }
+            _ => input_len(r.key, r.value),
+        };
+        let append = |b: &mut RunBuilder<'_>| {
+            if copy {
+                b.add_encoded(r.key, r.value)
+            } else {
+                b.add(r.key, r.value)
+            }
+        };
         if weight > self.room() {
             self.seal();
         }
-        match self.out.add(r.key, r.value) {
+        match append(&mut self.out) {
             Err(crate::block::BuildError::RunFull) if self.bytes != 0 => {
                 self.seal();
-                self.out.add(r.key, r.value)?;
+                append(&mut self.out)?;
             }
             result => result?,
         }
@@ -300,7 +313,7 @@ impl Work {
                 output.count(weight);
                 continue;
             }
-            output.add(cursor.current()?.unwrap())?;
+            output.add(&mut cursor)?;
         }
         Ok(output.finish())
     }
@@ -341,7 +354,7 @@ impl Work {
             while cursor.advance()? {
                 let (_, delete) = cursor.current_key().unwrap();
                 if !delete {
-                    output.add(cursor.current()?.unwrap())?;
+                    output.add(&mut cursor)?;
                 }
             }
         }

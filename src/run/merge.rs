@@ -275,6 +275,17 @@ impl<'a> MergeCursor<'a> {
         Ok(self.cursors[input].head_record())
     }
 
+    /// A matching output dictionary can copy a winner without rendering it.
+    pub(crate) fn for_fold(
+        &mut self,
+        target: Option<u64>,
+    ) -> Result<(Record<'_>, bool), CorruptRun> {
+        let copy = target.is_some() && self.current_run().word_id() == target;
+        let cursor = &mut self.cursors[self.heap[0]];
+        cursor.load_for(target)?;
+        Ok((cursor.head_record().expect("positioned winner"), copy))
+    }
+
     /// The key of that record and whether it is a
     /// tombstone, without its value.
     pub(crate) fn current_key(&self) -> Option<(&[u8], bool)> {

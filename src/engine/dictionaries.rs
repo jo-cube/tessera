@@ -2,6 +2,8 @@
 //! first chunk and every tenth thereafter to score Zstandard dictionaries.
 
 use super::*;
+use crate::block::{BlockPosition, BlockView, Value};
+use crate::run::words::{Packer, Words};
 use crate::run::{
     DictionaryContext, MAX_DICTIONARY, MIN_DICTIONARY, MIN_STORED, SharedDictionary, Trained,
 };
@@ -28,9 +30,69 @@ pub(super) struct Sample {
     train: Vec<Box<[u8]>>,
     held: Vec<Box<[u8]>>,
     bytes: usize,
+    examples: Examples,
+}
+
+type Example = (Box<[u8]>, Box<[u8]>);
+
+/// Whole records for a second, layout-aware comparison. Bound their
+/// payload and metadata independently inside the training workspace.
+#[derive(Default)]
+struct Examples {
+    train: Vec<Example>,
+    held: Vec<Example>,
+    bytes: usize,
 }
 
 impl Sample {
+    pub(super) fn observe(
+        &mut self,
+        block: &[u8],
+        dict: Option<&SharedDictionary>,
+    ) -> Result<(), crate::run::CorruptRun> {
+        let examples = &mut self.examples;
+        if examples.bytes >= MIN_SAMPLE {
+            return Ok(());
+        }
+        let held = (self.train.len() + self.held.len()).is_multiple_of(HELD_OUT_EVERY);
+        let rows = if held {
+            &mut examples.held
+        } else {
+            &mut examples.train
+        };
+        let mut position = BlockPosition::new();
+        let mut expanded = Vec::new();
+        let error = |e: crate::block::CorruptBlock| crate::run::CorruptRun {
+            offset: 0,
+            kind: crate::run::RunCorruption::Block(e.kind),
+        };
+        let view = BlockView::open(block).map_err(error)?;
+        while let Some(r) = position.next_record(view).map_err(error)? {
+            let Value::Bytes(mut v) = r.value else {
+                continue;
+            };
+            let words = dict.and_then(|d| d.words.as_deref());
+            let size = if words.is_some() {
+                crate::run::words::original(v)
+            } else {
+                v.len()
+            };
+            if size > MIN_SAMPLE {
+                continue;
+            }
+            if let Some(w) = words {
+                w.unpack(r.key, v, &mut expanded);
+                v = &expanded;
+            }
+            examples.bytes += size + r.key.len() + size_of::<Example>();
+            rows.push((r.key.into(), v.into()));
+            if examples.bytes >= MIN_SAMPLE {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn bytes(&self) -> usize {
         self.bytes
     }
@@ -234,7 +296,12 @@ impl Core {
             .map_err(CompactionError::Read)?;
         // Training outlasts many merges. Let go of what they replace.
         drop(picture);
-        let Sample { train, held, .. } = sample;
+        let Sample {
+            train,
+            held,
+            examples,
+            ..
+        } = sample;
         if superseded() || train.is_empty() || held.is_empty() || !live.load(Ordering::Acquire) {
             return Ok(false);
         }
@@ -251,7 +318,11 @@ impl Core {
             crate::run::dictionary_size(&held, dictionary, self.encoding) as f64 + own as f64 * part
         };
         let none = cost(None);
-        let current = context.active().map(|d| cost(Some(&d)));
+        let incumbent = context.active();
+        let current = incumbent
+            .as_ref()
+            .filter(|d| d.words.is_none())
+            .map(|d| cost(Some(d)));
         let better = |new: f64, old: f64| new < old * (1.0 - ADOPTION_GAIN);
         let mut best = adoption_limit(none, current);
         let mut active = None;
@@ -291,6 +362,13 @@ impl Core {
         }
         // Neither scoring buffer needs to wait for the catalog lock.
         drop((train, sizes, held));
+        if superseded() || !live.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if active.is_none() && current.is_some_and(|old| !better(none, old)) {
+            active = incumbent.clone();
+        }
+        active = examples.choose(self, holding.input(), active, incumbent.as_ref());
         let _catalog = self.write_shared();
         if superseded() || !live.load(Ordering::Acquire) {
             return Ok(false);
@@ -299,7 +377,7 @@ impl Core {
         self.resources
             .dictionary_trainings
             .fetch_add(1, Ordering::Relaxed);
-        if active.is_none() && current.is_none_or(|old| !better(none, old)) {
+        if active.as_ref().map(|d| d.id) == incumbent.as_ref().map(|d| d.id) {
             return Ok(false);
         }
         #[cfg(any(test, feature = "diagnostics"))]
@@ -314,6 +392,92 @@ impl Core {
             .unwrap_or_else(PoisonError::into_inner)
             .active = active;
         Ok(true)
+    }
+}
+
+impl Examples {
+    fn choose(
+        mut self,
+        core: &Core,
+        total: u64,
+        plain: Option<Arc<SharedDictionary>>,
+        current: Option<&Arc<SharedDictionary>>,
+    ) -> Option<Arc<SharedDictionary>> {
+        let old = current.filter(|d| d.words.is_some());
+        if self.held.is_empty() || self.train.is_empty() {
+            return old.cloned().or(plain);
+        }
+        self.held.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        self.held.dedup_by(|a, b| a.0 == b.0);
+        let candidate = self.candidate(core);
+        if candidate.is_none() && old.is_none() {
+            return plain;
+        }
+        // Run the actual builder, including its ordinary column trials.
+        // A private pool keeps these trials out of the store's work totals.
+        let pool = crate::chunk::ChunkPool::with_slots(0, 1);
+        let price = |dict: Option<&Arc<SharedDictionary>>| {
+            let mut builder =
+                crate::run::RunBuilder::in_pool(core.encoding, core.target_block_compressed, &pool);
+            builder.set_dictionary(dict);
+            builder.limit_filter_build_bytes(0);
+            for (k, v) in &self.held {
+                builder
+                    .add(k, Value::Bytes(v))
+                    .expect("bounded sorted sample");
+            }
+            let run = builder.finish();
+            let share = run.logical_len() as f64 / total.max(1) as f64;
+            // Charge one byte per eight bytes of instructions and literals
+            // the reader must walk after decoding the block.
+            let work = if dict.is_some_and(|d| d.words.is_some()) {
+                run.raw_block_bytes() as f64 / 8.0
+            } else {
+                0.0
+            };
+            run.stored_len() as f64 + work + dict.map_or(0, |d| d.memory()) as f64 * share
+        };
+        let mut best = price(plain.as_ref());
+        let mut choice = plain;
+        if let Some(d) = old {
+            let keep = price(Some(d));
+            if keep * (1.0 - ADOPTION_GAIN) <= best {
+                best = keep;
+                choice = Some(d.clone());
+            }
+        }
+        if let Some(d) = candidate
+            && price(Some(&d)) < best * (1.0 - ADOPTION_GAIN)
+        {
+            return Some(d);
+        }
+        choice
+    }
+
+    fn candidate(&self, core: &Core) -> Option<Arc<SharedDictionary>> {
+        let words = Words::learn(self.train.iter().map(|(k, v)| (&**k, &**v)))?;
+        let mut packer = Packer::default();
+        let mut train = Vec::new();
+        let mut sizes = Vec::new();
+        let mut raw = 0;
+        for (k, v) in &self.train {
+            let bytes = packer.pack(&words, k, v);
+            if !bytes.is_empty() {
+                sizes.push(bytes.len());
+                train.extend_from_slice(bytes);
+            }
+            raw += v.len();
+        }
+        if train.len() >= raw {
+            return None;
+        }
+        let dict = SharedDictionary::train(
+            &train,
+            &sizes,
+            train.len() / 64,
+            core.chunks.ledger().clone(),
+        )?;
+        Some(dict.with_words(words))
     }
 }
 

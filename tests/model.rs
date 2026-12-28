@@ -557,6 +557,81 @@ impl Life<'_> {
         self.checkpoint();
     }
 
+    /// Pin a snapshot through a change of word IDs and a fold. Install
+    /// both dictionaries directly so the model exercises both generations
+    /// independently of the training threshold and the order of jobs.
+    fn word_generations(&mut self) {
+        let name = "lists";
+        let ks = self.keyspace(name);
+        let context = self.engine.core.read_shared().keyspaces[&ks.id()]
+            .dictionaries
+            .clone();
+        for round in 0..2 {
+            let values: Vec<Vec<u8>> = (0..256)
+                .map(|i| {
+                    (0..16)
+                        .map(|j| {
+                            format!("row{round}: n={}, date=2000-02-{:02}, ", i * 31 + j, j + 1)
+                        })
+                        .collect::<String>()
+                        .into_bytes()
+                })
+                .collect();
+            let words =
+                crate::run::words::Words::learn(values.iter().map(|v| (&[][..], v.as_slice())))
+                    .unwrap();
+            let d = crate::run::SharedDictionary::train(
+                &values.concat(),
+                &values.iter().map(Vec::len).collect::<Vec<_>>(),
+                crate::run::MIN_DICTIONARY,
+                self.engine.core.chunks.ledger().clone(),
+            )
+            .unwrap()
+            .with_words(words);
+            {
+                let mut state = context.state.lock().unwrap();
+                state.active = Some(d);
+                state.trained = Some(crate::run::Trained {
+                    held: 1 << 30,
+                    due: 1 << 30,
+                });
+            }
+            let changes: Vec<_> = values
+                .into_iter()
+                .enumerate()
+                .step_by(1 + round * 2)
+                .map(|(i, v)| {
+                    let value = match i {
+                        0 => Some(vec![]),
+                        3 => Some(vec![0xff, 0, 0]),
+                        6 if round != 0 => None,
+                        _ => Some(v),
+                    };
+                    (name, format!("card/{i:04}").into_bytes(), value)
+                })
+                .collect();
+            let batch = self.batch(&changes);
+            let written = self.engine.write(&batch);
+            self.wrote(changes, written);
+            self.compact();
+            assert!(
+                self.engine
+                    .core
+                    .waves
+                    .picture(ks.id())
+                    .unwrap()
+                    .packed_runs()
+                    .iter()
+                    .any(|r| r.dictionary().is_some_and(|d| d.words.is_some()))
+            );
+            self.check();
+            if round == 0 {
+                self.take_snapshot();
+            }
+        }
+        self.checkpoint();
+    }
+
     /// Ends in a close or a crash. Neither writes anything.
     fn end(mut self) -> State {
         self.check();
@@ -771,6 +846,7 @@ fn play(
         if dictionary && number == 1 {
             life.train();
             life.repeated();
+            life.word_generations();
         }
         for _ in 0..steps {
             if life.step() {

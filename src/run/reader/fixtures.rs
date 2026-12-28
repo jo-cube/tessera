@@ -40,13 +40,21 @@ impl Run {
         let view = self.view();
         let mut workspace = ReadWorkspace::new();
         let mut total = 0usize;
+        let mut expanded = vec![];
         for block in 0..view.block_count() {
             let frame = view.frame(block).expect(VALIDATED);
             let bytes = workspace.load(&frame).expect(VALIDATED);
             let block_view = BlockView::open(bytes).expect(VALIDATED);
             let mut pos = BlockPosition::new();
             while let Some(record) = pos.next_record(block_view).expect(VALIDATED) {
-                total += crate::run::payload_len(record.key, record.value);
+                if let Value::Bytes(v) = record.value
+                    && let Some(w) = self.dictionary().and_then(|d| d.words.as_deref())
+                {
+                    w.unpack(record.key, v, &mut expanded);
+                    total += record.key.len() + expanded.len();
+                } else {
+                    total += crate::run::payload_len(record.key, record.value);
+                }
             }
         }
         total

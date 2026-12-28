@@ -8,6 +8,7 @@ use super::dictionary::{SAMPLE_CHUNK, SharedDictionary};
 use super::filter::{KeyHashes, PrefixHashes};
 use super::settled::SettledCounts;
 use super::storage::Packing;
+use super::words::{self, Packer};
 use super::{
     CorruptRun, FOOTER_LEN, FORMAT_VERSION, MAGIC, MAX_BLOCK_SIZE, MAX_RAW_BLOCK_CAP,
     TABLE_ENTRY_LEN, TARGET_BLOCK_LEN, frame, raw_block_cap,
@@ -164,6 +165,7 @@ pub struct RunBuilder<'d> {
     columns: Columns,
     pending: Pending,
     column_workspace: Option<Charge>,
+    packing: Option<Box<(Packer, Charge)>>,
     /// Both layouts inform later ordinary cuts.
     recent: Seen,
     /// Only ordinary frames and their initial sample price a column trial.
@@ -225,6 +227,7 @@ impl<'d> RunBuilder<'d> {
             }),
             pending: Pending::default(),
             column_workspace: None,
+            packing: None,
             recent: Seen::default(),
             ordinary: Seen::default(),
             frames: Vec::new(),
@@ -308,6 +311,28 @@ impl<'d> RunBuilder<'d> {
     /// Adds one record in strictly increasing key order.
     pub fn add(&mut self, key: &[u8], value: Value<'_>) -> Result<(), BuildError> {
         BlockBuilder::check_limits(key, value)?;
+        if let Value::Bytes(v) = value
+            && let Some(words) = self.compressor.dictionary.and_then(|d| d.words.as_deref())
+        {
+            let mut packing = self.packing.take().unwrap_or_else(|| {
+                Box::new((
+                    Packer::default(),
+                    self.ledger.charge(Account::BuildWorkspace, 0),
+                ))
+            });
+            packing.0.pack(words, key, v);
+            packing
+                .1
+                .resize(size_of_val(&*packing) + packing.0.capacity());
+            let result = self.add_encoded(key, Value::Bytes(&packing.0.out));
+            self.packing = Some(packing);
+            return result;
+        }
+        self.add_encoded(key, value)
+    }
+
+    /// Value bytes already in the destination dictionary's representation.
+    pub(crate) fn add_encoded(&mut self, key: &[u8], value: Value<'_>) -> Result<(), BuildError> {
         let common = if self.record_count > 0 {
             let last_key = self.block.last_key();
             let common = common_prefix_len(last_key, key);
@@ -371,7 +396,7 @@ impl<'d> RunBuilder<'d> {
             self.min_key_len = key.len();
             self.charge_output();
         }
-        let payload = self.pending.add(key, value);
+        let payload = self.count_payload(key, value);
         self.payload_bytes = self.payload_bytes.saturating_add(payload);
         self.logical_len = self
             .logical_len
@@ -384,6 +409,18 @@ impl<'d> RunBuilder<'d> {
         }
         Ok(())
     }
+    fn count_payload(&mut self, key: &[u8], value: Value<'_>) -> usize {
+        if let Value::Bytes(v) = value
+            && self.word_id().is_some()
+        {
+            let payload = key.len() + words::original(v);
+            self.pending.keys += key.len();
+            self.pending.payload += payload;
+            return payload;
+        }
+        self.pending.add(key, value)
+    }
+
     /// Charges build workspace for an open block longer than the raw cap,
     /// which holds one record: the workspace estimate covers only blocks up
     /// to the raw cap. Until the block is emitted, the builder holds its
@@ -477,7 +514,23 @@ impl<'d> RunBuilder<'d> {
         } else {
             None
         };
+        if self.word_id().is_some() {
+            // Budget half the stored bytes for the block. A hit also
+            // reconstructs the selected value.
+            self.target = self.target.div_ceil(2);
+            self.raw_cap = self.raw_cap.min(raw_block_cap(self.target));
+            self.block_target = self.raw_cap;
+            self.columns = Columns::After(usize::MAX);
+        }
     }
+
+    pub(crate) fn word_id(&self) -> Option<u64> {
+        self.compressor
+            .dictionary
+            .filter(|d| d.words.is_some())
+            .map(|d| d.id)
+    }
+
     pub(crate) fn dictionary_id(&self) -> Option<u64> {
         self.compressor.dictionary.map(|d| d.id)
     }
@@ -551,6 +604,9 @@ impl<'d> RunBuilder<'d> {
             offset,
         );
         self.settled.push((1, payload));
+        if self.word_id().is_some() {
+            self.column_expansion += payload.saturating_sub(frame.decoded_len) as u64;
+        }
         self.record_count += 1;
         self.block.set_last_key(key);
         self.largest_block = self.largest_block.max(frame.decoded_len);
@@ -672,7 +728,7 @@ impl<'d> RunBuilder<'d> {
             self.block
                 .append_projected(record.key, record.value, p)
                 .expect("one record fits");
-            self.pending.add(record.key, record.value);
+            self.count_payload(record.key, record.value);
         }
     }
 
@@ -803,6 +859,9 @@ impl<'d> RunBuilder<'d> {
             } else {
                 (u32::try_from(rows).expect("bounded block"), pending.payload)
             };
+            if self.word_id().is_some() {
+                self.column_expansion += pending.payload.saturating_sub(frame.decoded) as u64;
+            }
             self.write_frame(frame, settled);
         } else {
             self.recut();

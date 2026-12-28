@@ -17,6 +17,7 @@ pub struct ReadWorkspace {
     pub(super) decoder: Decoder,
     pub(super) position: BlockPosition,
     pub(super) gathered: ValueBuffer,
+    pub(super) expanded: Vec<u8>,
     pub(super) prefix: Vec<u8>,
     /// The key a cursor's range ends at, and whether that key is included.
     pub(super) end: Vec<u8>,
@@ -41,6 +42,7 @@ impl ReadWorkspace {
         self.scratch.capacity()
             + self.position.retained_bytes()
             + self.gathered.capacity()
+            + self.expanded.capacity()
             + self.prefix.capacity()
             + self.end.capacity()
     }
@@ -132,6 +134,9 @@ impl ReadWorkspace {
 
     /// Releases a decoding buffer larger than `bytes`.
     pub(crate) fn trim(&mut self, bytes: usize) {
+        if self.expanded.capacity() > bytes {
+            self.expanded = Vec::new();
+        }
         if self.scratch.capacity() > bytes {
             self.scratch = Vec::new();
         }

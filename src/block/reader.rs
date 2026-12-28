@@ -297,7 +297,7 @@ impl<'a> BlockView<'a> {
         } else {
             None
         };
-        if common_tag.is_some_and(|tag| tag > MAX_VALUE_LEN as u64 + 1) {
+        if common_tag.is_some_and(|tag| tag > MAX_VALUE_LEN as u64 + 2) {
             return Err(corrupt(HEADER_LEN, Corruption::ValueTooLong));
         }
         // At least two key metadata bytes are required for every record.
@@ -521,7 +521,7 @@ impl<'a> BlockView<'a> {
         if shared > MAX_KEY_LEN as u64 || suffix_len > MAX_KEY_LEN as u64 {
             return Err(err(Corruption::KeyTooLong));
         }
-        if tag > MAX_VALUE_LEN as u64 + 1 {
+        if tag > MAX_VALUE_LEN as u64 + 2 {
             return Err(err(Corruption::ValueTooLong));
         }
         let suffix = self

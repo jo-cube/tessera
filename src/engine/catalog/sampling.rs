@@ -145,6 +145,7 @@ impl Picture {
                     break;
                 }
                 let block = run.sample_block(ordinal - base, &mut workspace)?;
+                sample.observe(block, run.dictionary().map(Arc::as_ref))?;
                 let available = (block.len() / SAMPLE_CHUNK).max(1);
                 let chunks = slices_per_block.min(available);
                 for chunk in 0..chunks {
@@ -239,6 +240,7 @@ impl Picture {
                 if !block.is_empty() {
                     block.seal();
                     let sealed = block.sealed();
+                    sample.observe(sealed, None)?;
                     let take = sealed
                         .len()
                         .min(SAMPLE_CHUNK)

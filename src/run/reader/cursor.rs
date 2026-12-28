@@ -84,6 +84,7 @@ pub struct RunCursor<'a> {
     /// first, because its values are probably wanted: the last block gave up
     /// one, or the reader said so.
     expects_values: bool,
+    expanded: bool,
 }
 
 /// The block a cursor is walking.
@@ -343,6 +344,18 @@ impl<'a> RunCursor<'a> {
     /// gathered or its shared suffix copied, even in a fully decoded block.
     /// Must precede [`head_record`](Self::head_record).
     pub(in crate::run) fn load_value(&mut self) -> Result<(), CorruptRun> {
+        self.load_for(None)
+    }
+
+    pub(in crate::run) fn word_id(&self) -> Option<u64> {
+        self.view
+            .dictionary
+            .filter(|d| d.words.is_some())
+            .map(|d| d.id)
+    }
+
+    pub(in crate::run) fn load_for(&mut self, target: Option<u64>) -> Result<(), CorruptRun> {
+        self.expanded = false;
         if self.head.is_none_or(|head| head.tombstone) {
             return Ok(());
         }
@@ -361,6 +374,22 @@ impl<'a> RunCursor<'a> {
                 .position
                 .fetch_value(block.view(&workspace.scratch))
                 .map_err(|error| block.frame.block_error(error))?;
+        }
+        if let Some(d) = self.view.dictionary
+            && let Some(words) = &d.words
+            && Some(d.id) != target
+        {
+            let values = block.raw_values.unwrap_or_else(|| {
+                block
+                    .layout
+                    .values(loaded_bytes(&workspace.scratch, &block.frame))
+            });
+            words.unpack(
+                workspace.position.key(),
+                workspace.position.value_bytes(values),
+                &mut workspace.expanded,
+            );
+            self.expanded = true;
         }
         Ok(())
     }
@@ -401,6 +430,8 @@ impl<'a> RunCursor<'a> {
         let workspace = &*self.workspace;
         let value = if head.tombstone {
             Value::Tombstone
+        } else if self.expanded {
+            Value::Bytes(&workspace.expanded)
         } else {
             assert!(!block.keys_only, "a value is loaded before it is read");
             let values = block.raw_values.unwrap_or_else(|| {
@@ -494,6 +525,7 @@ impl<'a> RunView<'a> {
             failure: None,
             head: None,
             expects_values: true,
+            expanded: false,
         }
     }
 }

@@ -669,3 +669,33 @@ fn a_close_win_over_plain_encoding_can_fall_short_for_a_replacement() {
     assert!(close > adoption_limit(plain, Some(plain)));
     assert!(close < adoption_limit(plain, Some(plain * 2.0)));
 }
+
+#[test]
+fn repeated_numeric_rows_earn_a_dictionary_and_keep_their_logical_size() {
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let space = engine.keyspace("rows").unwrap();
+    let mut batch = WriteBatch::new();
+    let mut bytes = 0;
+    for i in 0..2500u32 {
+        let v: String = (0..200)
+            .map(|j| {
+                format!(
+                    "{{count={},stamp={},next={}}},",
+                    i * 37 + j,
+                    1000000 + i + j * 5,
+                    i + j + 3
+                )
+            })
+            .collect();
+        batch.put(&space, &i.to_be_bytes(), v.as_bytes());
+        bytes += 4 + v.len();
+    }
+    engine.ingest_sorted(&batch).unwrap();
+    finish_training(&engine);
+    assert!(
+        context_of(&engine, &space)
+            .active()
+            .is_some_and(|d| d.words.is_some())
+    );
+    assert_eq!(engine.stats().logical_bytes, bytes);
+}

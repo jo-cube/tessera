@@ -229,6 +229,8 @@ pub(super) fn validate(
     }
     let mut workspace = ReadWorkspace::new();
     let mut walk = RecordWalk::default();
+    let mut spelling = Vec::new();
+    let mut rows = BlockPosition::new();
     let mut sizes = BlockSizes::default();
     let mut settled = Vec::with_capacity(view.table.len());
     let mut index_key = IndexKey::new();
@@ -289,7 +291,28 @@ pub(super) fn validate(
             }
         })
         .map_err(|error| frame.block_error(error))?;
-        if decoded[0] & crate::block::COLUMNS != 0 {
+        let words = dictionary.and_then(|d| d.words.as_deref());
+        // A literal escape adds one physical byte at the user limit.
+        // Only such large ordinary blocks need a second length check.
+        if words.is_some() || decoded.len() > crate::block::MAX_VALUE_LEN {
+            let invalid = || frame.error(RunCorruption::CorruptPayload);
+            let block = BlockView::open(decoded).map_err(|e| frame.block_error(e))?;
+            rows.reset();
+            let mut payload = payload_before;
+            while let Some(row) = rows.next_record(block).map_err(|e| frame.block_error(e))? {
+                payload = payload.checked_add(row.key.len()).ok_or_else(invalid)?;
+                if let Value::Bytes(v) = row.value {
+                    let size = match words {
+                        Some(w) => w.validate(row.key, v, &mut spelling).ok_or_else(invalid)?,
+                        None if v.len() <= crate::block::MAX_VALUE_LEN => v.len(),
+                        None => return Err(invalid()),
+                    };
+                    payload = payload.checked_add(size).ok_or_else(invalid)?;
+                }
+            }
+            walk.payload_bytes = payload;
+        }
+        if words.is_some() || decoded[0] & crate::block::COLUMNS != 0 {
             let payload = walk.payload_bytes.saturating_sub(payload_before);
             sizes.column_expansion += payload.saturating_sub(decoded.len()) as u64;
         }

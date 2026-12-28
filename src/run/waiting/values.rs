@@ -198,7 +198,7 @@ impl<'d> Flush<'d> {
         let encoding = encoding.into();
         let mut encoder = Compressor::new(encoding);
         if encoding.codec == Codec::Zstd {
-            encoder.dictionary = dictionary;
+            encoder.dictionary = dictionary.filter(|d| d.words.is_none());
         }
         encoder.begin_waiting(TARGET);
         Self {

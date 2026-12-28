@@ -81,6 +81,7 @@ impl DictionaryContext {
 pub(crate) struct SharedDictionary {
     pub(crate) id: u64,
     pub(crate) bytes: Box<[u8]>,
+    pub(crate) words: Option<Box<super::words::Words>>,
     pub(super) cdict: CDict<'static>,
     pub(super) waiting: Option<CDict<'static>>,
     pub(super) ddict: DDict<'static>,
@@ -109,11 +110,21 @@ impl SharedDictionary {
         Some(Arc::new(Self {
             id,
             bytes: bytes.into_boxed_slice(),
+            words: None,
             cdict,
             waiting,
             ddict,
             charge: ledger.charge(Account::Dictionaries, charged),
         }))
+    }
+
+    /// Only a newly trained or freshly recovered dictionary is mutable.
+    pub(crate) fn with_words(mut self: Arc<Self>, words: super::words::Words) -> Arc<Self> {
+        let d = Arc::get_mut(&mut self).expect("unpublished dictionary");
+        d.charge
+            .resize(d.memory() + size_of_val(&words) + words.memory());
+        d.words = Some(Box::new(words));
+        self
     }
 
     pub(crate) fn train(

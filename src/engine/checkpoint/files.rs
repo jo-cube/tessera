@@ -206,7 +206,7 @@ pub(super) fn split_filters(file: &[u8], run_len: usize) -> (&[u8], u64, usize) 
 /// The length of a dictionary's file beyond the dictionary.
 pub(super) const DICTIONARY_OVERHEAD: usize = 24;
 
-const DICTIONARY_MAGIC: &[u8; 8] = b"TSRDICT1";
+const DICTIONARY_MAGIC: &[u8; 8] = b"TSRDICT2";
 
 /// A file that ends with the CRC-32 of the bytes before has this CRC-32
 /// itself, whatever it holds.
@@ -215,13 +215,15 @@ const SEALED: u32 = 0x2144_df1c;
 /// The length and checksum of `dictionary`'s file.
 pub(super) fn dictionary_stamp(dictionary: &SharedDictionary) -> Stamp {
     (
-        (dictionary.bytes.len() + DICTIONARY_OVERHEAD) as u64,
+        (dictionary.bytes.len()
+            + dictionary.words.as_ref().map_or(0, |w| w.bytes.len())
+            + DICTIONARY_OVERHEAD) as u64,
         SEALED,
     )
 }
 
 /// `dictionary`'s file: the magic number, its ID `u64`, its length `u32`, the
-/// dictionary and a CRC-32 of all that.
+/// dictionary, optional word spellings and a CRC-32 of all that.
 pub(super) fn dictionary_file(dictionary: &SharedDictionary) -> Vec<u8> {
     let len = dictionary.bytes.len();
     let mut out = Encoder(Vec::with_capacity(len + DICTIONARY_OVERHEAD));
@@ -229,6 +231,9 @@ pub(super) fn dictionary_file(dictionary: &SharedDictionary) -> Vec<u8> {
     out.word(dictionary.id);
     out.int(len as u32);
     out.0.extend_from_slice(&dictionary.bytes);
+    if let Some(words) = &dictionary.words {
+        out.0.extend_from_slice(&words.bytes);
+    }
     out.int(crc(&[&out.0]));
     out.0
 }
@@ -243,10 +248,16 @@ pub(super) fn recover_dictionary(
     let same_id = input.word()? == id;
     let len = input.int()? as usize;
     let dictionary = input.0.split_off(..len)?;
-    if !same_id || input.0.len() != 4 {
+    let (spellings, sum) = input.0.split_last_chunk::<4>()?;
+    if !same_id || crc(&[&bytes[..bytes.len() - 4]]) != u32::from_le_bytes(*sum) {
         return None;
     }
-    SharedDictionary::new(id, dictionary.to_vec(), ledger)
+    let dict = SharedDictionary::new(id, dictionary.to_vec(), ledger)?;
+    if spellings.is_empty() {
+        Some(dict)
+    } else {
+        Some(dict.with_words(crate::run::words::Words::open(spellings)?))
+    }
 }
 
 #[cfg(test)]
@@ -266,6 +277,15 @@ mod tests {
         for id in [1, u64::MAX] {
             let dictionary =
                 SharedDictionary::new(id, trained.clone(), Arc::clone(&ledger)).unwrap();
+            let dictionary = if id == 1 {
+                dictionary
+            } else {
+                let words = crate::run::words::Words::learn(
+                    samples.iter().map(|v| (&[][..], v.as_slice())),
+                )
+                .unwrap();
+                dictionary.with_words(words)
+            };
             let bytes = dictionary_file(&dictionary);
             assert_eq!(
                 dictionary_stamp(&dictionary),
@@ -273,6 +293,8 @@ mod tests {
             );
             let read = recover_dictionary(&bytes, id, Arc::clone(&ledger)).unwrap();
             assert_eq!(read.bytes, dictionary.bytes);
+            assert_eq!(read.memory(), dictionary.memory());
+            assert_eq!(dictionary_file(&read), bytes);
             assert!(recover_dictionary(&bytes, 2, Arc::clone(&ledger)).is_none());
             for cut in 0..bytes.len() {
                 assert!(recover_dictionary(&bytes[..cut], id, Arc::clone(&ledger)).is_none());

@@ -5,7 +5,7 @@ use super::*;
 const CURRENT_MAGIC: [u8; 8] = *b"TSRCUR\0\x01";
 pub(super) const CURRENT_LEN: usize = 20;
 const MANIFEST_MAGIC: [u8; 8] = *b"TSRCKPT\x01";
-pub(super) const MANIFEST_VERSION: u32 = 7;
+pub(super) const MANIFEST_VERSION: u32 = 8;
 /// The manifest flag for application metadata, which may be empty.
 const MANIFEST_METADATA: u32 = 1;
 pub(super) const MANIFEST_HEADER_LEN: usize = 88;
@@ -80,7 +80,7 @@ pub(super) struct WaitingEntry {
     pub sum: u32,
 }
 
-/// Manifest version 7. Integers are little-endian.
+/// Manifest version 8. Integers are little-endian.
 ///
 /// | Offset | Field |
 /// | --- | --- |
@@ -431,6 +431,9 @@ impl Manifest {
                 });
             }
             DICTIONARY => {
+                if len > (2 * crate::run::MAX_DICTIONARY + DICTIONARY_OVERHEAD) as u64 {
+                    return None;
+                }
                 let space = input.int()?;
                 let at = self.keyspaces.binary_search_by_key(&space, |s| s.id).ok()?;
                 self.keyspaces[at].dictionaries.push(DictionaryEntry {
