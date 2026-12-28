@@ -363,7 +363,9 @@ each and the lengths of the selected keys. Rendering adds one unit per
 value length, word and digit pair, with extra units for the kind and
 length of an inline spelling. These counts approximate read work without
 timing it. The lower score wins. Replacing an existing dictionary
-requires a margin of 2%.
+requires a margin of 2% unless a new word list discards old codes.
+In that case every value must be packed again, so the new list must
+lower the score by at least a quarter.
 
 Each value stands alone. A word supplies the text before a number and
 its spelling rule, or the remaining text. An unknown word travels inline.

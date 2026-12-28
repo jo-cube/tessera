@@ -20,6 +20,8 @@ const TRAINER_WORKSPACE: usize = 16 << 20;
 const CANDIDATE_ROOM: usize = 4 << 20;
 /// Allow for error on each side of a comparison before rewriting a keyspace.
 const ADOPTION_GAIN: f64 = 0.02;
+/// A clear change in compression or in the score for repacking every value.
+const CLEAR_CHANGE: f64 = 0.25;
 /// Reserve a tenth of sampled chunks for comparison, never for training.
 const HELD_OUT_EVERY: usize = 10;
 
@@ -373,7 +375,8 @@ impl Core {
         let (incumbent, compare) = {
             let state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
             // Use the same relative change as the growth check at a pause.
-            let compare = arrived >= state.compare_at || fraction > state.stored_fraction * 1.25;
+            let compare = arrived >= state.compare_at
+                || fraction > state.stored_fraction * (1.0 + CLEAR_CHANGE);
             (state.active.clone(), compare)
         };
         let words = incumbent.as_ref().is_some_and(|d| d.words.is_some());
@@ -548,6 +551,16 @@ impl Core {
     }
 }
 
+fn replace_dictionary(old: Option<&Words>, new: Option<&Words>, best: f64, price: f64) -> bool {
+    if let (Some(old), Some(new)) = (old, new)
+        && !new.bytes.starts_with(&old.bytes)
+    {
+        // Losing the old codes means unpacking and repacking every value.
+        return price <= best * (1.0 - CLEAR_CHANGE);
+    }
+    price < best * (1.0 - ADOPTION_GAIN)
+}
+
 struct Trial {
     space: f64,
     one: f64,
@@ -598,14 +611,15 @@ impl Examples {
                 choice = Some(d.clone());
             }
         }
-        // Require a margin to displace an existing dictionary.
-        if current.is_some() {
-            best *= 1.0 - ADOPTION_GAIN;
-        }
-        if let Some(d) = candidate
-            && self.trial(core, total, Some(&d)).price(&base) < best
-        {
-            return Some(d);
+        if let Some(d) = candidate {
+            let price = self.trial(core, total, Some(&d)).price(&base);
+            let adopt = match current {
+                None => price < best,
+                Some(c) => replace_dictionary(c.words.as_deref(), d.words.as_deref(), best, price),
+            };
+            if adopt {
+                return Some(d);
+            }
         }
         choice
     }

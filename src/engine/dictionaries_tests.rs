@@ -707,6 +707,22 @@ fn a_close_win_over_plain_encoding_can_fall_short_for_a_replacement() {
     assert!(close < adoption_limit(plain, Some(plain * 2.0)));
 }
 
+#[test]
+fn replacing_word_codes_requires_a_quarter_better_score() {
+    let rows = |v| std::iter::repeat_n((&[][..], v), 2);
+    let old = Words::learn(rows(b"count".as_slice())).unwrap();
+    let fresh = Words::learn(rows(b"stamp")).unwrap();
+    let extended = Words::grow(Some(&old), rows(b"stamp")).unwrap();
+    let take = |new, price| replace_dictionary(Some(&old), Some(new), 100.0, price);
+    assert!(!take(&fresh, 95.0));
+    assert!(!take(&fresh, 75.1));
+    assert!(take(&fresh, 75.0));
+    assert!(take(&fresh, 67.0));
+    assert!(take(&extended, 95.0));
+    assert!(!take(&extended, 98.0));
+    assert!(replace_dictionary(None, Some(&fresh), 100.0, 95.0));
+}
+
 fn numeric_rows(space: &Keyspace, label_len: usize) -> (WriteBatch, usize) {
     let mut batch = WriteBatch::new();
     let mut bytes = 0;
