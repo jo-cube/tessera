@@ -133,6 +133,7 @@ impl Core {
         context: Arc<DictionaryContext>,
         live: Arc<AtomicBool>,
         still: bool,
+        reserved_by_others: usize,
     ) -> Option<Training> {
         if self.encoding.codec != crate::run::Codec::Zstd || !live.load(Ordering::Acquire) {
             return None;
@@ -146,6 +147,7 @@ impl Core {
                 // runs. Use spare writer room before the store fills.
                 usable
                     .saturating_sub(self.chunks.ledger().totals().used())
+                    .saturating_sub(reserved_by_others)
                     .saturating_sub((limit / 8).min(64 << 20))
             },
         );

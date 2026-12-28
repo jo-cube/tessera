@@ -406,7 +406,9 @@ from charges. A slot allows two target pieces, a chunk, scratch and a
 gather cache. The piece target is `min(L / 48, 64 MiB)` and the cache
 budget is `min(L / 32, 40 MiB)`. Subtract current charges and active
 reservations from `L - R`. If another full slot will not fit, wait for
-running work. A lone worker can trim its cache and drain frozen tables
+running work. Dictionary training sizes its sample and allows for two
+prepared candidates after setting aside other workers' slots. A lone
+worker can trim its cache and drain frozen tables
 before parking rewrites. A large record or uneven interval can overshoot
 the estimate.
 

@@ -1374,6 +1374,79 @@ fn a_sleeping_worker_keeps_the_time_for_a_busy_one() {
 }
 
 #[test]
+fn dictionary_training_leaves_room_for_claimed_flush_slices() {
+    use crate::test_support::{HANG_GUARD, wait_until};
+    use std::sync::mpsc;
+
+    let limit = 64 << 20;
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(limit),
+        memtable_size: 1 << 20,
+        background_threads: 4,
+        ..Options::default()
+    })
+    .unwrap();
+    let core = &engine.core;
+    let pool = &core.waves;
+    pool.freeze_time();
+    let budget = pool.budget.unwrap();
+    let ledger = core.chunks.ledger();
+    let data = engine.ks();
+    let mut batch = WriteBatch::new();
+    let mut rng = crate::test_support::Rng(77);
+    for i in 0..2048u32 {
+        let bytes: Vec<_> = (0..1024).map(|_| rng.next() as u8).collect();
+        batch.put(&data, &i.to_be_bytes(), &bytes);
+    }
+    engine.ingest_sorted(&batch).unwrap();
+    pool.settle(core).unwrap();
+    let context = pool.lock().spaces[&data.id()].context.clone();
+    assert!(context.state.lock().unwrap().trained.is_some());
+
+    // Let slice zero install the cuts. Three siblings have reserved their
+    // slots but have yet to charge any output or workspace.
+    let (entered, here) = mpsc::channel();
+    let (resume, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    pool.hooks.before.set(move |piece| {
+        if piece.kind == Kind::Flush && piece.index != 0 {
+            entered.send(()).unwrap();
+            let _ = wait.lock().unwrap().recv();
+        }
+        Ok(())
+    });
+    let other = engine.keyspace("other").unwrap();
+    other.put(b"k", &vec![0; 224 << 10]).unwrap();
+    assert_eq!(core.freeze_if(|_| true), Some(true));
+    for _ in 0..3 {
+        here.recv_timeout(HANG_GUARD).unwrap();
+    }
+    wait_until(|| pool.lock().reserved == 3 * budget.slot);
+    // A minimum sample and both trials fit only if the trainer spends
+    // room already promised to the flush.
+    let left = (25 << 20) + limit / 8;
+    assert!(left >= 4 * budget.slot);
+    assert!(left - 3 * budget.slot < 16 << 20);
+    let pin = ledger.charge(Account::Retained, budget.usable - ledger.used() - left);
+    context.state.lock().unwrap().trained = None;
+    pool.lock().train_check.insert(data.id());
+    pool.work.notify_one();
+    wait_until(|| {
+        let s = pool.lock();
+        s.train_check.is_empty() && !s.training
+    });
+    let skipped = context.state.lock().unwrap().trained.is_none();
+    drop(pin);
+    drop(resume);
+    pool.settle(core).unwrap();
+    assert!(skipped);
+    data.put(b"tail", b"new").unwrap();
+    engine.flush().unwrap();
+    pool.settle(core).unwrap();
+    assert!(context.state.lock().unwrap().trained.is_some());
+}
+
+#[test]
 fn parked_workers_still_keep_the_time() {
     use crate::test_support::wait_until;
     let e = limited_engine(32 << 20);

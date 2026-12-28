@@ -1106,11 +1106,15 @@ impl Pool {
         let job = {
             let s = self.lock();
             s.spaces.get(&id).and_then(|space| {
+                // The trainer already holds one dispatch slot. Keep the
+                // others available even before their builds start charging.
+                let others = self.budget.map_or(0, |b| s.reserved - b.slot);
                 core.claim_training(
                     space.catalog.pin(),
                     space.context.clone(),
                     space.live.clone(),
                     space.silence.is_none(),
+                    others,
                 )
             })
         };
