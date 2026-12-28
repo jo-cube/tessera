@@ -362,10 +362,11 @@ median across starting rows, counting the stored frames touched once
 each and the lengths of the selected keys. Rendering adds one unit per
 value length, word and digit pair, with extra units for the kind and
 length of an inline spelling. These counts approximate read work without
-timing it. A new word list must beat the best remaining choice by 2%
-if that choice uses a dictionary. If keeping the old list is still
-best and the new list discards its codes, the required gain rises to
-a quarter because every value must be packed again.
+timing it. The lower score wins on first adoption or against plain
+encoding. Otherwise a new word list must beat the best remaining
+dictionary by 2%. If keeping the old list is still best and the new
+list discards its codes, the required gain rises to a quarter because
+every value must be packed again.
 
 Each value stands alone. A word supplies the text before a number and
 its spelling rule, or the remaining text. An unknown word travels inline.
