@@ -34,6 +34,7 @@ pub(super) struct Sample {
     // Complete ordinary blocks need no second copy during training.
     deferred: Vec<usize>,
     deferred_bytes: usize,
+    waiting_saving: f64,
 }
 
 // Offsets into one contiguous sample, bounded by MAX_SAMPLE.
@@ -62,6 +63,10 @@ struct Examples {
 }
 
 impl Sample {
+    pub(super) fn waiting_columns(&mut self, stored: usize, raw: usize) {
+        self.waiting_saving = 1.0 - stored as f64 / raw as f64;
+    }
+
     pub(super) fn observe(
         &mut self,
         block: &[u8],
@@ -390,6 +395,7 @@ impl Core {
             mut examples,
             deferred,
             deferred_bytes,
+            waiting_saving,
             bytes,
         } = sample;
         if superseded() || train.is_empty() || held.is_empty() || !live.load(Ordering::Acquire) {
@@ -476,7 +482,22 @@ impl Core {
         if active.is_none() && current.is_some_and(|old| !better(none, old)) {
             active = incumbent.clone();
         }
-        active = examples.choose(self, holding.input(), target, active, incumbent.as_ref());
+        // Compare the pilot against what ordinary columns already
+        // achieve before compression, including waiting rows.
+        let ordinary = if incumbent.as_ref().is_some_and(|d| d.words.is_some()) {
+            1.0
+        } else {
+            (holding.raw() as f64 - holding.waiting as f64 * waiting_saving)
+                / holding.input() as f64
+        };
+        active = examples.choose(
+            self,
+            holding.input(),
+            target,
+            active,
+            incumbent.as_ref(),
+            ordinary,
+        );
         let _catalog = self.write_shared();
         if superseded() || !live.load(Ordering::Acquire) {
             return Ok(false);
@@ -525,6 +546,7 @@ impl Examples {
         target: usize,
         plain: Option<Arc<SharedDictionary>>,
         current: Option<&Arc<SharedDictionary>>,
+        ordinary: f64,
     ) -> Option<Arc<SharedDictionary>> {
         let old = current.filter(|d| d.words.is_some());
         if self.held.is_empty() || self.train.is_empty() {
@@ -533,7 +555,8 @@ impl Examples {
         let data = &self.data;
         self.held.sort_unstable_by_key(|r| r.row(data).0);
         self.held.dedup_by_key(|r| r.row(data).0);
-        let candidate = self.candidate(core, target, old.and_then(|d| d.words.as_deref()));
+        let candidate =
+            self.candidate(core, target, old.and_then(|d| d.words.as_deref()), ordinary);
         if candidate.is_none() && old.is_none() {
             return plain;
         }
@@ -547,8 +570,12 @@ impl Examples {
                 choice = Some(d.clone());
             }
         }
+        // Require a margin to displace an existing dictionary.
+        if current.is_some() {
+            best *= 1.0 - ADOPTION_GAIN;
+        }
         if let Some(d) = candidate
-            && self.trial(core, total, Some(&d)).price(&base) < best * (1.0 - ADOPTION_GAIN)
+            && self.trial(core, total, Some(&d)).price(&base) < best
         {
             return Some(d);
         }
@@ -604,6 +631,7 @@ impl Examples {
         core: &Core,
         target: usize,
         base: Option<&Words>,
+        ordinary: f64,
     ) -> Option<Arc<SharedDictionary>> {
         let rows = || self.train.iter().map(|r| r.row(&self.data));
         let mut packer = Packer::default();
@@ -613,10 +641,19 @@ impl Examples {
             budget = budget.saturating_sub(k.len() + v.len() + size_of::<Example>());
             left != 0
         }))?;
-        if !self.held.iter().any(|r| {
+        let mut bytes = 0;
+        let mut packed = 0;
+        for r in &self.held {
             let (k, v) = r.row(&self.data);
-            packer.pack(&pilot, k, v).len() < v.len()
-        }) {
+            bytes += k.len() + v.len();
+            packed += k.len() + packer.pack(&pilot, k, v).len();
+            // A single row can show that packing is possible. Compare
+            // aggregate savings when there are columns to displace.
+            if ordinary == 1.0 && packed < bytes {
+                break;
+            }
+        }
+        if packed as f64 >= bytes as f64 * ordinary {
             return None;
         }
         let words = Words::grow(base, rows())?;

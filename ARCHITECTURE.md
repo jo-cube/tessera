@@ -332,11 +332,16 @@ The worker also samples whole records within the same byte budget,
 including space for their keys and offsets. Complete ordinary blocks
 can supply these records after FastCover releases its workspace. For
 partial blocks and word dictionaries the worker collects examples while
-sampling. A small pilot must shrink a held-out value before the worker
-learns a [word table](src/run/words.rs). If packing shrinks the training
-values in total, it tries the same Zstandard capacity as for ordinary
-blocks. A short dictionary can prompt a second trial sized from the
-packed sample. One dictionary ID covers both tables.
+sampling. Before learning a [word table](src/run/words.rs) from the full
+sample, a pilot must shrink a held-out value. When comparing with ordinary
+columns the pilot must beat their saving across the held-out rows. The worker
+uses observed expansion in packed files and tries a contiguous column
+cut in the first waiting file, since spacing the rows can hide sharing.
+
+If packing shrinks the training values in total, the worker tries the
+same Zstandard capacity as for ordinary blocks. A short dictionary can
+prompt a second trial sized from the packed sample. One dictionary ID
+covers both tables.
 
 The worker builds runs of the held-out records with the ordinary winner
 (including column trials), the word candidate and any active word
@@ -348,8 +353,8 @@ median across starting rows, counting the stored frames touched once
 each and the lengths of the selected keys. Rendering adds one unit per
 value length, word and digit pair, with extra units for the kind and
 length of an inline spelling. These counts approximate read work without
-timing it. A change
-must improve the score by more than 2%.
+timing it. The lower score wins. Replacing an existing dictionary
+requires a margin of 2%.
 
 Each value stands alone. A word supplies the text before a number and
 its spelling rule, or the remaining text. An unknown word travels inline.

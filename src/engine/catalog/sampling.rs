@@ -201,8 +201,7 @@ impl Picture {
         if let Some((file, start, end)) = files.first()
             && let Some(mut pos) = waiting::Position::seek_with(file, start, *end, &mut key_buf)?
         {
-            fill_block(&mut pos, &mut values, &mut block, SAMPLE_CHUNK)?;
-            key_buf = pos.take_key();
+            let (_, more) = fill_block(&mut pos, &mut values, &mut block, SAMPLE_CHUNK)?;
             if !block.is_empty() {
                 let count = block.len();
                 block.seal();
@@ -214,6 +213,40 @@ impl Picture {
                 rec_per_block = ((count * block_target) / raw_len.max(1)).max(1);
                 block.clear_sealed();
             }
+            // A spaced sample can separate every pair that would
+            // share a column. Try one contiguous cut beside calibration.
+            if more {
+                let mut probe = crate::block::BlockBuilder::new();
+                for _ in 0..crate::block::BlockBuilder::COLUMN_ROWS {
+                    let (key, deleted) = pos.head();
+                    if deleted {
+                        if !pos.advance()? {
+                            break;
+                        }
+                        continue;
+                    }
+                    if pos.weight() > SAMPLE_CHUNK as u64 {
+                        break;
+                    }
+                    let value = values.load(&pos)?;
+                    if !crate::block::BlockBuilder::column_row(key, value)
+                        || probe.len() == 1 && !probe.try_columns(value, false)
+                        || probe.append(key, value).is_err()
+                        || !pos.advance()?
+                    {
+                        break;
+                    }
+                }
+                let raw = probe.encoded_len();
+                if probe.seal_columns(
+                    &mut Vec::new(),
+                    crate::run::raw_block_cap(target_compressed),
+                    true,
+                ) {
+                    sample.waiting_columns(probe.sealed().len(), raw);
+                }
+            }
+            key_buf = pos.take_key();
         }
         let mut remaining_weight = files.iter().map(|(f, _, _)| f.weight).sum::<u64>().max(1);
         let mut ordinal = 0usize;
