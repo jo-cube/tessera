@@ -134,7 +134,6 @@ pub const MAX_BLOCK_SIZE: usize = 4 << 10;
 /// ratio, where it bounds each decoded block (and a settled get).
 pub const RAW_CAP_MULTIPLE: usize = 64;
 /// Raw cap of the largest stored target, for bounds that hold for every run.
-#[cfg(test)]
 pub const MAX_RAW_BLOCK_CAP: usize = RAW_CAP_MULTIPLE * MAX_BLOCK_SIZE;
 
 /// Raw block cap for a stored target, bounding decoded work independently of

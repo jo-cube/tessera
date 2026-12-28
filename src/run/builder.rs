@@ -9,8 +9,8 @@ use super::filter::{KeyHashes, PrefixHashes};
 use super::settled::SettledCounts;
 use super::storage::Packing;
 use super::{
-    CorruptRun, FOOTER_LEN, FORMAT_VERSION, MAGIC, MAX_BLOCK_SIZE, TABLE_ENTRY_LEN,
-    TARGET_BLOCK_LEN, frame, raw_block_cap,
+    CorruptRun, FOOTER_LEN, FORMAT_VERSION, MAGIC, MAX_BLOCK_SIZE, MAX_RAW_BLOCK_CAP,
+    TABLE_ENTRY_LEN, TARGET_BLOCK_LEN, frame, raw_block_cap,
     reader::{BlockSizes, Run},
 };
 use crate::block::{
@@ -60,6 +60,84 @@ impl Seen {
     }
 }
 
+/// An ordinary block may probe its first pair after a delay. A successful
+/// trial supplies the next pair's limits. Only an open trial extends the
+/// current block past ordinary cuts.
+#[derive(Clone, Copy)]
+enum Columns {
+    After(usize),
+    Next(Trial),
+    Open(Trial),
+}
+
+#[derive(Clone, Copy)]
+struct Trial {
+    rows: usize,
+    warm: bool,
+}
+
+impl Trial {
+    const FIRST: Self = Self {
+        rows: BlockBuilder::COLUMN_ROWS,
+        warm: false,
+    };
+
+    /// Aim for the stored target and at most one sample chunk decoded.
+    /// A fourfold reduction earns a relaxed test on the next block.
+    fn following(rows: usize, raw: usize, frame: &Encoded, target: usize) -> Self {
+        if frame.decoded * 4 > raw {
+            return Self {
+                rows: Self::FIRST.rows / 2,
+                warm: false,
+            };
+        }
+        let stored_limit = (rows * target + frame.stored / 2) / frame.stored;
+        Self {
+            rows: stored_limit
+                .min(rows * SAMPLE_CHUNK / frame.decoded)
+                .clamp(RESTART_INTERVAL, Self::FIRST.rows),
+            warm: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    Adaptive,
+    /// The shorter column cut during replay cannot request another retry.
+    Retry,
+    /// A forced tail gives no evidence for the next ordinary cut.
+    Tail,
+}
+
+/// A sealed candidate. Its payload stays in the builder until publication
+/// or replay. The stored price includes the frame header.
+struct Encoded {
+    layout: Layout,
+    start: usize,
+    decoded: usize,
+    stored: usize,
+}
+
+/// Only these totals are rebuilt by replay. Run totals and filters
+/// already include every input record.
+#[derive(Default)]
+struct Pending {
+    keys: usize,
+    payload: usize,
+    has_delete: bool,
+}
+
+impl Pending {
+    fn add(&mut self, key: &[u8], value: Value<'_>) -> usize {
+        let payload = super::payload_len(key, value);
+        self.keys += key.len();
+        self.payload = self.payload.saturating_add(payload);
+        self.has_delete |= value == Value::Tombstone;
+        payload
+    }
+}
+
 /// Encodes sorted records with bounded single-block buffering. Rejected records
 /// leave the builder unchanged. A single oversized record is stored in its own
 /// block.
@@ -75,26 +153,21 @@ pub struct RunBuilder<'d> {
     raw_target: Option<usize>,
     /// Estimated raw length; adaptive Zstd starts at the raw cap.
     block_target: usize,
-    /// Whether the adaptive Zstd target has been calibrated on a real block.
+    /// Once set, ordinary cuts cannot trigger another calibration replay.
+    /// The ordinary history can still be empty after extended prefixes.
     calibrated: bool,
     /// Source-size hint last passed to the compressor (0 before init).
     hint_len: usize,
     compressor: Compressor<'d>,
     /// The open block, sealed one block at a time into its scratch buffer.
     block: BlockBuilder,
-    /// A promising pair can extend a block past its ordinary cut.
-    columns: bool,
-    warm: bool,
-    column_rows: usize,
-    probe_at: usize,
+    columns: Columns,
+    pending: Pending,
     column_workspace: Option<Charge>,
-    /// The recent blocks that decide where the next one is cut.
+    /// Both layouts inform later ordinary cuts.
     recent: Seen,
-    /// Columns compete with ordinary frames, even during a long
-    /// sequence of cheaper column blocks.
+    /// Only ordinary frames and their initial sample price a column trial.
     ordinary: Seen,
-    /// Key bytes of the records in the open block.
-    pending_key_bytes: usize,
     frames: Vec<u8>,
     storage: Packing,
     table: Vec<u8>,
@@ -115,10 +188,6 @@ pub struct RunBuilder<'d> {
     /// Per indexed block, its `(records, payload_bytes)` if all have
     /// a value, otherwise `(0, 0)`.
     settled: Vec<(u32, usize)>,
-    /// Whether every record of the open block has a value.
-    open_settled: bool,
-    /// Key and value bytes of the records in the open block.
-    open_payload_bytes: usize,
     /// The ledger the pool charges, which also holds [`Self::oversized`].
     ledger: Arc<Ledger>,
     /// Build workspace charged while the open block holds one record longer
@@ -149,18 +218,15 @@ impl<'d> RunBuilder<'d> {
             hint_len: 0,
             compressor,
             block: BlockBuilder::new(),
-            columns: false,
-            warm: false,
-            column_rows: BlockBuilder::COLUMN_ROWS,
-            probe_at: if encoding.codec == Codec::Zstd {
+            columns: Columns::After(if encoding.codec == Codec::Zstd {
                 0
             } else {
                 usize::MAX
-            },
+            }),
+            pending: Pending::default(),
             column_workspace: None,
             recent: Seen::default(),
             ordinary: Seen::default(),
-            pending_key_bytes: 0,
             frames: Vec::new(),
             storage: Packing::new(pool),
             table: Vec::new(),
@@ -178,8 +244,6 @@ impl<'d> RunBuilder<'d> {
             key_hashes: KeyHashes::new(),
             prefix_hashes: None,
             settled: Vec::new(),
-            open_settled: true,
-            open_payload_bytes: 0,
             ledger: Arc::clone(pool.ledger()),
             oversized: None,
         }
@@ -259,7 +323,8 @@ impl<'d> RunBuilder<'d> {
         // Reserve index room even if the open block is re-cut into singletons.
         let buffered_records = self.block.len();
         let buffered_keys = self
-            .pending_key_bytes
+            .pending
+            .keys
             .saturating_add(buffered_records.saturating_mul(2));
         if !index_has_room(
             self.table.len() / TABLE_ENTRY_LEN + buffered_records,
@@ -286,29 +351,19 @@ impl<'d> RunBuilder<'d> {
         ) {
             return Err(BuildError::RunFull);
         }
-        if self.record_count >= self.probe_at && self.block.len() == 1 && self.raw_target.is_none()
-        {
-            self.columns =
-                BlockBuilder::column_row(key, value) && self.block.try_columns(value, self.warm);
-            if self.columns {
-                // Reserve for a larger open block, its possible re-cut,
-                // the field slices and the temporary encoded columns.
-                self.column_workspace
-                    .get_or_insert_with(|| self.ledger.charge(Account::BuildWorkspace, 2 << 20));
-            } else {
-                self.cool_columns();
-            }
+        if self.block.len() == 1 && self.raw_target.is_none() {
+            self.probe_pair(key, value);
         }
         let mut projection = self.block.project_with_common(key, value, common);
         while !self.block.is_empty() && self.cuts_before(key, value, projection.after) {
-            self.emit_open_block(true);
+            self.emit_open_block(Cut::Adaptive);
             projection = self.block.project_with_common(key, value, common);
         }
         if self.block.is_empty() {
             self.shorten_index(key);
         }
         self.block.append_projected(key, value, projection)?;
-        if !self.columns {
+        if !matches!(self.columns, Columns::Open(_)) {
             self.charge_oversized();
         }
         if self.record_count == 0 {
@@ -316,15 +371,12 @@ impl<'d> RunBuilder<'d> {
             self.min_key_len = key.len();
             self.charge_output();
         }
-        let payload = super::payload_len(key, value);
+        let payload = self.pending.add(key, value);
         self.payload_bytes = self.payload_bytes.saturating_add(payload);
-        self.open_payload_bytes = self.open_payload_bytes.saturating_add(payload);
         self.logical_len = self
             .logical_len
             .saturating_add(payload.saturating_add(super::RECORD_INPUT_OVERHEAD));
         self.reclaimable |= value == Value::Tombstone;
-        self.open_settled &= value != Value::Tombstone;
-        self.pending_key_bytes += key.len();
         self.record_count += 1;
         self.key_hashes.add(key);
         if let Some(prefixes) = &mut self.prefix_hashes {
@@ -346,28 +398,42 @@ impl<'d> RunBuilder<'d> {
             );
         }
     }
-    /// After a good block, let the next ordinary cut try a fresh
-    /// pair. Otherwise spread failed probes over many blocks.
-    fn cool_columns(&mut self) {
-        if !self.warm {
-            // Double the distance from the start of the run, including
-            // the records just tried, up to a gap of 64 full blocks.
-            let skip = if self.column_expansion == 0 {
-                self.record_count.min(64 * BlockBuilder::COLUMN_ROWS)
-            } else {
-                RESTART_INTERVAL
-            };
-            self.probe_at = self.record_count.saturating_add(skip);
+    fn probe_pair(&mut self, key: &[u8], value: Value<'_>) {
+        let trial = match self.columns {
+            Columns::After(at) if self.record_count < at => return,
+            Columns::After(_) => Trial::FIRST,
+            // A shorter replay can leave a single row in an open trial.
+            Columns::Next(trial) | Columns::Open(trial) => trial,
+        };
+        if BlockBuilder::column_row(key, value) && self.block.try_columns(value, trial.warm) {
+            self.columns = Columns::Open(trial);
+            // Covers the extended block, replay, field slices and program.
+            self.column_workspace
+                .get_or_insert_with(|| self.ledger.charge(Account::BuildWorkspace, 2 << 20));
+        } else {
+            self.cool_columns(trial.warm);
         }
-        self.warm = false;
-        self.column_rows = BlockBuilder::COLUMN_ROWS;
+    }
+
+    /// After losing a warm stretch, try a cold pair immediately. Otherwise
+    /// double the distance from the start, up to 64 full blocks. Once
+    /// columns have paid here, wait only one restart span.
+    fn cool_columns(&mut self, warm: bool) {
+        let skip = if warm {
+            0
+        } else if self.column_expansion == 0 {
+            self.record_count.min(64 * BlockBuilder::COLUMN_ROWS)
+        } else {
+            RESTART_INTERVAL
+        };
+        self.columns = Columns::After(self.record_count.saturating_add(skip));
     }
 
     /// Whether the open block ends before this record.
     fn cuts_before(&self, key: &[u8], value: Value<'_>, projected: usize) -> bool {
-        if self.columns {
-            return self.block.len() >= self.column_rows
-                || projected > 256 << 10
+        if let Columns::Open(trial) = self.columns {
+            return self.block.len() >= trial.rows
+                || projected > MAX_RAW_BLOCK_CAP
                 || !BlockBuilder::column_row(key, value);
         }
         let target = self.block_target;
@@ -447,10 +513,12 @@ impl<'d> RunBuilder<'d> {
         // Repeated copies can interrupt every block before it reaches the
         // initial raw cap. Calibrate and re-cut the first substantial prefix.
         // Short tails compress poorly and must not shrink an established target.
-        if self.columns || (!self.calibrated && self.block.encoded_len() >= self.target) {
+        if matches!(self.columns, Columns::Open(_))
+            || (!self.calibrated && self.block.encoded_len() >= self.target)
+        {
             self.flush_open_block();
         } else {
-            self.emit_open_block(false);
+            self.emit_open_block(Cut::Tail);
         }
         let stored = self
             .storage
@@ -590,11 +658,11 @@ impl<'d> RunBuilder<'d> {
         while let Some(record) = cursor.next_record(view).expect("built record") {
             let mut p = self.block.project(record.key, record.value);
             while !self.block.is_empty() && self.cuts_before(record.key, record.value, p.after) {
-                // A shorter column cut gets one try. On failure the
-                // replay continues through ordinary cuts.
-                let retry = self.columns;
-                self.emit_open_block(!retry);
-                self.columns = retry && self.warm;
+                let cut = match self.columns {
+                    Columns::Open(_) => Cut::Retry,
+                    _ => Cut::Adaptive,
+                };
+                self.emit_open_block(cut);
                 p = self.block.project(record.key, record.value);
             }
             if !first_record && self.block.is_empty() {
@@ -604,11 +672,7 @@ impl<'d> RunBuilder<'d> {
             self.block
                 .append_projected(record.key, record.value, p)
                 .expect("one record fits");
-            self.pending_key_bytes += record.key.len();
-            self.open_payload_bytes = self
-                .open_payload_bytes
-                .saturating_add(super::payload_len(record.key, record.value));
-            self.open_settled &= record.value != Value::Tombstone;
+            self.pending.add(record.key, record.value);
         }
     }
 
@@ -648,10 +712,14 @@ impl<'d> RunBuilder<'d> {
     /// A calibration cut may leave a partial block. Flush that too
     /// before a copied frame or the end of a run.
     fn flush_open_block(&mut self) {
-        self.emit_open_block(true);
+        self.emit_open_block(Cut::Adaptive);
         // Rejection can still leave the first ordinary block to calibrate.
         while !self.block.is_empty() {
-            self.emit_open_block(!self.calibrated);
+            self.emit_open_block(if self.calibrated {
+                Cut::Tail
+            } else {
+                Cut::Adaptive
+            });
         }
     }
 
@@ -711,153 +779,175 @@ impl<'d> RunBuilder<'d> {
         true
     }
 
-    /// A forced short tail and a singleton before calibration tell
-    /// us nothing about the next cut.
-    fn emit_open_block(&mut self, adapt: bool) {
-        if self.block.is_empty() {
+    /// Decide a whole block before publishing any of its bytes. A rejected
+    /// candidate is itself the replay source. Recuts are bounded: a shorter
+    /// trial can only fall back to ordinary cuts, and ordinary calibration
+    /// marks itself complete before it can recut.
+    fn emit_open_block(&mut self, cut: Cut) {
+        let rows = self.block.len();
+        if rows == 0 {
             return;
         }
-        let column_rows = if std::mem::take(&mut self.columns) {
-            self.block.len()
-        } else {
-            0
+        let pending = std::mem::take(&mut self.pending);
+        let raw = self.block.encoded_len();
+        let frame = match self.columns {
+            Columns::Open(trial) => {
+                debug_assert!(!pending.has_delete);
+                self.column_frame(cut, trial, rows, raw, pending.payload)
+            }
+            _ => self.ordinary_frame(cut, raw),
         };
-        let settled = if self.open_settled {
-            (
-                u32::try_from(self.block.len()).expect("bounded block"),
-                self.open_payload_bytes,
-            )
+        if let Some(frame) = frame {
+            let settled = if pending.has_delete {
+                (0, 0)
+            } else {
+                (u32::try_from(rows).expect("bounded block"), pending.payload)
+            };
+            self.write_frame(frame, settled);
         } else {
-            (0, 0)
-        };
-        self.open_settled = true;
-        self.open_payload_bytes = 0;
-        self.pending_key_bytes = 0;
-        let projected = self.block.encoded_len();
-        let codec = self.compressor.codec();
-        let adapt_ordinary = adapt && column_rows == 0;
-        let calibrate = adapt_ordinary && !self.calibrated && self.block.len() > 1;
-        let (layout, start) = if codec == Codec::Zstd {
-            if self.hint_len == 0 || calibrate {
-                self.compressor.begin_segment(self.block_target);
-                self.hint_len = self.block_target;
-            } else if self.block_target > self.hint_len.saturating_mul(2)
-                || self.block_target.saturating_mul(2) < self.hint_len
-            {
-                self.compressor.set_hint(self.block_target);
-                self.hint_len = self.block_target;
-            }
-            // Require a sixteenfold saving including keys on entry. An
-            // oversized trial can establish sharing before the first
-            // column frame is written.
-            let cap = if self.column_expansion == 0 && !self.warm {
-                self.raw_cap.min(projected / 16)
-            } else {
-                self.raw_cap
-            };
-            if column_rows == 0 {
-                self.block.seal_packed(self.compressor.dictionary.is_some());
-            } else if !self.block.seal_columns(&mut self.frames, cap, self.warm) {
-                // No other record has been accepted. Replay through the
-                // ordinary cuts exactly as for first-block calibration.
-                self.cool_columns();
-                self.block.seal();
-                self.recut();
-                return;
-            }
-            self.compressor.encode_zstd(
-                self.block.sealed(),
-                self.block.sealed_keys_len(),
-                &mut self.frames,
-            )
-        } else {
-            self.block.seal();
-            (Layout::default(), 0)
-        };
-        let len = self.block.sealed().len();
-        let frame_len = frame::HEADER_LEN
-            + if codec == Codec::Zstd {
-                self.frames.len() - start
-            } else {
-                len
-            };
-        if column_rows != 0 {
-            // Limit both work per hit and stored bytes. One hit inflates
-            // at most one frame and searches at most eight restart spans.
-            let stored_limit = (column_rows * self.target + frame_len / 2) / frame_len;
-            self.warm = len * 4 <= projected;
-            self.column_rows = if self.warm {
-                stored_limit
-                    .min(column_rows * SAMPLE_CHUNK / len)
-                    .clamp(RESTART_INTERVAL, BlockBuilder::COLUMN_ROWS)
-            } else {
-                BlockBuilder::COLUMN_ROWS / 2
-            };
-            // Once the estimate calls for halving the block, make
-            // one shorter cut now instead of writing the large frame.
-            if frame_len > 2 * self.target {
-                if adapt && self.warm && self.column_rows < column_rows {
-                    self.columns = true;
-                } else {
-                    self.warm = false;
-                    self.cool_columns();
-                }
-                self.recut();
-                return;
-            }
-            if !self.columns_pay(projected, frame_len) {
-                self.warm = false;
-                self.cool_columns();
-                self.recut();
-                return;
-            }
-            // Keep the evidence of sharing for the return to ordinary cuts.
-            self.recent.add(
-                Seen {
-                    raw: projected,
-                    stored: frame_len,
-                    records: column_rows,
-                    values: settled.1,
-                },
-                RECENT_CAPS * self.raw_cap,
-            );
-            self.column_expansion += settled.1.saturating_sub(len) as u64;
+            self.recut();
         }
+    }
+
+    /// Test the decoded saving first, then the stored size and price.
+    /// Only a trial that shares enough but overshoots the stored target
+    /// can request a shorter replay.
+    fn column_frame(
+        &mut self,
+        cut: Cut,
+        trial: Trial,
+        rows: usize,
+        raw: usize,
+        payload: usize,
+    ) -> Option<Encoded> {
+        self.prepare_compressor(false);
+        // Require a sixteenfold saving including keys on entry. An
+        // oversized trial can establish sharing before the first write.
+        let cap = if self.column_expansion == 0 && !trial.warm {
+            self.raw_cap.min(raw / 16)
+        } else {
+            self.raw_cap
+        };
+        if !self.block.seal_columns(&mut self.frames, cap, trial.warm) {
+            self.cool_columns(trial.warm);
+            self.block.seal();
+            return None;
+        }
+        let frame = self.encode();
+        let next = Trial::following(rows, raw, &frame, self.target);
+        if frame.stored > 2 * self.target {
+            if cut == Cut::Adaptive && next.warm && next.rows < rows {
+                self.columns = Columns::Open(next);
+            } else {
+                self.cool_columns(false);
+            }
+            return None;
+        }
+        if !self.columns_pay(raw, frame.stored) {
+            self.cool_columns(false);
+            return None;
+        }
+        // Continue cutting the remaining replay rows at the new estimate.
+        // Fresh input starts with an ordinary row and probes the next pair.
+        self.columns = if cut == Cut::Retry && next.warm {
+            Columns::Open(next)
+        } else {
+            Columns::Next(next)
+        };
+        self.recent.add(
+            Seen {
+                raw,
+                stored: frame.stored,
+                records: rows,
+                values: payload,
+            },
+            RECENT_CAPS * self.raw_cap,
+        );
+        self.column_expansion += payload.saturating_sub(frame.decoded) as u64;
+        Some(frame)
+    }
+
+    fn ordinary_frame(&mut self, cut: Cut, raw: usize) -> Option<Encoded> {
+        if self.compressor.codec() == Codec::None {
+            self.block.seal();
+            return Some(Encoded {
+                layout: Layout::default(),
+                start: 0,
+                decoded: raw,
+                stored: frame::HEADER_LEN + raw,
+            });
+        }
+        // A singleton cannot establish the first ordinary target.
+        let adapt = cut == Cut::Adaptive
+            && self.raw_target.is_none()
+            && (self.calibrated || self.block.len() > 1);
+        let calibrate = adapt && !self.calibrated;
+        self.prepare_compressor(calibrate);
+        self.block.seal_packed(self.compressor.dictionary.is_some());
+        let frame = self.encode();
+        if !adapt {
+            return Some(frame);
+        }
+        let seen = self.seen(raw, frame.stored);
+        let gains = self.block.sealed_gains_from_length();
         if calibrate {
             self.calibrated = true;
-            self.block_target = self.target_for(
-                self.seen(projected, frame_len),
-                self.block.sealed_gains_from_length(),
-            );
-            if self.block_target < projected {
+            self.block_target = self.target_for(seen, gains);
+            if self.block_target < raw {
                 self.compressor.set_hint(self.block_target);
                 self.hint_len = self.block_target;
-                self.recut();
-                return;
+                return None;
             }
         }
+        // An extended prefix says little about unrelated values. Feeding
+        // it back would also hide the same sharing at the next cut.
+        if seen.records == 1 || raw <= self.block_target {
+            self.ordinary.add(seen, RECENT_CAPS * self.raw_cap);
+            self.recent.add(seen, RECENT_CAPS * self.raw_cap);
+            self.block_target = self.target_for(self.recent, gains);
+        }
+        Some(frame)
+    }
+
+    fn prepare_compressor(&mut self, calibrate: bool) {
+        if self.hint_len == 0 || calibrate {
+            self.compressor.begin_segment(self.block_target);
+            self.hint_len = self.block_target;
+        } else if self.block_target > self.hint_len.saturating_mul(2)
+            || self.block_target.saturating_mul(2) < self.hint_len
+        {
+            self.compressor.set_hint(self.block_target);
+            self.hint_len = self.block_target;
+        }
+    }
+
+    fn encode(&mut self) -> Encoded {
+        let (layout, start) = self.compressor.encode_zstd(
+            self.block.sealed(),
+            self.block.sealed_keys_len(),
+            &mut self.frames,
+        );
+        Encoded {
+            layout,
+            start,
+            decoded: self.block.sealed().len(),
+            stored: frame::HEADER_LEN + self.frames.len() - start,
+        }
+    }
+
+    fn write_frame(&mut self, frame: Encoded, settled: (u32, usize)) {
+        let codec = self.compressor.codec();
+        let len = frame.decoded;
         let offset = u32::try_from(self.storage.frames_len).expect("bounded run offset");
         let stored = if codec == Codec::Zstd {
-            &self.frames[start..]
+            &self.frames[frame.start..]
         } else {
             self.block.sealed()
         };
-        let header = frame::header(codec, layout, len, stored);
+        let header = frame::header(codec, frame.layout, len, stored);
         self.storage.frame_parts(&header, stored);
         self.storage
-            .compressed(len, frame_len, codec == Codec::Zstd);
-        // A block extended past its cut says little about unrelated
-        // values. Feeding it back would also turn the next short cut
-        // into a pair, hiding the same sharing again.
-        if codec == Codec::Zstd && adapt_ordinary && self.calibrated && self.raw_target.is_none() {
-            let seen = self.seen(projected, frame_len);
-            if seen.records == 1 || projected <= self.block_target {
-                self.ordinary.add(seen, RECENT_CAPS * self.raw_cap);
-                self.recent.add(seen, RECENT_CAPS * self.raw_cap);
-                self.block_target =
-                    self.target_for(self.recent, self.block.sealed_gains_from_length());
-            }
-        }
+            .compressed(len, frame.stored, codec == Codec::Zstd);
         push_index(
             &mut self.keys,
             &mut self.table,
@@ -871,8 +961,12 @@ impl<'d> RunBuilder<'d> {
         self.raw_block_bytes += len as u64;
         self.charge_output();
         self.block.clear_sealed();
-        self.block
-            .trim_empty(2 * self.raw_cap, self.column_workspace.is_some());
+        let value_cap = if self.column_workspace.is_some() {
+            MAX_RAW_BLOCK_CAP
+        } else {
+            self.raw_cap
+        };
+        self.block.trim_empty(2 * self.raw_cap, 2 * value_cap);
         retain_scratch(&mut self.frames, 2 * self.raw_cap);
         self.oversized = None;
     }
@@ -1047,7 +1141,7 @@ mod tests {
         let raw = builder.block.encoded_len() + 250;
         let headroom = raw * 2
             + (builder.block.len() + 1) * (frame::HEADER_LEN + TABLE_ENTRY_LEN + 2 + 128)
-            + builder.pending_key_bytes
+            + builder.pending.keys
             + 100
             + 2 * MAX_KEY_LEN
             + FOOTER_LEN;
@@ -1191,12 +1285,73 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_column_trials_release_workspace_and_preserve_each_row() {
+        let mut rows = Vec::new();
+        for i in 0..132u16 {
+            let mut key = i.to_be_bytes().to_vec();
+            let id = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let value = match i {
+                16 | 128 => Some(Vec::new()),
+                129 => None,
+                130 => {
+                    key.resize(256, 0);
+                    Some(vec![1; 4097])
+                }
+                _ => Some(format!("body={};id={id:016x};", "ab".repeat(400)).into_bytes()),
+            };
+            rows.push((key, value));
+        }
+        // Exercise a short tail either side of a restart, the full trial
+        // with a singleton group, and a one-row rest before a deletion.
+        for target in [64, 512] {
+            for end in [2, 15, 16, 17, 31, 32, 127, 128, 129, 130, 131, 132] {
+                let pool = ChunkPool::new(0);
+                let build = || {
+                    let mut b = RunBuilder::in_pool(Codec::Zstd, target, &pool);
+                    for (key, value) in &rows[..end] {
+                        b.add(key, value.as_deref().map_or(Value::Tombstone, Value::Bytes))
+                            .unwrap();
+                    }
+                    assert!(pool.ledger().held(Account::BuildWorkspace) > 0);
+                    b
+                };
+                drop(build());
+                assert_eq!(pool.ledger().used(), 0);
+                let run = build().finish();
+                assert_eq!(pool.ledger().held(Account::BuildWorkspace), 0);
+                let recovered = Run::recover(run.as_bytes()).unwrap();
+                assert_eq!(run.len(), end);
+                assert_eq!(run.logical_len(), recovered.logical_len());
+                assert_eq!(run.column_expansion(), recovered.column_expansion());
+                assert_eq!(run.reclaimable(), end > 129);
+                for i in 0..run.block_count() {
+                    assert_eq!(
+                        run.view().settled_block(i),
+                        recovered.view().settled_block(i)
+                    );
+                }
+                let mut ws = crate::run::ReadWorkspace::new();
+                let mut scan = recovered.cursor(&mut ws);
+                for (key, value) in &rows[..end] {
+                    let row = scan.next_record().unwrap().unwrap();
+                    assert_eq!(row.key, key);
+                    assert_eq!(
+                        row.value,
+                        value.as_deref().map_or(Value::Tombstone, Value::Bytes)
+                    );
+                }
+                assert!(scan.next_record().unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn rejected_columns_preserve_the_ordinary_cuts() {
         for count in [3, 29, 128] {
             let pack = |probe: bool| {
                 let mut b = RunBuilder::new(Codec::Zstd);
                 if !probe {
-                    b.probe_at = usize::MAX;
+                    b.columns = Columns::After(usize::MAX);
                 }
                 for i in 0..count {
                     // The values share almost everything, but the long

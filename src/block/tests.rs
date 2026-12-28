@@ -307,7 +307,7 @@ fn blocks(seed: u64, cases: usize) {
             assert_reads_like(&short, &records, &mut reader, &mut rng);
         }
         if rng.below(4) == 0 {
-            builder.trim_empty(64, false);
+            builder.trim_empty(64, 64);
         }
     }
     let valid = std::iter::once(0)

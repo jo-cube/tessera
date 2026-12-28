@@ -175,11 +175,13 @@ For live values with repeated text, the Zstandard builder can store
 [columns](src/block/columns.rs) behind the usual prefix keys. It tries
 neighbouring values of 128 to 2,048 bytes that start with the same byte.
 Punctuation and tabs suggest field boundaries. Matching key bytes can
-supply a field anywhere in the value. The first block in this form needs
-at least 32 records and a sixteenfold reduction including keys before
-compression. After a good block, shorter or less uniform blocks can
-follow. A failed attempt goes through the ordinary cuts. The builder
-reserves extra workspace only when it extends a cut.
+supply a field anywhere in the value. The initial trial needs at least
+32 records and a sixteenfold reduction including keys before compression.
+That saving can qualify a shorter retry even before the first column
+frame is written. A fourfold reduction lets the next trial use shorter
+or less uniform groups. A failed attempt goes through the ordinary cuts.
+The builder reserves extra workspace on the first promising pair and
+keeps it for the run.
 
 A column block holds at most eight key restart spans. The builder
 estimates how many rows fit in 16 KiB decoded and in the stored target.
