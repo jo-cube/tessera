@@ -827,6 +827,32 @@ fn a_saving_over_one_third_limits_waiting_room_to_one_table() {
 }
 
 #[test]
+fn a_smaller_reservation_preserves_a_claim_and_its_savings() {
+    let table = 1024;
+    let mut p = Planner::new(Limits::new(table, 2));
+    p.add_space(0, &[64 * table]);
+    p.set_writers(0, Writers::Pressing);
+    flush_sample(&mut p, table, false, table, 1, table / 4);
+    p.seal_wave();
+    let claimed = p.claim().unwrap();
+    assert_eq!(claimed.kind, Kind::Gather);
+    assert!(p.reservation() > table);
+    flush_sample(&mut p, table, false, table, 1, table / 2);
+    assert_eq!(p.reservation(), table);
+    assert_eq!(p.flush_stop(), Some(Stop::Waiting));
+    p.give_back(claimed);
+    assert_eq!(p.claim(), Some(claimed));
+    assert!(p.finish(claimed, table, 0));
+    assert_eq!((p.waiting_cost, p.saving), (table, table / 2));
+    assert_eq!(p.flush_stop(), None);
+    let younger = p.claim().unwrap();
+    p.drop_space(0);
+    assert!(!p.finish(younger, table, 0));
+    assert_eq!((p.waiting_cost, p.saving, p.waiting_records), (0, 0, 0));
+    assert!(p.idle());
+}
+
+#[test]
 fn shrinking_the_store_never_blocks_a_wave_without_a_gather() {
     let mut p = Planner::new(Limits::new(1600, 2));
     p.add_space(0, &[]);

@@ -269,6 +269,9 @@ projected savings exceed a third of the total waiting charge. Estimates
 leave with the charge and start afresh after recovery. The open wave
 seals at the reservation. With work already sealed, twice the reservation
 across all unfinished parts stops new flushes.
+After reopening with a smaller table budget, a frozen table can push
+the open wave past the raw byte ceiling. The planner seals that wave
+so workers can gather it immediately.
 
 A fold normally takes the widest eligible suffix where newer stripes
 together weigh at least as much as the oldest. The width threshold

@@ -744,6 +744,12 @@ impl Planner {
             pieces: Pieces::new(size, self.limits.table / self.limits.slices),
             held: None,
         });
+        // A checkpoint can reopen with a smaller table budget. If the
+        // open wave alone blocks these tables, give workers a gather
+        // without waiting for writers to go quiet.
+        if self.over_raw_limit(self.wave.size) {
+            self.seal_wave();
+        }
         id
     }
 
@@ -1060,9 +1066,17 @@ impl Planner {
             .min(self.limits.reservation)
     }
 
+    fn over_raw_limit(&self, waiting: u64) -> bool {
+        waiting > 0
+            && self
+                .tables
+                .iter()
+                .fold(waiting, |n, t| n.saturating_add(t.size))
+                > self.limits.most_waiting()
+    }
+
     /// The ceiling that keeps a table from being flushed.
     fn flush_stop(&self) -> Option<Stop> {
-        let tables: u64 = self.tables.iter().map(|table| table.size).sum();
         // Dropping a keyspace may shrink the budget below the open part.
         // Wait for a gather only if some reservation is already sealed.
         let sealed = self.waiting_cost > self.wave.cost;
@@ -1073,7 +1087,7 @@ impl Planner {
         } else if sealed
             && (self.waiting_cost >= 2 * self.reservation()
                 || self.waiting_records >= 2 * self.limits.wave_records())
-            || self.waiting > 0 && self.waiting + tables > self.limits.most_waiting()
+            || self.over_raw_limit(self.waiting)
         {
             Some(Stop::Waiting)
         } else {

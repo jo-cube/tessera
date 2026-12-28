@@ -405,6 +405,34 @@ mod tests {
     }
 
     #[test]
+    fn a_smaller_table_budget_can_drain_a_restored_open_wave() {
+        // The checkpoint was written with a larger table budget. With the
+        // new one, even the first frozen table takes us over the raw limit.
+        let space = Space {
+            open: Part {
+                tables: 1,
+                cost: 1 << 20,
+                records: 1024,
+                runs: vec![Run {
+                    size: Limits::new(4096, 1).most_waiting(),
+                    ..waiting(1, 0)
+                }],
+                ..Part::default()
+            },
+            ..Space::default()
+        };
+        let mut planner = restored(space).unwrap();
+        planner.restart(1);
+        let table = planner.add_table(4096);
+        assert_eq!(planner.flush_stop(), Some(Stop::Waiting));
+        let mut first = planner.claim().expect("the raw ceiling needs a gather");
+        assert_eq!(first.kind, Kind::Gather);
+        planner.installed(&mut first, 1);
+        assert!(planner.finish(first, 0, 0));
+        assert_eq!(planner.claim().unwrap().job, table);
+    }
+
+    #[test]
     fn resuming_a_gather_preserves_its_waiting_charge_until_the_last_piece() {
         let mut space = Space::default();
         space.stripes.push(Stripe {
