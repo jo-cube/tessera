@@ -1,5 +1,5 @@
 //! Re-evaluate a keyspace dictionary on growth or turnover. Hold out the
-//! first sample and every tenth thereafter to score Zstandard dictionaries.
+//! first chunk and every tenth thereafter to score Zstandard dictionaries.
 
 use super::*;
 use crate::run::{
@@ -9,59 +9,53 @@ use crate::run::{
 /// One byte in this many is sampled, from `MIN_SAMPLE` to `MAX_SAMPLE` in all.
 const SAMPLED_SHARE: u64 = 16;
 const MIN_SAMPLE: usize = 64 * MIN_DICTIONARY;
-// One FastCover search per sample. Leave room for the held-out blocks
-// and many more training bytes than can fit in the dictionary.
+// Leave room for the held-out chunks and many more training bytes
+// than can fit in the dictionary.
 const MAX_SAMPLE: usize = 64 * MAX_DICTIONARY;
 /// FastCover's frequency tables, contexts and output buffer.
 const TRAINER_WORKSPACE: usize = 16 << 20;
-/// Space for the candidate and its prepared tables, charged separately.
+/// Space per candidate including prepared tables, charged separately.
 const CANDIDATE_ROOM: usize = 4 << 20;
-/// A change of dictionary rewrites the keyspace, so a smaller saving is left.
-/// A dictionary from the first training can stay for good, at this loss.
+/// Allow for error on each side of a comparison before rewriting a keyspace.
 const ADOPTION_GAIN: f64 = 0.02;
-/// Reserve a tenth of sampled blocks for comparison, never for training.
+/// Reserve a tenth of sampled chunks for comparison, never for training.
 const HELD_OUT_EVERY: usize = 10;
-/// The codec cuts longer input into parts of this length.
-const MAX_HELD_OUT: usize = 128 << 10;
 
-/// Chunks to train on, contiguous, and blocks held out.
+/// Training and comparison draw the same bounded slices, including on
+/// oversized records. A held-out slice costs exactly its sampling weight.
+#[derive(Default)]
 pub(super) struct Sample {
-    train: Vec<u8>,
-    sizes: Vec<usize>,
-    held: Vec<Vec<u8>>,
+    train: Vec<Box<[u8]>>,
+    held: Vec<Box<[u8]>>,
     bytes: usize,
 }
 
 impl Sample {
-    pub(super) fn with_capacity(limit: usize) -> Self {
-        Self {
-            train: Vec::with_capacity(limit),
-            sizes: Vec::new(),
-            held: Vec::new(),
-            bytes: 0,
-        }
-    }
-
     pub(super) fn bytes(&self) -> usize {
         self.bytes
     }
 
-    /// Adds `chunk` of `block` for training, or holds the block out. Score the
-    /// beginning of a held-out block, up to `MAX_HELD_OUT` bytes.
-    pub(super) fn push(&mut self, block: &[u8], chunk: std::ops::Range<usize>) {
+    pub(super) fn push(&mut self, chunk: &[u8]) {
         if chunk.is_empty() {
             return;
         }
-        self.bytes += if (self.sizes.len() + self.held.len()).is_multiple_of(HELD_OUT_EVERY) {
-            let block = &block[..block.len().min(MAX_HELD_OUT)];
-            self.held.push(block.to_vec());
-            block.len()
+        self.bytes += chunk.len();
+        if (self.train.len() + self.held.len()).is_multiple_of(HELD_OUT_EVERY) {
+            self.held.push(chunk.into());
         } else {
-            let bytes = &block[chunk];
-            self.sizes.push(bytes.len());
-            self.train.extend_from_slice(bytes);
-            bytes.len()
-        };
+            self.train.push(chunk.into());
+        }
+    }
+
+    /// FastCover learns from a prefix and evaluates on the tail. Mix the
+    /// chunks first so each part draws from across files and key ranges.
+    fn training(mut chunks: Vec<Box<[u8]>>) -> (Vec<u8>, Vec<usize>) {
+        for i in (1..chunks.len()).rev() {
+            let j = crate::run::key_hash(&i.to_le_bytes()) as usize % (i + 1);
+            chunks.swap(i, j);
+        }
+        let sizes = chunks.iter().map(|c| c.len()).collect();
+        (chunks.concat(), sizes)
     }
 }
 
@@ -69,6 +63,13 @@ fn sample_len(held: u64) -> usize {
     ((held / SAMPLED_SHARE) as usize)
         .clamp(MIN_SAMPLE, MAX_SAMPLE)
         .min(held as usize)
+}
+
+/// A marginal gain on waiting rows can disappear once they pack together.
+/// For a replacement allow for error on both dictionary estimates.
+fn adoption_limit(plain: f64, current: Option<f64>) -> f64 {
+    let baseline = current.map_or(plain, |cost| plain.min(cost / (1.0 + ADOPTION_GAIN)));
+    baseline * (1.0 - ADOPTION_GAIN)
 }
 
 /// What a keyspace holds if its dictionary should be judged again, `still`
@@ -148,19 +149,21 @@ impl Core {
                     .saturating_sub((limit / 8).min(64 << 20))
             },
         );
-        let fixed = holding.largest_block.saturating_add(TRAINER_WORKSPACE);
+        // Sampling needs one decoded block, flattening needs a second
+        // sample and training needs the codec workspace. They do not overlap.
+        let scratch = holding.largest_block.max(TRAINER_WORKSPACE);
         let desired = sample_len(holding.raw());
-        // The training buffer reserves its full capacity. Held-out blocks
-        // and chunk lengths live beside it until scoring is complete.
-        let available = cap.saturating_sub(fixed).saturating_sub(CANDIDATE_ROOM);
-        let sample = desired.min(available / 2);
+        let available = cap.saturating_sub(2 * CANDIDATE_ROOM);
+        let sample = desired
+            .min(available / 2)
+            .min(available.saturating_sub(scratch));
         if self.memory_limit.is_some() && sample < desired.min(MIN_SAMPLE) {
             return None;
         }
         let sample = sample.max(desired.min(MIN_SAMPLE));
         let charge = self.chunks.ledger().charge(
             crate::ledger::Account::BuildWorkspace,
-            (2 * sample).saturating_add(fixed),
+            sample.saturating_add(sample.max(scratch)),
         );
         let arrived = context.arrived();
         let previous = context
@@ -211,7 +214,7 @@ impl Core {
         if superseded() || !live.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let mut sample = Sample::with_capacity(limit);
+        let mut sample = Sample::default();
         // Share by input weight. A few ungrouped waiting records
         // should not displace most of a packed column sample.
         let packed = u128::from(holding.input() - holding.waiting) * limit as u128
@@ -229,29 +232,29 @@ impl Core {
             .map_err(CompactionError::Read)?;
         // Training outlasts many merges. Let go of what they replace.
         drop(picture);
-        let Sample {
-            train, sizes, held, ..
-        } = sample;
-        if superseded() || sizes.is_empty() || held.is_empty() || !live.load(Ordering::Acquire) {
+        let Sample { train, held, .. } = sample;
+        if superseded() || train.is_empty() || held.is_empty() || !live.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let target = (holding.stored / crate::run::DICTIONARY_MULTIPLE).min(limit / 8);
-        let raw: usize = held.iter().map(Vec::len).sum();
+        let (train, sizes) = Sample::training(train);
+        let target = (holding.stored / crate::run::DICTIONARY_MULTIPLE)
+            .min(limit / 8)
+            .clamp(MIN_DICTIONARY, MAX_DICTIONARY);
+        let raw: usize = held.iter().map(|b| b.len()).sum();
         let part = raw as f64 / holding.raw().max(raw as u64) as f64;
-        // The held-out blocks bear their part of what the dictionary takes up,
+        // The held-out chunks bear their part of what the dictionary takes up,
         // several times its length, so that a small keyspace has a small one.
         let cost = |dictionary: Option<&Arc<SharedDictionary>>| {
             let own = dictionary.map_or(0, |d| d.memory());
             crate::run::dictionary_size(&held, dictionary, self.encoding) as f64 + own as f64 * part
         };
         let none = cost(None);
-        let current = context.active().map_or(none, |d| cost(Some(&d)));
+        let current = context.active().map(|d| cost(Some(&d)));
         let better = |new: f64, old: f64| new < old * (1.0 - ADOPTION_GAIN);
-        // A keyspace may gain from matches yet be too small to pay for
-        // the tables. Only then try the smallest dictionary. Release the
-        // first candidate before preparing another.
+        let mut best = adoption_limit(none, current);
         let mut active = None;
-        for size in [target, MIN_DICTIONARY] {
+        let mut size = target;
+        loop {
             if superseded() || !live.load(Ordering::Acquire) {
                 return Ok(false);
             }
@@ -261,11 +264,26 @@ impl Core {
                 break;
             };
             let new = cost(Some(&dict));
-            if better(new, none) {
-                active = better(new, current).then_some(dict);
+            let short = dict.bytes.len() < size;
+            if new < best {
+                best = new;
+                active = Some(dict);
+            }
+            if size != target || target == MIN_DICTIONARY {
                 break;
             }
-            if size <= MIN_DICTIONARY {
+            // FastCover can stop early in a stretch with no new matches.
+            // Try a smaller capacity based on how much compressed data
+            // the training sample represents. Keep the better result.
+            size = if short {
+                let estimated = (none * train.len() as f64 / raw as f64) as usize;
+                (estimated / crate::run::DICTIONARY_MULTIPLE).max(MIN_DICTIONARY)
+            } else if !better(new, none) {
+                MIN_DICTIONARY
+            } else {
+                break;
+            };
+            if size >= target {
                 break;
             }
         }
@@ -279,7 +297,7 @@ impl Core {
         self.resources
             .dictionary_trainings
             .fetch_add(1, Ordering::Relaxed);
-        if active.is_none() && !better(none, current) {
+        if active.is_none() && current.is_none_or(|old| !better(none, old)) {
             return Ok(false);
         }
         #[cfg(any(test, feature = "diagnostics"))]

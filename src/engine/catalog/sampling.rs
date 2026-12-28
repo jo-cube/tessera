@@ -150,10 +150,10 @@ impl Picture {
                     // records; their common vocabulary need not be a prefix.
                     if chunks == 1 {
                         let start = ordinal.saturating_mul(SAMPLE_CHUNK) % (block.len() - take + 1);
-                        sample.push(block, start..start + take);
+                        sample.push(&block[start..start + take]);
                     } else {
                         let start = chunk * (block.len() - take) / (chunks - 1);
-                        sample.push(&block[start..start + take], 0..take);
+                        sample.push(&block[start..start + take]);
                     }
                 }
                 selected += 1;
@@ -235,7 +235,7 @@ impl Picture {
                         .min(SAMPLE_CHUNK)
                         .min(limit.saturating_sub(sample.bytes()));
                     let offset = ordinal.saturating_mul(SAMPLE_CHUNK) % (sealed.len() - take + 1);
-                    sample.push(sealed, offset..offset + take);
+                    sample.push(&sealed[offset..offset + take]);
                     file_bytes += take;
                     ordinal += 1;
                     block.clear_sealed();

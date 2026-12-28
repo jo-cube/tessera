@@ -555,3 +555,81 @@ fn uncompressed_writes_do_not_schedule_dictionary_refreshes() {
     );
     assert_eq!(reopened.ks().get(b"z").unwrap().unwrap(), b"raw");
 }
+
+#[test]
+fn both_parts_of_the_training_buffer_span_the_key_ranges() {
+    let mut sample = Sample::default();
+    let mut expected = Vec::new();
+    for i in 0..200u8 {
+        let chunk = vec![i; usize::from(i) + 1];
+        sample.push(&chunk);
+        if !usize::from(i).is_multiple_of(HELD_OUT_EVERY) {
+            expected.push(i);
+        }
+    }
+    assert_eq!(sample.bytes(), 200 * 201 / 2);
+    for (i, held) in sample.held.iter().enumerate() {
+        assert_eq!(held[0] as usize, i * HELD_OUT_EVERY);
+    }
+    let (train, sizes) = Sample::training(sample.train);
+    let mut rest = train.as_slice();
+    let mut order = Vec::new();
+    for len in sizes {
+        let (chunk, tail) = rest.split_at(len);
+        rest = tail;
+        assert!(chunk.iter().all(|&b| usize::from(b) + 1 == len));
+        order.push(chunk[0]);
+    }
+    assert!(rest.is_empty());
+    let (prefix, tail) = order.split_at(order.len() * 3 / 4);
+    for part in [prefix, tail] {
+        for first in [0, 50, 100, 150] {
+            assert!(part.iter().any(|i| (first..first + 50).contains(i)));
+        }
+    }
+    order.sort_unstable();
+    assert_eq!(order, expected);
+}
+
+#[test]
+fn a_checkpoint_during_retraining_includes_concurrent_writes() {
+    let scratch = Scratch::new("training-snapshot");
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let space = engine.ks();
+    fill(&engine, &space, 1, false);
+    finish_training(&engine);
+    let context = context_of(&engine, &space);
+    let old = context.active().unwrap().id;
+    let due = due_of(&engine, &space).unwrap();
+    let stop = engine.core.hooks.before_dictionary.stop();
+    let replacement = batch(&space, 2, false);
+    while context.arrived() < due {
+        engine.ingest_sorted(&replacement).unwrap();
+    }
+    stop.reached();
+    space.put(b"tail", b"visible").unwrap();
+    engine.checkpoint_to(&scratch.0).unwrap();
+    stop.release();
+    drop(space);
+    drop(engine);
+
+    let reopened = Engine::open(&scratch.0, Options::default()).unwrap();
+    let data = reopened.ks();
+    assert_eq!(context_of(&reopened, &data).active().unwrap().id, old);
+    assert_eq!(data.get(b"tail").unwrap().unwrap(), b"visible");
+    for i in 0..6000u32 {
+        assert_eq!(
+            data.get(&i.to_be_bytes()).unwrap(),
+            Some(value(i, 2, false))
+        );
+    }
+}
+
+#[test]
+fn a_close_win_over_plain_encoding_can_fall_short_for_a_replacement() {
+    let plain = 100.0;
+    let close = plain * (1.0 - ADOPTION_GAIN * 1.5);
+    assert!(close < adoption_limit(plain, None));
+    assert!(close > adoption_limit(plain, Some(plain)));
+    assert!(close < adoption_limit(plain, Some(plain * 2.0)));
+}

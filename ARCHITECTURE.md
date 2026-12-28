@@ -288,11 +288,19 @@ Neither mechanism makes writes durable.
 
 One worker at a time [trains](src/engine/dictionaries.rs) for a live
 keyspace using Zstandard. It [samples](src/engine/catalog/sampling.rs)
-packed and waiting data, keeps the first and every tenth sample thereafter
-for scoring, then releases the picture. The comparison includes a share of
-[dictionary and prepared table memory](src/run/dictionary.rs). A candidate
-must reduce estimated cost by more than 2% against both plain encoding and
-the current choice. The engine can also retire an active dictionary.
+packed and waiting data in bounded chunks. It keeps the first chunk and
+every tenth thereafter for scoring, then releases the picture and mixes the
+remaining chunks. This spreads files and key ranges across the prefix
+FastCover trains on and the tail it uses to compare results.
+
+The comparison includes a share of [dictionary and prepared table
+memory](src/run/dictionary.rs). A short result can prompt a second trial
+sized from how much the sample compresses without a dictionary. If a full
+candidate fails to pay for its tables, the worker can try the smallest
+size. It keeps the cheaper result only if it beats plain encoding by more
+than 2% and still beats the current choice after raising the candidate's
+estimate and lowering the current one by 2% each. The engine can also
+retire an active dictionary.
 
 Both layouts share the keyspace dictionary. Training sees the actual
 packed blocks, including their columns, and ordinary blocks built from
