@@ -229,7 +229,6 @@ pub(super) fn validate(
     }
     let mut workspace = ReadWorkspace::new();
     let mut walk = RecordWalk::default();
-    let mut spelling = Vec::new();
     let mut rows = BlockPosition::new();
     let mut sizes = BlockSizes::default();
     let mut settled = Vec::with_capacity(view.table.len());
@@ -303,7 +302,7 @@ pub(super) fn validate(
                 payload = payload.checked_add(row.key.len()).ok_or_else(invalid)?;
                 if let Value::Bytes(v) = row.value {
                     let size = match words {
-                        Some(w) => w.validate(row.key, v, &mut spelling).ok_or_else(invalid)?,
+                        Some(w) => w.validate(row.key, v).ok_or_else(invalid)?,
                         None if v.len() <= crate::block::MAX_VALUE_LEN => v.len(),
                         None => return Err(invalid()),
                     };

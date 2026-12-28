@@ -428,11 +428,7 @@ pub(crate) fn validate(
             .map_err(|_| Data)?;
         if let Value::Bytes(bytes) = v
             && let Some(d) = m.words(stream)
-            && d.words
-                .as_ref()
-                .unwrap()
-                .validate(key, bytes, &mut values.1)
-                != Some(m.bytes())
+            && d.words.as_ref().unwrap().validate(key, bytes) != Some(m.bytes())
         {
             return Err(Data);
         }

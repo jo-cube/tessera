@@ -521,9 +521,11 @@ and [migration](docs/releases.md#moving-to-a-new-format).
 before interpreting the rest of the header. It loads dictionaries,
 [validates packed files](src/run/reader/recover.rs) once per backing and
 checks [waiting references](src/run/waiting/persist.rs), including agreement
-where copies of value pages overlap. It reconstructs table cohorts under
-the new partition rule, sorting by key then descending sequence and keeping
-the newest copy per key within a cohort. Recovered tables start frozen.
+where copies of value pages overlap. For word values it checks the fields
+and counts the bytes they would produce without rendering their spellings.
+It reconstructs table cohorts under the new partition rule, sorting by
+key then descending sequence and keeping the newest copy per key within
+a cohort. Recovered tables start frozen.
 
 The [catalog checks](src/engine/catalog/persist.rs) require strictly
 increasing cuts and agreement between rows and completed intervals.

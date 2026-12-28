@@ -709,17 +709,40 @@ impl Field<'_> {
         let k = self.word.kind;
         let gap = self.word.gap;
         if CHECK {
-            *left = left.checked_sub(gap.len())?;
-            if k == DATE && (n > u32::MAX as u64 || !(1..=9999).contains(&ymd(n as u32).0)) {
-                return None;
-            }
-            if k >= KEY && ((k - KEY) / 2) as usize > key.len() {
-                return None;
-            }
-            out.clear();
-        } else {
-            out.extend_from_slice(gap);
+            let digits = |x: u64| x.checked_ilog10().unwrap_or(0) as usize + 1;
+            let len = match k {
+                END => 0,
+                INT => digits(n),
+                DATE => {
+                    if !(1..=9999).contains(&ymd(u32::try_from(n).ok()?).0) {
+                        return None;
+                    }
+                    10
+                }
+                KEY.. => {
+                    let width = ((k - KEY) / 2) as usize;
+                    if width > key.len() {
+                        return None;
+                    }
+                    width
+                }
+                _ => {
+                    // As in decimal(), keep at least one digit on each side
+                    // of the point and trim only trailing fractional zeros.
+                    let scale = (k - DATE) as usize;
+                    let mut value = n;
+                    let mut trim = 0;
+                    while trim + 1 < scale && value.is_multiple_of(10) {
+                        value /= 10;
+                        trim += 1;
+                    }
+                    digits(n).max(scale + 1) + 1 - trim
+                }
+            };
+            *left = left.checked_sub(gap.len())?.checked_sub(len)?;
+            return Some(());
         }
+        out.extend_from_slice(gap);
         match k {
             END => (),
             INT => integer(out, n),
@@ -733,9 +756,6 @@ impl Field<'_> {
                 });
             }
             _ => decimal(out, n, k - DATE),
-        }
-        if CHECK {
-            *left = left.checked_sub(out.len())?;
         }
         Some(())
     }
@@ -828,8 +848,8 @@ pub(crate) fn original(mut s: &[u8]) -> usize {
 impl Words {
     /// Count reconstructed bytes without allocating the declared size.
     /// Each spelling consumes at least one output byte.
-    pub(crate) fn validate(&self, key: &[u8], s: &[u8], scratch: &mut Vec<u8>) -> Option<usize> {
-        self.decode::<true>(key, s, scratch)
+    pub(crate) fn validate(&self, key: &[u8], s: &[u8]) -> Option<usize> {
+        self.decode::<true>(key, s, &mut Vec::new())
     }
 
     pub(crate) fn unpack(&self, key: &[u8], s: &[u8], out: &mut Vec<u8>) {

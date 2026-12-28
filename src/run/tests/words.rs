@@ -35,7 +35,6 @@ fn exact_spelling_and_reusable_buffers() {
     assert_eq!(words.memory(), learned.memory());
     let mut packer = Packer::default();
     let mut buf = vec![];
-    let mut check = vec![];
     let mut rng = crate::test_support::Rng(8);
     let random = (0..512).map(|i| {
         (0..i)
@@ -50,7 +49,7 @@ fn exact_spelling_and_reusable_buffers() {
     });
     for v in rows.into_iter().chain(random) {
         let bytes = packer.pack(&learned, key, &v);
-        assert_eq!(words.validate(key, bytes, &mut check), Some(v.len()));
+        assert_eq!(words.validate(key, bytes), Some(v.len()));
         assert_eq!(original(bytes), v.len());
         words.unpack(key, bytes, &mut buf);
         assert_eq!(buf, v);
@@ -71,7 +70,6 @@ fn lengths_ids_spelling_and_repetitions_are_bounded() {
     ] {
         assert!(Words::open(bad).is_none());
     }
-    let mut check = vec![];
     for bad in [
         &[20u8, 1, 0, 2][..],
         &[40, 1, 1, 0, 2, 0, 1],
@@ -83,8 +81,9 @@ fn lengths_ids_spelling_and_repetitions_are_bounded() {
         &[10, 2, 0x80],
         &[128, 128, 128, 128, 2, 2, 1],
     ] {
-        assert_eq!(words.validate(b"", bad, &mut check), None);
+        assert_eq!(words.validate(b"", bad), None);
     }
+    let mut check = Vec::new();
     let mut packer = Packer::default();
     for value in samples() {
         let bytes = packer.pack(&words, b"", &value);
@@ -92,7 +91,7 @@ fn lengths_ids_spelling_and_repetitions_are_bounded() {
             let mut changed = bytes.to_vec();
             changed[at] ^= 0xff;
             for candidate in [&bytes[..at], &changed] {
-                if let Some(n) = words.validate(b"", candidate, &mut check) {
+                if let Some(n) = words.decode::<true>(b"", candidate, &mut check) {
                     let mut dst = vec![];
                     words.unpack(b"", candidate, &mut dst);
                     assert_eq!(dst.len(), n);
@@ -100,7 +99,34 @@ fn lengths_ids_spelling_and_repetitions_are_bounded() {
             }
         }
     }
-    assert!(check.capacity() < 128);
+    assert_eq!(check.capacity(), 0);
+}
+
+#[test]
+fn checked_lengths_match_rendered_digits_at_every_scale() {
+    let mut out = Vec::new();
+    for scale in 0..=u64::MAX.ilog10() {
+        let kind = if scale == 0 { INT } else { DATE + scale as u8 };
+        for power in 0..=u64::MAX.ilog10() {
+            let unit = 10u64.pow(power);
+            for n in [unit - 1, unit, unit + 1, u64::MAX] {
+                let field = Field {
+                    word: Word { kind, gap: b"n=" },
+                    mode: 0,
+                    n,
+                    stride: 0,
+                    end: 0,
+                };
+                out.clear();
+                field.write::<false>(b"", &mut out, &mut 0).unwrap();
+                let mut left = out.len();
+                field
+                    .write::<true>(b"", &mut Vec::new(), &mut left)
+                    .unwrap();
+                assert_eq!(left, 0, "scale {scale}, n {n}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -165,8 +191,8 @@ fn a_prediction_is_checked_against_the_current_list() {
     }
     let packed = packer.pack(&a, b"", &original);
     assert_ne!(packed.first(), Some(&0));
-    assert_eq!(longer.validate(b"", packed, &mut out), Some(original.len()));
+    assert_eq!(longer.validate(b"", packed), Some(original.len()));
     longer.unpack(b"", packed, &mut out);
     assert_eq!(out, original);
-    assert!(shorter.validate(b"", packed, &mut out).is_none());
+    assert!(shorter.validate(b"", packed).is_none());
 }
