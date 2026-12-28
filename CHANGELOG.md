@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `Engine::open_existing` requires a committed checkpoint. A missing
+  directory or `CURRENT` returns `ErrorKind::NotFound` without creating files.
 - `Keyspace::options()` returns the current settings for use with
   `Engine::keyspace_with` when copying a keyspace.
 

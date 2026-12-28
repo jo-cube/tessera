@@ -28,6 +28,8 @@ pub enum ErrorKind {
     KeyspaceDropped,
     /// The keyspace belongs to another engine.
     UnknownKeyspace,
+    /// [`Engine::open_existing`](crate::Engine::open_existing) found no committed checkpoint.
+    NotFound,
     /// Another engine or process holds the directory's `LOCK`.
     Locked,
     /// A filesystem or thread startup failure.
@@ -209,7 +211,7 @@ impl From<Error> for io::Error {
                 io::ErrorKind::InvalidInput
             }
             ErrorKind::MemoryLimit => io::ErrorKind::OutOfMemory,
-            ErrorKind::KeyspaceDropped => io::ErrorKind::NotFound,
+            ErrorKind::KeyspaceDropped | ErrorKind::NotFound => io::ErrorKind::NotFound,
             ErrorKind::Locked => io::ErrorKind::ResourceBusy,
             ErrorKind::Corruption => io::ErrorKind::InvalidData,
             ErrorKind::Stopped | ErrorKind::Background => io::ErrorKind::Other,

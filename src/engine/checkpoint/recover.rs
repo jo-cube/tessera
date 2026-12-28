@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// A recovered engine core and the checkpoint's metadata.
 pub(in crate::engine) type Recovered = (Core, Option<Vec<u8>>);
 
-/// Recovers the checkpoint in `dir`, which the caller has locked. Sequence
-/// numbers continue after its ceiling. Returns `None` if nothing has been
-/// committed there.
+/// Recovers the checkpoint in `dir`. The caller holds `LOCK` or, if absent,
+/// must create it exclusively before using the result. Sequence numbers
+/// continue after its ceiling. Returns `None` if nothing has been committed.
 pub(in crate::engine) fn recover(dir: &Path, options: &Options) -> Result<Option<Recovered>> {
     open_current(dir, options).map_err(|error| name_earlier(dir, options.memory_limit, error))
 }

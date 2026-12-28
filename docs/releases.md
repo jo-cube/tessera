@@ -43,7 +43,8 @@ upgrading or rolling back.
 Tessera 0.8.0 cannot open checkpoints from 0.7.0 or earlier. Opening a
 0.7.0 checkpoint returns `ErrorKind::Corruption` with the reason
 `unsupported manifest version 6`. The engine leaves the checkpoint files
-in place. There is no in-place conversion. A directory without `CURRENT` [opens empty](guide.md#opening-and-backups),
+in place. There is no in-place conversion. Without `CURRENT`,
+[`Engine::open` starts empty](guide.md#opening-and-backups),
 so check that the old executable sees the expected state before exporting.
 
 1. Pause writes. Checkpoint with the old release and record the matching

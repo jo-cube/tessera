@@ -3,6 +3,7 @@
 use super::*;
 use crate::engine::{Engine, ErrorKind};
 use crate::test_support::{Rng, Scratch};
+use std::fs::OpenOptions;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 

@@ -579,6 +579,126 @@ fn a_snapshot_clone_reads_the_same_state_after_the_original_is_dropped() {
 }
 
 #[test]
+fn open_existing_leaves_paths_without_a_checkpoint_untouched() {
+    use std::fs;
+    use std::path::Path;
+
+    let scratch = Scratch::new("no-checkpoint");
+    let dir = &scratch.0;
+    let entries = || {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let refused = |path: &Path, kind| {
+        let before = entries();
+        let error = Engine::open_existing(path, Options::default()).unwrap_err();
+        assert_eq!(error.kind(), kind, "{error}");
+        assert_eq!(entries(), before);
+        if kind == ErrorKind::NotFound {
+            assert_eq!(error.path(), Some(path));
+            assert_eq!(
+                std::io::Error::from(error).kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+    };
+    refused(&dir.join("missing/store"), ErrorKind::NotFound);
+    refused(dir, ErrorKind::NotFound);
+    let file = dir.join("notes");
+    fs::write(&file, b"keep me").unwrap();
+    refused(&file, ErrorKind::NotFound);
+    refused(dir, ErrorKind::NotFound);
+    assert_eq!(fs::read(file).unwrap(), b"keep me");
+
+    let current = dir.join("CURRENT");
+    fs::write(&current, b"unrelated").unwrap();
+    refused(dir, ErrorKind::Corruption);
+    fs::remove_file(&current).unwrap();
+    Engine::open(dir, Options::default())
+        .unwrap()
+        .close()
+        .unwrap();
+    refused(dir, ErrorKind::NotFound);
+
+    let engine = Engine::open(dir, Options::default()).unwrap();
+    engine.keyspace("data").unwrap().put(b"k", b"v").unwrap();
+    engine.checkpoint().unwrap();
+    engine.close().unwrap();
+    fs::remove_file(current).unwrap();
+    fs::remove_file(dir.join("LOCK")).unwrap();
+    refused(dir, ErrorKind::NotFound);
+    assert!(
+        Engine::open(dir, Options::default())
+            .unwrap()
+            .keyspaces()
+            .is_empty()
+    );
+}
+
+#[test]
+fn open_existing_shares_recovery_and_errors_with_open() {
+    let scratch = Scratch::new("open-existing");
+    let dir = &scratch.0;
+    let options = Options::default();
+    let both_refuse = |options, kind| {
+        let existing = Engine::open_existing(dir, options).unwrap_err();
+        let usual = Engine::open(dir, options).unwrap_err();
+        assert_eq!(existing.kind(), kind, "{existing}");
+        assert_eq!(existing.kind(), usual.kind());
+        assert_eq!(existing.path(), usual.path());
+        assert_eq!(existing.to_string(), usual.to_string());
+    };
+    both_refuse(
+        Options {
+            background_threads: 0,
+            ..options
+        },
+        ErrorKind::Config,
+    );
+    let engine = Engine::open(dir, options).unwrap();
+    engine.checkpoint().unwrap();
+    both_refuse(options, ErrorKind::Locked);
+    engine.close().unwrap();
+
+    let engine = Engine::open_existing(dir, options).unwrap();
+    assert!(engine.keyspaces().is_empty());
+    let mut rng = crate::test_support::Rng(42);
+    let value: Vec<_> = (0..64 * 1024).map(|_| rng.next() as u8).collect();
+    engine.keyspace("data").unwrap().put(b"k", &value).unwrap();
+    let metadata = vec![42; 1 << 20];
+    engine.checkpoint_with(&metadata).unwrap();
+    engine.close().unwrap();
+    let limited = Options {
+        memory_limit: Some(2 << 20),
+        ..options
+    };
+    both_refuse(limited, ErrorKind::MemoryLimit);
+
+    // A copy can be complete even if it omits the advisory lock file.
+    let lock = dir.join("LOCK");
+    std::fs::remove_file(&lock).unwrap();
+    assert_eq!(
+        Engine::open_existing(dir, limited).unwrap_err().kind(),
+        ErrorKind::MemoryLimit
+    );
+    assert!(!lock.try_exists().unwrap());
+    let engine = Engine::open_existing(dir, options).unwrap();
+    both_refuse(options, ErrorKind::Locked);
+    assert_eq!(engine.metadata(), Some(metadata));
+    assert_eq!(
+        engine.keyspace("data").unwrap().get(b"k").unwrap(),
+        Some(value)
+    );
+    engine.close().unwrap();
+    std::fs::write(dir.join("CURRENT"), b"short").unwrap();
+    both_refuse(options, ErrorKind::Corruption);
+}
+
+#[test]
 fn open_takes_the_directory_lock_until_close() {
     let scratch = Scratch::new("lock");
     let engine = Engine::open(&scratch.0, Options::default()).unwrap();

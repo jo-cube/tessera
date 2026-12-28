@@ -3,7 +3,8 @@
 
 use super::*;
 
-use std::fs::File;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::thread::JoinHandle;
@@ -62,7 +63,38 @@ pub(super) struct Shared {
 }
 
 /// Unlock explicitly: a forked child can still share the file description.
-pub(super) struct DirectoryLock(File);
+struct DirectoryLock(File);
+
+impl DirectoryLock {
+    fn open(dir: &Path, create: bool) -> Result<Option<Self>> {
+        let file = OpenOptions::new()
+            .create(create)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(checkpoint::LOCK));
+        match file {
+            Err(e) if !create && e.kind() == io::ErrorKind::NotFound => Ok(None),
+            result => Self::take(dir, result).map(Some),
+        }
+    }
+
+    fn take(dir: &Path, file: io::Result<File>) -> Result<Self> {
+        let locked = || {
+            let message = format!("{} is locked by another engine or process", dir.display());
+            Error::new(ErrorKind::Locked, message).at(dir)
+        };
+        let failed = |e| Error::io("cannot lock", e).at(dir);
+        let file = match file {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(locked()),
+            result => result.map_err(failed)?,
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(Self(file)),
+            Err(TryLockError::WouldBlock) => Err(locked()),
+            Err(TryLockError::Error(error)) => Err(failed(error)),
+        }
+    }
+}
 
 impl Drop for DirectoryLock {
     fn drop(&mut self) {
@@ -147,6 +179,9 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Opens a store or starts empty. Use [`Engine::open_existing`] if the
+    /// store must already have a committed checkpoint.
+    ///
     /// Creates `dir` if needed and holds its exclusive `LOCK` until close.
     /// Keep the path stable. Recovery checks the generation named by
     /// `CURRENT` and never falls back to an earlier one. **Without `CURRENT`
@@ -165,23 +200,54 @@ impl Engine {
     /// worker thread cannot start. A failed open leaves no worker running
     /// and releases the lock.
     pub fn open(dir: impl AsRef<Path>, options: Options) -> Result<Engine> {
-        let dir = dir.as_ref();
+        Self::open_dir(dir.as_ref(), options, true)
+    }
+
+    /// Opens a store only if it has a committed checkpoint. Opening and
+    /// closing a new store without taking a checkpoint leaves no `CURRENT`.
+    ///
+    /// # Errors
+    /// [`ErrorKind::NotFound`] if `dir` is missing, is a file or has no
+    /// `CURRENT`. In that case nothing is created. Otherwise the same errors
+    /// as [`Engine::open`], including [`ErrorKind::Corruption`] for a damaged
+    /// checkpoint.
+    pub fn open_existing(dir: impl AsRef<Path>, options: Options) -> Result<Engine> {
+        Self::open_dir(dir.as_ref(), options, false)
+    }
+
+    fn open_dir(dir: &Path, options: Options, create: bool) -> Result<Engine> {
         options.validate()?;
-        checkpoint::create_dir(dir)
-            .map_err(|error| Error::io("cannot create or sync", error).at(dir))?;
-        let lock = match checkpoint::lock(dir) {
-            Ok(Ok(file)) => DirectoryLock(file),
-            Ok(Err(())) => {
-                let message = format!("{} is locked by another engine or process", dir.display());
-                return Err(Error::new(ErrorKind::Locked, message).at(dir));
-            }
-            Err(error) => return Err(Error::io("cannot lock", error).at(dir)),
+        let missing = || {
+            let message = format!("no committed checkpoint in {}", dir.display());
+            Error::new(ErrorKind::NotFound, message).at(dir)
         };
+        if create {
+            checkpoint::create_dir(dir)
+                .map_err(|error| Error::io("cannot create or sync", error).at(dir))?;
+        } else {
+            let current = dir.join(checkpoint::CURRENT);
+            match current.try_exists() {
+                Ok(true) => {}
+                Ok(false) => return Err(missing()),
+                Err(e) if e.kind() == io::ErrorKind::NotADirectory => return Err(missing()),
+                Err(e) => return Err(Error::io("cannot read", e).at(current)),
+            }
+        }
+        let lock = DirectoryLock::open(dir, create)?;
         let (core, metadata) = match checkpoint::recover(dir, &options)? {
             Some(recovered) => recovered,
-            None => (Core::new(&options), None),
+            None if create => (Core::new(&options), None),
+            None => return Err(missing()),
         };
-        Self::start(core, &options, Some((dir.to_owned(), lock)), metadata)
+        let engine = Self::start(core, &options, Some(dir.to_owned()), metadata)?;
+        // A copy can omit LOCK. Create it only after recovery and startup
+        // succeed. If another opener got there first, discard our view.
+        let lock = match lock {
+            Some(lock) => lock,
+            None => DirectoryLock::take(dir, File::create_new(dir.join(checkpoint::LOCK)))?,
+        };
+        *engine.shared.lock.lock().unwrap() = Some(lock);
+        Ok(engine)
     }
 
     /// Starts an empty engine with no directory. [`Engine::checkpoint`]
@@ -200,16 +266,15 @@ impl Engine {
     pub(super) fn start(
         core: Core,
         _options: &Options,
-        dir: Option<(PathBuf, DirectoryLock)>,
+        dir: Option<PathBuf>,
         metadata: Option<Vec<u8>>,
     ) -> Result<Engine> {
         let core = Arc::new(core);
-        let (dir, lock) = dir.unzip();
         let shared = Arc::new(Shared {
             core: Arc::clone(&core),
             id: ENGINE_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             dir,
-            lock: Mutex::new(lock),
+            lock: Mutex::new(None),
             workers: Mutex::default(),
             open: Box::new(std::array::from_fn(|_| OpenStripe(RwLock::new(true)))),
             closed: std::sync::atomic::AtomicBool::new(false),

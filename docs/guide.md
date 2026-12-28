@@ -81,7 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.put(b"p0/user-7", b"uncheckpointed")?;
     engine.close()?;
 
-    let recovered = Engine::open(&dir, Options::default())?;
+    let recovered = Engine::open_existing(&dir, Options::default())?;
     let offsets = recovered.existing_keyspace("offsets")?.expect("offsets");
     let state = recovered.existing_keyspace("state")?.expect("state");
     assert_eq!(offsets.get(b"p0")?, Some(42_u64.to_be_bytes().to_vec()));
@@ -339,7 +339,7 @@ workload. These count shared probes, excluding local reuse. Check
 
 ### Durability, checkpoints and recovery
 
-Use `Engine::open` with a dedicated directory on a local POSIX filesystem
+Use a dedicated directory on a local POSIX filesystem
 with advisory locks, atomic rename and working file and directory sync.
 Keep the path stable while open. Exclude external writers. `in_memory` has
 no checkpoint destination.
@@ -365,10 +365,18 @@ offsets](#stream-processing-state-with-exact-resume).
 
 #### Opening and backups
 
-`open` creates missing directories and locks `LOCK` exclusively. A missing
-`CURRENT` means **start empty**, even beside generation directories. If
-you expected a checkpoint, check for the expected keyspaces or metadata
-before writing. A new checkpoint can reclaim unreferenced files.
+Use `Engine::open_existing` when you expect a saved store. If the path
+is missing, points to a file or has no `CURRENT`, it returns
+`ErrorKind::NotFound` without creating anything. This includes a store
+opened and closed without ever completing a checkpoint. A checkpoint of
+an empty store counts.
+
+Use `Engine::open` when starting empty is acceptable. It creates missing
+directories and **starts empty without `CURRENT`**, even if data files
+remain. A later checkpoint can reclaim those files.
+
+Both methods hold `LOCK` exclusively until close. If the path might name
+a different store, check the expected keyspaces or metadata before writing.
 
 ```text
 dir/
@@ -404,6 +412,7 @@ a failed `write_each` did not apply, `source()` can expose an underlying
 | `MemoryLimit` | a write or recovery needs more [room](#memory-and-admission) | release pins, shrink the request or raise `memory_limit` |
 | `KeyspaceDropped` | keyspace was dropped | discard stale handles and batches, check `existing_keyspace` before recreating |
 | `UnknownKeyspace` | handle or batch from another engine | programming error |
+| `NotFound` | `open_existing` found no [committed checkpoint](#opening-and-backups) | check the path, mount and backup before creating a store |
 | `Locked` | another engine or process holds `dir/LOCK` | wait or use another directory |
 | `Io` | filesystem or thread startup failure | inspect the cause and [commit outcome](#durability-checkpoints-and-recovery) before retrying |
 | `Corruption` | unsupported format or failed integrity check | check the reason, then migrate or restore a backup |

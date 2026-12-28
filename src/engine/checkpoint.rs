@@ -17,7 +17,7 @@
 use crate::chunk::{ChunkPool, free_reserve};
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -51,7 +51,7 @@ use write::*;
 use write::{Step, reached};
 
 pub(super) const LOCK: &str = "LOCK";
-const CURRENT: &str = "CURRENT";
+pub(super) const CURRENT: &str = "CURRENT";
 const CURRENT_TMP: &str = "CURRENT.tmp";
 const MANIFEST: &str = "MANIFEST";
 const PREFIX: &str = "ckpt-";
@@ -176,20 +176,6 @@ pub(super) fn create_dir(dir: &Path) -> io::Result<()> {
         sync_dir(parent)?;
     }
     Ok(())
-}
-
-/// Opens and locks `LOCK`, which is released when the file is dropped.
-pub(super) fn lock(dir: &Path) -> io::Result<Result<File, ()>> {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join(LOCK))?;
-    match file.try_lock() {
-        Ok(()) => Ok(Ok(file)),
-        Err(TryLockError::WouldBlock) => Ok(Err(())),
-        Err(TryLockError::Error(error)) => Err(error),
-    }
 }
 
 #[cfg(test)]
