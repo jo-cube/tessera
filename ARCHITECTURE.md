@@ -181,13 +181,19 @@ compression. After a good block, shorter or less uniform blocks can
 follow. A failed attempt goes through the ordinary cuts. The builder
 reserves extra workspace only when it extends a cut.
 
-A column block holds at most eight key restart spans. The next cut uses
-the previous frame to estimate how many rows fit in 16 KiB of decoded
-bytes and, with a dictionary, the stored target. A hit needs only one
-group description and one reconstructed value. Within a block the cursor
-keeps a running count per group and the next offset in each short column.
-A jump can recover the offset from a restart. No field can refer outside
-its block or the current key. Deletes use ordinary blocks.
+A column block holds at most eight key restart spans. The builder
+estimates how many rows fit in 16 KiB decoded and in the stored target.
+Above twice the stored target it can try a shorter cut once. It keeps
+columns only when their cost per input byte beats its estimate for
+ordinary blocks. For the first estimate it can pack a prefix of the
+trial. The measured ratio of accepted columns also informs the next
+ordinary cut.
+
+A hit needs only one group description and one reconstructed value.
+Within a block the cursor keeps a running count per group and the next
+offset in each short column. A jump can recover the offset from a
+restart. No field can refer outside its block or the current key. Deletes
+use ordinary blocks.
 
 A **fold** combines packed stripes. [Packed inputs](src/run/merge.rs)
 arrive newest first, so the first equal key wins. When rewriting one

@@ -90,6 +90,9 @@ pub struct RunBuilder<'d> {
     column_workspace: Option<Charge>,
     /// The recent blocks that decide where the next one is cut.
     recent: Seen,
+    /// Columns compete with ordinary frames, even during a long
+    /// sequence of cheaper column blocks.
+    ordinary: Seen,
     /// Key bytes of the records in the open block.
     pending_key_bytes: usize,
     frames: Vec<u8>,
@@ -156,6 +159,7 @@ impl<'d> RunBuilder<'d> {
             },
             column_workspace: None,
             recent: Seen::default(),
+            ordinary: Seen::default(),
             pending_key_bytes: 0,
             frames: Vec::new(),
             storage: Packing::new(pool),
@@ -576,19 +580,21 @@ impl<'d> RunBuilder<'d> {
         )
     }
 
-    /// Replay a rejected column block or shorten the first ordinary
-    /// block after calibration. Leave the last partial block open.
+    /// Replay a rejected block through ordinary cuts or a shorter
+    /// column cut. Leave the last partial block open.
     fn recut(&mut self) {
         let (raw, start) = self.block.take_sealed();
-        self.compressor.set_hint(self.block_target);
-        self.hint_len = self.block_target;
         let view = BlockView::open(&raw[start..]).expect("built block");
         let mut cursor = BlockPosition::new();
         let mut first_record = true;
         while let Some(record) = cursor.next_record(view).expect("built record") {
             let mut p = self.block.project(record.key, record.value);
             while !self.block.is_empty() && self.cuts_before(record.key, record.value, p.after) {
-                self.emit_open_block(true);
+                // A shorter column cut gets one try. On failure the
+                // replay continues through ordinary cuts.
+                let retry = self.columns;
+                self.emit_open_block(!retry);
+                self.columns = retry && self.warm;
                 p = self.block.project(record.key, record.value);
             }
             if !first_record && self.block.is_empty() {
@@ -649,8 +655,62 @@ impl<'d> RunBuilder<'d> {
         }
     }
 
-    /// Seal and encode once. A forced short tail and a singleton before
-    /// calibration tell us nothing about the next cut.
+    /// Compare the first column trial with an ordinary block of the
+    /// same records. The column frame is still available on either
+    /// outcome, including when its rows must go through ordinary cuts.
+    fn ordinary_sample(&mut self) -> Seen {
+        let view = BlockView::open(self.block.sealed()).expect("built block");
+        let mut cursor = BlockPosition::new();
+        let mut sample = BlockBuilder::new();
+        while let Some(row) = cursor.next_record(view).expect("built record") {
+            let p = sample.project(row.key, row.value);
+            if p.after > self.raw_cap && !sample.is_empty() {
+                break;
+            }
+            sample
+                .append_projected(row.key, row.value, p)
+                .expect("one record fits");
+        }
+        let raw = sample.encoded_len();
+        sample.seal_packed(self.compressor.dictionary.is_some());
+        let mut bytes = Vec::new();
+        let (_, start) =
+            self.compressor
+                .encode_zstd(sample.sealed(), sample.sealed_keys_len(), &mut bytes);
+        let (records, values) = sample.sealed_values();
+        Seen {
+            raw,
+            stored: frame::HEADER_LEN + bytes.len() - start,
+            records,
+            values,
+        }
+    }
+
+    /// Compare stored bytes per input byte. Give a short ordinary
+    /// sample credit for the rest of the cut it predicts. Keep that
+    /// price until there is another ordinary observation.
+    fn columns_pay(&mut self, raw: usize, stored: usize) -> bool {
+        let (sample, cut) = if self.calibrated {
+            (self.ordinary, self.block_target)
+        } else {
+            let sample = self.ordinary_sample();
+            let cut = self.raw_cap.min(sample.raw * self.target / sample.stored);
+            (sample, cut)
+        };
+        if stored as u64 * sample.raw.max(cut) as u64 >= sample.stored as u64 * raw as u64 {
+            return false;
+        }
+        if !self.calibrated {
+            self.calibrated = true;
+            self.ordinary = sample;
+            self.recent = sample;
+            self.block_target = self.target_for(sample);
+        }
+        true
+    }
+
+    /// A forced short tail and a singleton before calibration tell
+    /// us nothing about the next cut.
     fn emit_open_block(&mut self, adapt: bool) {
         if self.block.is_empty() {
             return;
@@ -673,9 +733,9 @@ impl<'d> RunBuilder<'d> {
         self.pending_key_bytes = 0;
         let projected = self.block.encoded_len();
         let codec = self.compressor.codec();
-        let adapt = adapt && column_rows == 0;
-        let calibrate = adapt && !self.calibrated && self.block.len() > 1;
-        let (layout, stored) = if codec == Codec::Zstd {
+        let adapt_ordinary = adapt && column_rows == 0;
+        let calibrate = adapt_ordinary && !self.calibrated && self.block.len() > 1;
+        let (layout, start) = if codec == Codec::Zstd {
             if self.hint_len == 0 || calibrate {
                 self.compressor.begin_segment(self.block_target);
                 self.hint_len = self.block_target;
@@ -685,9 +745,10 @@ impl<'d> RunBuilder<'d> {
                 self.compressor.set_hint(self.block_target);
                 self.hint_len = self.block_target;
             }
-            // Only enter on a sixteenfold saving including keys. Once
-            // established, allow local changes in the repeated text.
-            let cap = if self.column_expansion == 0 {
+            // Require a sixteenfold saving including keys on entry. An
+            // oversized trial can establish sharing before the first
+            // column frame is written.
+            let cap = if self.column_expansion == 0 && !self.warm {
                 self.raw_cap.min(projected / 16)
             } else {
                 self.raw_cap
@@ -702,28 +763,27 @@ impl<'d> RunBuilder<'d> {
                 self.recut();
                 return;
             }
-            let (layout, start) = self.compressor.encode_zstd(
+            self.compressor.encode_zstd(
                 self.block.sealed(),
                 self.block.sealed_keys_len(),
                 &mut self.frames,
-            );
-            (layout, &self.frames[start..])
+            )
         } else {
             self.block.seal();
-            (Layout::default(), self.block.sealed())
+            (Layout::default(), 0)
         };
         let len = self.block.sealed().len();
-        let frame_len = frame::HEADER_LEN + stored.len();
+        let frame_len = frame::HEADER_LEN
+            + if codec == Codec::Zstd {
+                self.frames.len() - start
+            } else {
+                len
+            };
         if column_rows != 0 {
             // Limit both work per hit and stored bytes. One hit inflates
             // at most one frame and searches at most eight restart spans.
-            self.column_expansion += settled.1.saturating_sub(len) as u64;
+            let stored_limit = (column_rows * self.target + frame_len / 2) / frame_len;
             self.warm = len * 4 <= projected;
-            let stored_limit = if self.compressor.dictionary.is_some() {
-                (column_rows * self.target + frame_len / 2) / frame_len
-            } else {
-                BlockBuilder::COLUMN_ROWS
-            };
             self.column_rows = if self.warm {
                 stored_limit
                     .min(column_rows * SAMPLE_CHUNK / len)
@@ -731,16 +791,52 @@ impl<'d> RunBuilder<'d> {
             } else {
                 BlockBuilder::COLUMN_ROWS / 2
             };
+            // Once the estimate calls for halving the block, make
+            // one shorter cut now instead of writing the large frame.
+            if frame_len > 2 * self.target {
+                if adapt && self.warm && self.column_rows < column_rows {
+                    self.columns = true;
+                } else {
+                    self.warm = false;
+                    self.cool_columns();
+                }
+                self.recut();
+                return;
+            }
+            if !self.columns_pay(projected, frame_len) {
+                self.warm = false;
+                self.cool_columns();
+                self.recut();
+                return;
+            }
+            // Keep the evidence of sharing for the return to ordinary cuts.
+            self.recent.add(
+                Seen {
+                    raw: projected,
+                    stored: frame_len,
+                    records: column_rows,
+                    values: settled.1,
+                },
+                RECENT_CAPS * self.raw_cap,
+            );
+            self.column_expansion += settled.1.saturating_sub(len) as u64;
         }
         if calibrate {
             self.calibrated = true;
             self.block_target = self.target_for(self.seen(projected, frame_len));
             if self.block_target < projected {
+                self.compressor.set_hint(self.block_target);
+                self.hint_len = self.block_target;
                 self.recut();
                 return;
             }
         }
         let offset = u32::try_from(self.storage.frames_len).expect("bounded run offset");
+        let stored = if codec == Codec::Zstd {
+            &self.frames[start..]
+        } else {
+            self.block.sealed()
+        };
         let header = frame::header(codec, layout, len, stored);
         self.storage.frame_parts(&header, stored);
         self.storage
@@ -751,6 +847,7 @@ impl<'d> RunBuilder<'d> {
         if codec == Codec::Zstd && adapt && self.calibrated && self.raw_target.is_none() {
             let seen = self.seen(projected, frame_len);
             if seen.records == 1 || projected <= self.block_target {
+                self.ordinary.add(seen, RECENT_CAPS * self.raw_cap);
                 self.recent.add(seen, RECENT_CAPS * self.raw_cap);
                 self.block_target = self.target_for(self.recent);
             }
@@ -999,6 +1096,49 @@ mod tests {
             }
             assert!(scan.next_record().unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn column_cuts_limit_stored_bytes_without_a_dictionary() {
+        // The common text shrinks away, but a full directory of varying
+        // fields still takes several times the stored target.
+        let values: Vec<_> = (0..513u64)
+            .map(|i| {
+                let id = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                format!("body={};id={id:016x};", "ab".repeat(400))
+            })
+            .collect();
+        let pack = |target| {
+            let mut b = RunBuilder::with_target_block_compressed(Codec::Zstd, target);
+            for (i, text) in values.iter().enumerate() {
+                b.add(&i.to_be_bytes(), Value::Bytes(text.as_bytes()))
+                    .unwrap();
+            }
+            let run = b.finish();
+            let reopened = Run::recover(run.as_bytes()).unwrap();
+            assert_eq!(reopened.column_expansion(), run.column_expansion());
+            reopened
+        };
+        // At the smaller target even one restart span is too long.
+        assert!(!pack(64).has_columns());
+        let target = 512;
+        let reopened = pack(target);
+        let mut ws = crate::run::ReadWorkspace::new();
+        let first = reopened.sample_block(0, &mut ws).unwrap();
+        assert_ne!(first[0] & crate::block::COLUMNS, 0);
+        for i in 0..reopened.block_count() {
+            if reopened.sample_block(i, &mut ws).unwrap()[0] & crate::block::COLUMNS != 0 {
+                let frame = reopened.view().frame(i).unwrap();
+                assert!(frame::HEADER_LEN + frame.stored.len() <= 2 * target);
+            }
+        }
+        let mut scan = reopened.cursor(&mut ws);
+        for (i, text) in values.iter().enumerate() {
+            let record = scan.next_record().unwrap().unwrap();
+            assert_eq!(record.key, i.to_be_bytes());
+            assert_eq!(record.value, Value::Bytes(text.as_bytes()));
+        }
+        assert!(scan.next_record().unwrap().is_none());
     }
 
     #[test]
