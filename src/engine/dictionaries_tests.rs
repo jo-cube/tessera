@@ -466,6 +466,8 @@ fn small_rewrites_wait_until_as_much_has_arrived_as_was_held() {
     let trainings = &engine.core.resources.dictionary_trainings;
     fill(&engine, &space, 1, false);
     finish_training(&engine);
+    let compare_at = context.state.lock().unwrap().compare_at;
+    assert!(compare_at > context.arrived());
     let due = due_of(&engine, &space).unwrap();
     let mut batch = WriteBatch::new();
     for i in 0..1_000u32 {
@@ -477,6 +479,7 @@ fn small_rewrites_wait_until_as_much_has_arrived_as_was_held() {
         finish_training(&engine);
     }
     assert_eq!(trainings.load(Ordering::Relaxed), 2);
+    assert_eq!(context.state.lock().unwrap().compare_at, compare_at);
 }
 
 #[test]
@@ -488,10 +491,12 @@ fn a_recovered_dictionary_is_judged_again_only_after_new_data() {
     engine.checkpoint_to(&scratch.0).unwrap();
     let reopened = Engine::open(&scratch.0, Options::default()).unwrap();
     let trainings = &reopened.core.resources.dictionary_trainings;
+    let context = context_of(&reopened, &reopened.ks());
     reopened.ks().put(b"z", b"tiny").unwrap();
     reopened.flush().unwrap();
     finish_training(&reopened);
     assert_eq!(trainings.load(Ordering::Relaxed), 0);
+    assert_eq!(context.state.lock().unwrap().compare_at, 0);
     let mut batch = WriteBatch::new();
     for i in 6_000..10_000u32 {
         batch.put(&reopened.ks(), &i.to_be_bytes(), &value(i, 5, false));
@@ -499,6 +504,7 @@ fn a_recovered_dictionary_is_judged_again_only_after_new_data() {
     reopened.ingest_sorted(&batch).unwrap();
     finish_training(&reopened);
     assert_eq!(trainings.load(Ordering::Relaxed), 1);
+    assert!(context.state.lock().unwrap().compare_at > context.arrived());
 }
 
 #[test]
@@ -702,7 +708,7 @@ fn a_close_win_over_plain_encoding_can_fall_short_for_a_replacement() {
 }
 
 #[test]
-fn repeated_numeric_rows_earn_a_dictionary_and_keep_their_logical_size() {
+fn a_keyspace_uses_words_for_numeric_rows_and_retires_them_for_noise() {
     let engine = Engine::in_memory(Options::default()).unwrap();
     let space = engine.keyspace("rows").unwrap();
     let mut batch = WriteBatch::new();
@@ -729,4 +735,22 @@ fn repeated_numeric_rows_earn_a_dictionary_and_keep_their_logical_size() {
             .is_some_and(|d| d.words.is_some())
     );
     assert_eq!(engine.stats().logical_bytes, bytes);
+
+    // Replace the numeric rows with unrelated bytes, well before
+    // turnover alone could call for another comparison of forms.
+    let context = context_of(&engine, &space);
+    let compare_at = context.state.lock().unwrap().compare_at;
+    let due = due_of(&engine, &space).unwrap();
+    while context.arrived() < due {
+        fill(&engine, &space, 1, true);
+    }
+    finish_training(&engine);
+    assert!(context.arrived() < compare_at);
+    assert!(context.active().is_none_or(|d| d.words.is_none()));
+    for i in 0..4096u32 {
+        assert_eq!(
+            space.get(&i.to_be_bytes()).unwrap(),
+            Some(value(i, 1, true))
+        );
+    }
 }

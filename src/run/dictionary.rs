@@ -32,6 +32,9 @@ pub(crate) struct Trained {
 pub(crate) struct DictionaryState {
     pub(crate) active: Option<Arc<SharedDictionary>>,
     pub(crate) trained: Option<Trained>,
+    /// Arrival threshold and best stored fraction since comparing forms.
+    pub(crate) compare_at: u64,
+    pub(crate) stored_fraction: f64,
 }
 
 #[derive(Default, Debug)]

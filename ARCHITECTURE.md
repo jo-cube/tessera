@@ -314,7 +314,15 @@ every tenth thereafter for scoring, then releases the picture and mixes the
 remaining chunks. This spreads files and key ranges across the prefix
 FastCover trains on and the tail it uses to compare results.
 
-The comparison includes a share of [dictionary and prepared table
+The first training with whole examples compares both forms, as does
+the first such training due after recovery. Later trainings refresh the
+current form alone until new input, including overwrites, outweighs the
+volume at comparison by a factor of 50 (the reciprocal of the adoption
+margin), or stored bytes per input byte rise by more than a quarter
+above the best fraction seen since comparison. A superseded training
+leaves these two measurements alone.
+
+The ordinary comparison includes a share of [dictionary and prepared table
 memory](src/run/dictionary.rs). A short result can prompt a second trial
 sized from how much the sample compresses without a dictionary. If a full
 candidate fails to pay for its tables, the worker can try the smallest
@@ -328,7 +336,7 @@ ordinary blocks built from waiting rows. The budget counts decoded bytes.
 Its division between packed and waiting data, growth and turnover use
 original lengths, including bytes reconstructed when reading a value.
 
-The worker also samples whole records within the same byte budget,
+When trying words the worker samples whole records within the same byte budget,
 including space for their keys and offsets. Complete ordinary blocks
 can supply these records after FastCover releases its workspace. For
 partial blocks and word dictionaries the worker collects examples while
@@ -348,7 +356,8 @@ The worker builds runs of the held-out records with the ordinary winner
 dictionary. Word blocks have a [smaller target](docs/options.md#block_size).
 The score multiplies stored space, including the sample's share of the
 serialized dictionary, by estimated read work. A point and a scan of up to
-ten records get equal weight relative to ordinary reads. Each uses the
+ten records get equal weight relative to ordinary reads, or to the
+active word dictionary on a word-only refresh. Each uses the
 median across starting rows, counting the stored frames touched once
 each and the lengths of the selected keys. Rendering adds one unit per
 value length, word and digit pair, with extra units for the kind and

@@ -369,8 +369,18 @@ impl Core {
         if superseded() || !live.load(Ordering::Acquire) {
             return Ok(false);
         }
+        let fraction = holding.stored as f64 / holding.input() as f64;
+        let (incumbent, compare) = {
+            let state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
+            // Use the same relative change as the growth check at a pause.
+            let compare = arrived >= state.compare_at || fraction > state.stored_fraction * 1.25;
+            (state.active.clone(), compare)
+        };
+        let words = incumbent.as_ref().is_some_and(|d| d.words.is_some());
         let mut sample = Sample::default();
-        sample.examples.limit = examples;
+        if compare || words {
+            sample.examples.limit = examples;
+        }
         sample.examples.sample = limit;
         // Share by input weight. A few ungrouped waiting records
         // should not displace most of a packed column sample.
@@ -390,7 +400,7 @@ impl Core {
         // Training outlasts many merges. Let go of what they replace.
         drop(picture);
         let Sample {
-            train,
+            mut train,
             held,
             mut examples,
             deferred,
@@ -404,92 +414,100 @@ impl Core {
         if self.memory_limit.is_none() {
             charge.resize(charge.bytes() + examples.data.capacity());
         }
-        let (train, sizes, offsets) = Sample::training(train);
+        let plain = (compare || !words).then(|| Sample::training(std::mem::take(&mut train)));
         let target = (holding.stored / crate::run::DICTIONARY_MULTIPLE)
             .min(limit / 8)
             .clamp(MIN_DICTIONARY, MAX_DICTIONARY);
-        let raw: usize = held.iter().map(|b| b.len()).sum();
-        let part = raw as f64 / holding.raw().max(raw as u64) as f64;
-        // The held-out chunks bear their part of what the dictionary takes up,
-        // several times its length, so that a small keyspace has a small one.
-        let cost = |dictionary: Option<&Arc<SharedDictionary>>| {
-            let own = dictionary.map_or(0, |d| d.memory());
-            crate::run::dictionary_size(&held, dictionary, self.encoding) as f64 + own as f64 * part
+        let mut active = if let Some((train, sizes, _)) = &plain {
+            let raw: usize = held.iter().map(|b| b.len()).sum();
+            let part = raw as f64 / holding.raw().max(raw as u64) as f64;
+            // The held-out chunks bear their part of what the dictionary takes up,
+            // several times its length, so that a small keyspace has a small one.
+            let cost = |dictionary: Option<&Arc<SharedDictionary>>| {
+                let own = dictionary.map_or(0, |d| d.memory());
+                crate::run::dictionary_size(&held, dictionary, self.encoding) as f64
+                    + own as f64 * part
+            };
+            let none = cost(None);
+            let current = incumbent
+                .as_ref()
+                .filter(|d| d.words.is_none())
+                .map(|d| cost(Some(d)));
+            let better = |new: f64, old: f64| new < old * (1.0 - ADOPTION_GAIN);
+            let mut best = adoption_limit(none, current);
+            let mut active = None;
+            let mut size = target;
+            loop {
+                if superseded() || !live.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                let Some(dict) =
+                    SharedDictionary::train(train, sizes, size, self.chunks.ledger().clone())
+                else {
+                    break;
+                };
+                let new = cost(Some(&dict));
+                let short = dict.bytes.len() < size;
+                if new < best {
+                    best = new;
+                    active = Some(dict);
+                }
+                if size != target || target == MIN_DICTIONARY {
+                    break;
+                }
+                // FastCover can stop early in a stretch with no new matches.
+                // Try a smaller capacity based on how much compressed data
+                // the training sample represents. Keep the better result.
+                size = if short {
+                    let estimated = (none * train.len() as f64 / raw as f64) as usize;
+                    (estimated / crate::run::DICTIONARY_MULTIPLE).max(MIN_DICTIONARY)
+                } else if !better(new, none) {
+                    MIN_DICTIONARY
+                } else {
+                    break;
+                };
+                if size >= target {
+                    break;
+                }
+            }
+            if active.is_none() && current.is_some_and(|old| !better(none, old)) {
+                active = incumbent.clone();
+            }
+            active
+        } else {
+            incumbent.clone()
         };
-        let none = cost(None);
-        let incumbent = context.active();
-        let current = incumbent
-            .as_ref()
-            .filter(|d| d.words.is_none())
-            .map(|d| cost(Some(d)));
-        let better = |new: f64, old: f64| new < old * (1.0 - ADOPTION_GAIN);
-        let mut best = adoption_limit(none, current);
-        let mut active = None;
-        let mut size = target;
-        loop {
-            if superseded() || !live.load(Ordering::Acquire) {
-                return Ok(false);
-            }
-            let Some(dict) =
-                SharedDictionary::train(&train, &sizes, size, self.chunks.ledger().clone())
-            else {
-                break;
-            };
-            let new = cost(Some(&dict));
-            let short = dict.bytes.len() < size;
-            if new < best {
-                best = new;
-                active = Some(dict);
-            }
-            if size != target || target == MIN_DICTIONARY {
-                break;
-            }
-            // FastCover can stop early in a stretch with no new matches.
-            // Try a smaller capacity based on how much compressed data
-            // the training sample represents. Keep the better result.
-            size = if short {
-                let estimated = (none * train.len() as f64 / raw as f64) as usize;
-                (estimated / crate::run::DICTIONARY_MULTIPLE).max(MIN_DICTIONARY)
-            } else if !better(new, none) {
-                MIN_DICTIONARY
-            } else {
-                break;
-            };
-            if size >= target {
-                break;
-            }
-        }
-        // FastCover's workspace is free. Recover complete examples from
-        // the flattened sample, preserving the original holdout split.
+        // Recover complete examples in the original order, whether
+        // FastCover needed a shuffled, flattened copy or not.
         let mut offset = bytes - deferred_bytes;
         for ordinal in deferred {
             let before = ordinal.div_ceil(HELD_OUT_EVERY);
             let test = ordinal.is_multiple_of(HELD_OUT_EVERY);
             let block = if test {
                 &held[before][..]
+            } else if let Some((flat, _, offsets)) = &plain {
+                &flat[offsets[ordinal - before].clone()]
             } else {
-                &train[offsets[ordinal - before].clone()]
+                &train[ordinal - before][..]
             };
             examples
                 .record(block, None, test, offset)
                 .map_err(CompactionError::Read)?;
             offset += block.len();
         }
-        drop((train, sizes, offsets, held));
+        drop((train, plain, held));
         if superseded() || !live.load(Ordering::Acquire) {
             return Ok(false);
         }
-        if active.is_none() && current.is_some_and(|old| !better(none, old)) {
-            active = incumbent.clone();
-        }
         // Compare the pilot against what ordinary columns already
         // achieve before compression, including waiting rows.
-        let ordinary = if incumbent.as_ref().is_some_and(|d| d.words.is_some()) {
+        let ordinary = if words {
             1.0
         } else {
             (holding.raw() as f64 - holding.waiting as f64 * waiting_saving)
                 / holding.input() as f64
         };
+        let compared = compare && !examples.held.is_empty() && !examples.train.is_empty();
         active = examples.choose(
             self,
             holding.input(),
@@ -506,6 +524,16 @@ impl Core {
         self.resources
             .dictionary_trainings
             .fetch_add(1, Ordering::Relaxed);
+        let mut state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if compared {
+            // Revisit once the original volume falls below the adoption
+            // margin relative to new input, including overwrites.
+            state.compare_at =
+                arrived.saturating_add((holding.input() as f64 / ADOPTION_GAIN) as u64);
+            state.stored_fraction = fraction;
+        } else if !compare {
+            state.stored_fraction = state.stored_fraction.min(fraction);
+        }
         if active.as_ref().map(|d| d.id) == incumbent.as_ref().map(|d| d.id) {
             return Ok(false);
         }
@@ -515,11 +543,7 @@ impl Core {
                 .dictionary_adoptions
                 .fetch_add(1, Ordering::Relaxed);
         }
-        context
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .active = active;
+        state.active = active;
         Ok(true)
     }
 }
@@ -532,9 +556,9 @@ struct Trial {
 
 impl Trial {
     /// Give a point and a short scan equal votes, independent of their
-    /// absolute costs. The ordinary run supplies the unit for each.
-    fn price(&self, plain: &Self) -> f64 {
-        self.space * (self.one / plain.one + self.ten / plain.ten) / 2.0
+    /// absolute costs. The baseline run supplies the unit for each.
+    fn price(&self, baseline: &Self) -> f64 {
+        self.space * (self.one / baseline.one + self.ten / baseline.ten) / 2.0
     }
 }
 
@@ -544,26 +568,30 @@ impl Examples {
         core: &Core,
         total: u64,
         target: usize,
-        plain: Option<Arc<SharedDictionary>>,
+        baseline: Option<Arc<SharedDictionary>>,
         current: Option<&Arc<SharedDictionary>>,
         ordinary: f64,
     ) -> Option<Arc<SharedDictionary>> {
         let old = current.filter(|d| d.words.is_some());
         if self.held.is_empty() || self.train.is_empty() {
-            return old.cloned().or(plain);
+            return old.cloned().or(baseline);
         }
         let data = &self.data;
         self.held.sort_unstable_by_key(|r| r.row(data).0);
         self.held.dedup_by_key(|r| r.row(data).0);
         let candidate =
             self.candidate(core, target, old.and_then(|d| d.words.as_deref()), ordinary);
-        if candidate.is_none() && old.is_none() {
-            return plain;
+        // On a word-only refresh the incumbent supplies both read units.
+        let refresh = baseline.as_ref().is_some_and(|d| d.words.is_some());
+        if candidate.is_none() && (old.is_none() || refresh) {
+            return baseline;
         }
-        let base = self.trial(core, total, plain.as_ref());
+        let base = self.trial(core, total, baseline.as_ref());
         let mut best = base.space;
-        let mut choice = plain;
-        if let Some(d) = old {
+        let mut choice = baseline;
+        if let Some(d) = old
+            && !refresh
+        {
             let keep = self.trial(core, total, Some(d)).price(&base);
             if keep * (1.0 - ADOPTION_GAIN) <= best {
                 best = keep;
