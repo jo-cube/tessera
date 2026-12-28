@@ -251,6 +251,13 @@ take more space than the same records in packed blocks. Overwrites can
 leave several versions in memory at once. Even after a merge releases
 those versions, the allocator can keep their pages.
 
+With the default compression, a keyspace can learn
+[repeated text and number spellings](../ARCHITECTURE.md#dictionary-training)
+from its own records. Allow time for training and rewriting older files
+when measuring the saving. Include a mix of document types and sizes.
+A point read can benefit from smaller blocks while a long scan pays to
+reconstruct every value. Measure both alongside short scans.
+
 1. **During loading**, replay a representative history at the intended
    scale, with the same writer and worker counts, batches, readers and
    snapshot lifetimes. Include deletes and bursts of replacements. Sample

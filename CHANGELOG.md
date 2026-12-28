@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+**Rebuild stores in a fresh directory before upgrading.** Manifest 8
+changes dictionary files. Opening a manifest 7 checkpoint returns
+`ErrorKind::Corruption`. Follow the
+[migration steps](docs/releases.md#moving-to-a-new-format).
+
+- Default compression can learn repeated text and numeric fields within
+  values. The engine [compares layouts](ARCHITECTURE.md#dictionary-training)
+  per keyspace and can change its choice as records turn over.
+
 - `Engine::open_existing` requires a committed checkpoint. A missing
   directory or `CURRENT` returns `ErrorKind::NotFound` without creating files.
 - `Keyspace::options()` returns the current settings for use with

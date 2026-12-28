@@ -138,6 +138,10 @@ address field. Otherwise a reference selects a source, page and slot.
 Deletes and empty values use no page. [Value pages](src/run/waiting/values.rs)
 hold up to 64 slots and normally fit in 32 KiB. Fixed-width values can
 use shorter pages and a large value can occupy a page alone.
+With a [word dictionary](#dictionary-training), flush packs the values
+before cutting pages. The keys keep original lengths. Slots 1 through 63
+use a directory of packed ends, leaving slot 0 for a large value alone.
+Inline values, empty values and deletes keep their usual representation.
 
 A **merge** combines eight available neighbouring rows at the same merge
 level, for up to two levels. It assigns new local source numbers to
@@ -319,11 +323,45 @@ than 2% and still beats the current choice after raising the candidate's
 estimate and lowering the current one by 2% each. The engine can also
 retire an active dictionary.
 
-Both layouts share the keyspace dictionary. Training sees the actual
-packed blocks, including their columns, and ordinary blocks built from
-waiting rows. The sample budget counts decoded bytes. Its division
-between packed and waiting data, growth and turnover account for the
-bytes reconstructed from columns.
+The chunk sample sees packed blocks, including their columns, and
+ordinary blocks built from waiting rows. The budget counts decoded bytes.
+Its division between packed and waiting data, growth and turnover use
+original lengths, including bytes reconstructed when reading a value.
+
+Alongside the chunks the worker samples whole records for a second
+comparison. It spreads the records across the sample and caps their
+budget at half the trainer workspace. A small pilot must shrink a held-out
+value before the worker learns a [word table](src/run/words.rs) from
+the training records. If their packed values shrink in total it trains
+a Zstandard dictionary on those bytes. One dictionary ID covers both
+the table and the compression dictionary.
+
+The worker builds real runs of the held-out records with the ordinary
+winner (including column trials), the word candidate and any active word
+dictionary. A word candidate uses ordinary blocks with a
+[smaller target](docs/options.md#block_size). It must beat the preceding
+choice by more than 2% on both stored space with its share of prepared
+memory and an estimate of space plus read work. The estimate adds one
+average frame per ten records for a scan crossing a block boundary.
+Reconstruction adds eight bytes per record and one per sixteen decoded
+block bytes. The current word dictionary gets a 2% allowance on both
+measures.
+
+Each value stands alone. A word supplies the text before a number and
+its spelling rule, or the remaining text. An unknown word travels inline.
+Integers, exact decimal spellings, calendar dates and matching digits at
+the ends of the key can supply fields. A repeated group describes up to
+64 fields once, with constants, strides, differences or absolute numbers.
+If that would not shrink the value, a zero marker precedes the original
+bytes. This extra byte is allowed only in the stored representation.
+Empty values stay empty.
+
+A gather or fold can copy a winning packed value under the same dictionary
+ID. With a different ID it reconstructs that value for the new builder.
+Readers reconstruct just the selected values into reusable scratch.
+Recovery checks the spellings, references, counts and original lengths
+without reserving the claimed output size. Later reads rely on the frame
+checksum and the checked representation.
 
 Growth or turnover can trigger a new trial. A pause can defer gathers for
 a fresh sample, unless flush pressure requires progress. A superseded trial
@@ -428,9 +466,11 @@ the estimate.
 
 ## Checkpoints
 
-The [manifest](src/engine/checkpoint/manifest.rs) is version 7,
+The [manifest](src/engine/checkpoint/manifest.rs) is version 8,
 [packed runs](src/run/mod.rs) version 9 and [tables](src/engine/checkpoint/tables.rs)
-version 2. See [directory layout and recovery decisions](docs/guide.md#opening-and-backups)
+version 2. Dictionary files (`TSRDICT2`) store the ordered word spellings
+after the compression dictionary under the same checksum. Recovery
+rebuilds the lookup tables. See [directory layout and recovery decisions](docs/guide.md#opening-and-backups)
 and [migration](docs/releases.md#moving-to-a-new-format).
 
 1. [Serialize checkpoints](src/engine/handle.rs) and read the committed
