@@ -741,6 +741,14 @@ fn a_close_win_over_plain_encoding_can_fall_short_for_a_replacement() {
 }
 
 #[test]
+fn a_close_refusal_is_provisional_until_the_sample_is_full() {
+    assert!(retry_words(MIN_SAMPLE, 100.0, 110.0));
+    assert!(retry_words(MAX_SAMPLE - 1, 100.0, 100.0));
+    assert!(!retry_words(MAX_SAMPLE, 100.0, 110.0));
+    assert!(!retry_words(MIN_SAMPLE, 75.0, 100.0));
+}
+
+#[test]
 fn replacing_word_codes_requires_a_quarter_better_score() {
     let rows = |v| std::iter::repeat_n((&[][..], v), 2);
     let old = Words::learn(rows(b"count".as_slice())).unwrap();
@@ -845,6 +853,6 @@ fn a_retired_word_list_sets_no_replacement_margin() {
     let price = |d| rows.trial(core, total, Some(d)).price(&plain) / plain.space;
     assert!(price(&old) > 1.0 / (1.0 - ADOPTION_GAIN));
     assert!((1.0 - CLEAR_CHANGE..1.0 - ADOPTION_GAIN).contains(&price(&new)));
-    let chosen = rows.choose(core, total, Some(new), None, Some(&old));
+    let (chosen, _) = rows.choose(core, total, Some(new), None, Some(&old));
     assert!(chosen.is_some_and(|d| d.words.is_some() && d.id != old.id));
 }

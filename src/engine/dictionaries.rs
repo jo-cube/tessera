@@ -542,7 +542,7 @@ impl Core {
         let target = (holding.stored / crate::run::DICTIONARY_MULTIPLE)
             .min(limit / 8)
             .clamp(MIN_DICTIONARY, MAX_DICTIONARY);
-        let mut active = if let Some((train, sizes, _)) = &plain {
+        let active = if let Some((train, sizes, _)) = &plain {
             let raw: usize = held.iter().map(|b| b.len()).sum();
             let part = raw as f64 / holding.raw().max(raw as u64) as f64;
             // The held-out chunks bear their part of what the dictionary takes up,
@@ -646,7 +646,8 @@ impl Core {
         }
         drop(picture);
         let candidate = candidate.and_then(|train| examples.fit(self, target, train));
-        active = examples.choose(self, holding.input(), candidate, active, incumbent.as_ref());
+        let (active, retry) =
+            examples.choose(self, holding.input(), candidate, active, incumbent.as_ref());
         let _catalog = self.write_shared();
         if superseded() || !live.load(Ordering::Acquire) {
             return Ok(false);
@@ -657,10 +658,13 @@ impl Core {
             .fetch_add(1, Ordering::Relaxed);
         let mut state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
         if compared {
-            // Revisit once the original volume falls below the adoption
-            // margin relative to new input, including overwrites.
-            state.compare_at =
-                arrived.saturating_add((holding.input() as f64 / ADOPTION_GAIN) as u64);
+            state.compare_at = if retry {
+                0
+            } else {
+                // Revisit once the original volume falls below the adoption
+                // margin relative to new input, including overwrites.
+                arrived.saturating_add((holding.input() as f64 / ADOPTION_GAIN) as u64)
+            };
             state.stored_fraction = fraction;
         } else if !compare {
             state.stored_fraction = state.stored_fraction.min(fraction);
@@ -677,6 +681,10 @@ impl Core {
         state.active = active;
         Ok(true)
     }
+}
+
+fn retry_words(sample: usize, ordinary: f64, price: f64) -> bool {
+    sample < MAX_SAMPLE && ordinary > price * (1.0 - CLEAR_CHANGE)
 }
 
 fn replace_dictionary(old: Option<&Words>, new: Option<&Words>, best: f64, price: f64) -> bool {
@@ -711,15 +719,15 @@ impl Examples {
         candidate: Option<Arc<SharedDictionary>>,
         baseline: Option<Arc<SharedDictionary>>,
         current: Option<&Arc<SharedDictionary>>,
-    ) -> Option<Arc<SharedDictionary>> {
+    ) -> (Option<Arc<SharedDictionary>>, bool) {
         let old = current.filter(|d| d.words.is_some());
         if self.held.is_empty() || self.train.is_empty() {
-            return old.cloned().or(baseline);
+            return (old.cloned().or(baseline), false);
         }
         // On a word-only refresh the incumbent supplies both read units.
         let refresh = baseline.as_ref().is_some_and(|d| d.words.is_some());
         if candidate.is_none() && (old.is_none() || refresh) {
-            return baseline;
+            return (baseline, false);
         }
         let base = self.trial(core, total, baseline.as_ref());
         let mut best = base.space;
@@ -741,10 +749,16 @@ impl Examples {
                 Some(c) => replace_dictionary(c.words.as_deref(), d.words.as_deref(), best, price),
             };
             if adopt {
-                return Some(d);
+                return (Some(d), false);
             }
+            // Accepted words get another trial on every refresh. A close
+            // loss against ordinary blocks deserves one too while the
+            // whole-record sample is still growing.
+            let retry = choice.as_ref().is_none_or(|d| d.words.is_none())
+                && retry_words(self.sample, best, price);
+            return (choice, retry);
         }
-        choice
+        (choice, false)
     }
 
     fn trial(&self, core: &Core, total: u64, dict: Option<&Arc<SharedDictionary>>) -> Trial {

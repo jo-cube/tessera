@@ -315,7 +315,9 @@ remaining chunks. This spreads files and key ranges across the prefix
 FastCover trains on and the tail it uses to compare results.
 
 The first training with whole examples compares both forms, as does
-the first such training due after recovery. Later trainings refresh the
+the first such training due after recovery. If ordinary blocks win by
+less than a quarter of the word candidate’s score on a sample below the
+maximum budget, the next training compares both again. Otherwise it refreshes the
 current form alone until new input, including overwrites, outweighs the
 volume at comparison by a factor of 50 (the reciprocal of the adoption
 margin), or stored bytes per input byte rise by more than a quarter
