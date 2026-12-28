@@ -591,6 +591,39 @@ fn uncompressed_writes_do_not_schedule_dictionary_refreshes() {
 }
 
 #[test]
+fn packed_training_counts_encoded_values_and_skips_held_blocks() {
+    let value = b"count=1234;".repeat(64);
+    let words = Words::learn(std::iter::once((&b""[..], value.as_slice()))).unwrap();
+    let packed = Packer::default().pack(&words, b"", &value).to_vec();
+    let limit = crate::run::SAMPLE_CHUNK;
+    let mut sample = Sample {
+        packed: Some(PackedTraining::new(words, limit)),
+        ..Sample::default()
+    };
+    let mut block = crate::block::BlockBuilder::new();
+    for i in 0..100u32 {
+        let v = if (i as usize).is_multiple_of(HELD_OUT_EVERY) {
+            b"held".as_slice()
+        } else {
+            &value
+        };
+        block.append(&i.to_be_bytes(), Value::Bytes(v)).unwrap();
+        block.seal();
+        sample.observe(block.sealed(), None, limit).unwrap();
+        sample.push(block.sealed());
+        block.clear_sealed();
+    }
+    let mut train = sample.packed.unwrap();
+    let n = 100 - 100 / HELD_OUT_EVERY;
+    assert_eq!(train.data, packed.repeat(n));
+    assert_eq!(train.sizes, vec![packed.len(); n]);
+    assert!(train.raw > limit as u64);
+    assert!(sample.train.is_empty() && sample.held.is_empty());
+    while train.push(b"", &value, value.len(), None) {}
+    assert!(train.data.capacity() + train.sizes.capacity() * size_of::<usize>() <= limit);
+}
+
+#[test]
 fn both_parts_of_the_training_buffer_span_the_key_ranges() {
     let mut sample = Sample::default();
     let mut expected = Vec::new();
@@ -801,9 +834,9 @@ fn a_retired_word_list_sets_no_replacement_margin() {
     let gap = vec![b'x'; MAX_DICTIONARY - 4];
     let full = Words::learn(std::iter::repeat_n((&[][..], gap.as_slice()), 2)).unwrap();
     assert_eq!(full.bytes.len(), MAX_DICTIONARY);
-    let new = rows
-        .candidate(core, MIN_DICTIONARY, Some(&full), 1.0)
-        .unwrap();
+    rows.sample = rows.data.len() + rows.train.len() * size_of::<usize>();
+    let sample = rows.candidate(Some(&full), 1.0).unwrap();
+    let new = rows.fit(core, MIN_DICTIONARY, sample).unwrap();
     let old = SharedDictionary::new(1, new.bytes.to_vec(), core.chunks.ledger().clone())
         .unwrap()
         .with_words(full);
@@ -812,6 +845,6 @@ fn a_retired_word_list_sets_no_replacement_margin() {
     let price = |d| rows.trial(core, total, Some(d)).price(&plain) / plain.space;
     assert!(price(&old) > 1.0 / (1.0 - ADOPTION_GAIN));
     assert!((1.0 - CLEAR_CHANGE..1.0 - ADOPTION_GAIN).contains(&price(&new)));
-    let chosen = rows.choose(core, total, MIN_DICTIONARY, None, Some(&old), 1.0);
+    let chosen = rows.choose(core, total, Some(new), None, Some(&old));
     assert!(chosen.is_some_and(|d| d.words.is_some() && d.id != old.id));
 }

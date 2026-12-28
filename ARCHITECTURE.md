@@ -310,7 +310,7 @@ Neither mechanism makes writes durable.
 One worker at a time [trains](src/engine/dictionaries.rs) for a live
 keyspace using Zstandard. It [samples](src/engine/catalog/sampling.rs)
 packed and waiting data in bounded chunks. It keeps the first chunk and
-every tenth thereafter for scoring, then releases the picture and mixes the
+every tenth thereafter for scoring, then mixes the
 remaining chunks. This spreads files and key ranges across the prefix
 FastCover trains on and the tail it uses to compare results.
 
@@ -345,6 +345,13 @@ sample, a pilot must shrink a held-out value. When comparing with ordinary
 columns the pilot must beat their saving across the held-out rows. The worker
 uses observed expansion in packed files and tries a contiguous column
 cut in the first waiting file, since spacing the rows can hide sharing.
+
+If whole examples skipped training rows, the worker walks the same sample
+again after freeing the chunk buffers. It skips the same held-out blocks,
+copies compatible packed values and packs the rest one at a time. Packed
+bytes and their lengths share one sample budget. The word list and scoring
+still use the bounded whole examples. The worker releases the picture
+before training Zstandard on packed values.
 
 If packing shrinks the training values in total, the worker tries the
 same Zstandard capacity as for ordinary blocks. A short dictionary can
