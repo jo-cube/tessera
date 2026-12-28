@@ -185,9 +185,10 @@ A column block holds at most eight key restart spans. The builder
 estimates how many rows fit in 16 KiB decoded and in the stored target.
 Above twice the stored target it can try a shorter cut once. It keeps
 columns only when their cost per input byte beats its estimate for
-ordinary blocks. For the first estimate it can pack a prefix of the
-trial. The measured ratio of accepted columns also informs the next
-ordinary cut.
+ordinary blocks. Until an ordinary cut supplies that price, the builder
+packs an ordinary prefix of the trial and uses its layout to estimate
+the next cut. Accepted columns inform later cuts but never set their
+own price to beat.
 
 A hit needs only one group description and one reconstructed value.
 Within a block the cursor keeps a running count per group and the next

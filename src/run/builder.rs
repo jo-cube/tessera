@@ -215,7 +215,7 @@ impl<'d> RunBuilder<'d> {
     /// - Values so large that this would leave fewer than four records to
     ///   share the cost of a block: leave a fifth of the target free for
     ///   variation, but keep room for four average records if they fit.
-    fn target_for(&self, seen: Seen) -> usize {
+    fn target_for(&self, seen: Seen, gains_from_length: bool) -> usize {
         let filled = self.target.saturating_mul(seen.raw) / seen.stored.max(1);
         let others = 2 * self.target;
         let target = if self.compressor.dictionary.is_none() || seen.values == 0 {
@@ -223,7 +223,7 @@ impl<'d> RunBuilder<'d> {
         } else if others.saturating_mul(seen.records) < 3 * seen.values {
             let four = seen.raw.saturating_mul(4) / seen.records;
             (filled / 5 * 4).max(four.min(filled))
-        } else if self.block.sealed_gains_from_length() {
+        } else if gains_from_length {
             filled
         } else {
             let record = seen.raw / seen.records;
@@ -658,7 +658,7 @@ impl<'d> RunBuilder<'d> {
     /// Compare the first column trial with an ordinary block of the
     /// same records. The column frame is still available on either
     /// outcome, including when its rows must go through ordinary cuts.
-    fn ordinary_sample(&mut self) -> Seen {
+    fn ordinary_sample(&mut self) -> (Seen, bool) {
         let view = BlockView::open(self.block.sealed()).expect("built block");
         let mut cursor = BlockPosition::new();
         let mut sample = BlockBuilder::new();
@@ -678,34 +678,36 @@ impl<'d> RunBuilder<'d> {
             self.compressor
                 .encode_zstd(sample.sealed(), sample.sealed_keys_len(), &mut bytes);
         let (records, values) = sample.sealed_values();
-        Seen {
+        let seen = Seen {
             raw,
             stored: frame::HEADER_LEN + bytes.len() - start,
             records,
             values,
-        }
+        };
+        (seen, sample.sealed_gains_from_length())
     }
 
     /// Compare stored bytes per input byte. Give a short ordinary
     /// sample credit for the rest of the cut it predicts. Keep that
     /// price until there is another ordinary observation.
     fn columns_pay(&mut self, raw: usize, stored: usize) -> bool {
-        let (sample, cut) = if self.calibrated {
-            (self.ordinary, self.block_target)
-        } else {
-            let sample = self.ordinary_sample();
-            let cut = self.raw_cap.min(sample.raw * self.target / sample.stored);
-            (sample, cut)
+        let cheaper = |sample: Seen, cut: usize| {
+            stored as u64 * (sample.raw.max(cut) as u64) < sample.stored as u64 * raw as u64
         };
-        if stored as u64 * sample.raw.max(cut) as u64 >= sample.stored as u64 * raw as u64 {
+        // Calibration can recut the entire first block into extended
+        // prefixes. Those cuts tell us no ordinary price.
+        if self.ordinary.records != 0 {
+            return cheaper(self.ordinary, self.block_target);
+        }
+        let (sample, gains_from_length) = self.ordinary_sample();
+        let cut = self.raw_cap.min(sample.raw * self.target / sample.stored);
+        if !cheaper(sample, cut) {
             return false;
         }
-        if !self.calibrated {
-            self.calibrated = true;
-            self.ordinary = sample;
-            self.recent = sample;
-            self.block_target = self.target_for(sample);
-        }
+        self.calibrated = true;
+        self.ordinary = sample;
+        self.recent = sample;
+        self.block_target = self.target_for(sample, gains_from_length);
         true
     }
 
@@ -823,7 +825,10 @@ impl<'d> RunBuilder<'d> {
         }
         if calibrate {
             self.calibrated = true;
-            self.block_target = self.target_for(self.seen(projected, frame_len));
+            self.block_target = self.target_for(
+                self.seen(projected, frame_len),
+                self.block.sealed_gains_from_length(),
+            );
             if self.block_target < projected {
                 self.compressor.set_hint(self.block_target);
                 self.hint_len = self.block_target;
@@ -849,7 +854,8 @@ impl<'d> RunBuilder<'d> {
             if seen.records == 1 || projected <= self.block_target {
                 self.ordinary.add(seen, RECENT_CAPS * self.raw_cap);
                 self.recent.add(seen, RECENT_CAPS * self.raw_cap);
-                self.block_target = self.target_for(self.recent);
+                self.block_target =
+                    self.target_for(self.recent, self.block.sealed_gains_from_length());
             }
         }
         push_index(
@@ -1139,6 +1145,49 @@ mod tests {
             assert_eq!(record.value, Value::Bytes(text.as_bytes()));
         }
         assert!(scan.next_record().unwrap().is_none());
+    }
+
+    #[test]
+    fn an_ordinary_sample_sets_the_cut_from_its_own_layout() {
+        let dictionary = crate::run::tests::dictionary::trained(7, Ledger::new());
+        let mut b = RunBuilder::new(Codec::Zstd);
+        b.set_dictionary(Some(&dictionary));
+        for i in 0..128u8 {
+            let key = format!("{i:03}-{i}");
+            let text = format!("body={};n={key};", "ab".repeat(290));
+            b.add(key.as_bytes(), Value::Bytes(text.as_bytes()))
+                .unwrap();
+        }
+        b.flush_open_block();
+        assert!(b.column_expansion > 0);
+        // The ordinary prefix has small values of different lengths.
+        // It pays for decoding its other values even though the column
+        // header carries a common tag.
+        let sample = b.ordinary;
+        let expected = sample.raw / sample.records + 2 * b.target * sample.raw / sample.values;
+        assert_eq!(b.block_target, expected);
+    }
+
+    #[test]
+    fn an_extended_first_cut_leaves_columns_a_price_to_beat() {
+        let mut b = RunBuilder::with_target_block_compressed(Codec::Zstd, 128);
+        let mut rng = crate::test_support::Rng(33);
+        let text: Vec<u8> = (0..4000).map(|_| rng.next() as u8).collect();
+        // One copy nearly fills the raw cap's first half. The two
+        // together calibrate below a single row but share their prefix,
+        // so the extended pair contributes no ordinary observation.
+        for i in 0..2 {
+            b.add(&[i], Value::Bytes(&text)).unwrap();
+        }
+        for i in 2..130 {
+            b.add(&[i], Value::Bytes(&[7; 512])).unwrap();
+        }
+        assert!(b.calibrated);
+        assert_eq!(b.ordinary.records, 0);
+        let run = b.finish();
+        let run = Run::recover(run.as_bytes()).unwrap();
+        assert!(run.has_columns());
+        assert_eq!(run.len(), 130);
     }
 
     #[test]
