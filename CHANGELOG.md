@@ -9,7 +9,8 @@ changes dictionary files. Opening a manifest 7 checkpoint returns
 
 - Default compression can learn repeated text and numeric fields within
   values. The engine [compares layouts](ARCHITECTURE.md#dictionary-training)
-  per keyspace and can change its choice as records turn over.
+  per keyspace using stored size and estimated read work. It can change
+  its choice as records turn over.
 
 - `Engine::open_existing` requires a committed checkpoint. A missing
   directory or `CURRENT` returns `ErrorKind::NotFound` without creating files.

@@ -467,6 +467,7 @@ fn numeric(kind: u8) -> bool {
 pub(crate) struct Packer {
     parts: Vec<Part>,
     pub(crate) out: Vec<u8>,
+    pub(crate) render: usize,
 }
 
 impl Packer {
@@ -476,6 +477,7 @@ impl Packer {
 
     pub(crate) fn pack(&mut self, words: &Words, key: &[u8], v: &[u8]) -> &[u8] {
         self.out.clear();
+        self.render = 0;
         if v.is_empty() {
             return &self.out;
         }
@@ -500,6 +502,7 @@ impl Packer {
                 previous = Some((t.word, h, id));
                 (h, id)
             };
+            self.render += 1 + usize::from(numeric(t.word.kind)) + 2 * usize::from(id == 0);
             let start = t.word.gap.as_ptr() as usize - v.as_ptr() as usize;
             let part = Part {
                 n: t.n,
@@ -526,6 +529,7 @@ impl Packer {
         }
         if self.out.len() >= v.len() {
             self.out.clear();
+            self.render = 0;
             self.out.reserve_exact(v.len() + 1);
             self.out.push(0);
             self.out.extend_from_slice(v);

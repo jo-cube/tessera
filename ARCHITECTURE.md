@@ -328,24 +328,25 @@ ordinary blocks built from waiting rows. The budget counts decoded bytes.
 Its division between packed and waiting data, growth and turnover use
 original lengths, including bytes reconstructed when reading a value.
 
-Alongside the chunks the worker samples whole records for a second
-comparison. It spreads the records across the sample and caps their
-budget at half the trainer workspace. A small pilot must shrink a held-out
-value before the worker learns a [word table](src/run/words.rs) from
-the training records. If their packed values shrink in total it trains
-a Zstandard dictionary on those bytes. One dictionary ID covers both
-the table and the compression dictionary.
+The worker also samples whole records within the same byte budget,
+including space for their keys and offsets. Complete ordinary blocks
+can supply these records after FastCover releases its workspace. For
+partial blocks and word dictionaries the worker collects examples while
+sampling. A small pilot must shrink a held-out value before the worker
+learns a [word table](src/run/words.rs). If packing shrinks the training
+values in total, it tries the same Zstandard capacity as for ordinary
+blocks. A short dictionary can prompt a second trial sized from the
+packed sample. One dictionary ID covers both tables.
 
-The worker builds real runs of the held-out records with the ordinary
-winner (including column trials), the word candidate and any active word
-dictionary. A word candidate uses ordinary blocks with a
-[smaller target](docs/options.md#block_size). It must beat the preceding
-choice by more than 2% on both stored space with its share of prepared
-memory and an estimate of space plus read work. The estimate adds one
-average frame per ten records for a scan crossing a block boundary.
-Reconstruction adds eight bytes per record and one per sixteen decoded
-block bytes. The current word dictionary gets a 2% allowance on both
-measures.
+The worker builds runs of the held-out records with the ordinary winner
+(including column trials), the word candidate and any active word
+dictionary. Word blocks have a [smaller target](docs/options.md#block_size).
+The score multiplies stored space, including the sample's share of the
+serialized dictionary, by estimated read work. A point and a scan of up to
+ten records get equal weight relative to ordinary reads. Each uses the
+median across starting rows, counting the stored frames touched once
+each and the operations needed to render the selected values. A change
+must improve the score by more than 2%.
 
 Each value stands alone. A word supplies the text before a number and
 its spelling rule, or the remaining text. An unknown word travels inline.

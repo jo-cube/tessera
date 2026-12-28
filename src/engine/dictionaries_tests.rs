@@ -599,7 +599,7 @@ fn both_parts_of_the_training_buffer_span_the_key_ranges() {
     for (i, held) in sample.held.iter().enumerate() {
         assert_eq!(held[0] as usize, i * HELD_OUT_EVERY);
     }
-    let (train, sizes) = Sample::training(sample.train);
+    let (train, sizes, _) = Sample::training(sample.train);
     let mut rest = train.as_slice();
     let mut order = Vec::new();
     for len in sizes {

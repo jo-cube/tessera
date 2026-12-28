@@ -254,7 +254,9 @@ those versions, the allocator can keep their pages.
 With the default compression, a keyspace can learn
 [repeated text and number spellings](../ARCHITECTURE.md#dictionary-training)
 from its own records. Allow time for training and rewriting older files
-when measuring the saving. Include a mix of document types and sizes.
+when measuring the saving. The choice weighs stored space against the
+work of single reads and short scans. Include a mix of document types
+and sizes.
 A point read can benefit from smaller blocks while a long scan pays to
 reconstruct every value. Measure both alongside short scans.
 
