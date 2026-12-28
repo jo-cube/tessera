@@ -142,6 +142,10 @@ impl SharedDictionary {
         Self::new(id, bytes, ledger)
     }
 
+    pub(crate) fn stored_len(&self) -> usize {
+        self.bytes.len() + self.words.as_ref().map_or(0, |w| w.bytes.len())
+    }
+
     /// Bytes held by the dictionary, its copies and its prepared tables.
     pub(crate) fn memory(&self) -> usize {
         self.charge.bytes()

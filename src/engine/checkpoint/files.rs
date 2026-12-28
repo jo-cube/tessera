@@ -215,9 +215,7 @@ const SEALED: u32 = 0x2144_df1c;
 /// The length and checksum of `dictionary`'s file.
 pub(super) fn dictionary_stamp(dictionary: &SharedDictionary) -> Stamp {
     (
-        (dictionary.bytes.len()
-            + dictionary.words.as_ref().map_or(0, |w| w.bytes.len())
-            + DICTIONARY_OVERHEAD) as u64,
+        (dictionary.stored_len() + DICTIONARY_OVERHEAD) as u64,
         SEALED,
     )
 }

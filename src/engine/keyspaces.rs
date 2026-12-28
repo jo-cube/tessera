@@ -406,7 +406,7 @@ pub(super) struct KeyspaceState {
 
 impl KeyspaceState {
     pub(super) fn dictionary_storage(&self) -> usize {
-        self.dictionaries.active().map_or(0, |d| d.bytes.len())
+        self.dictionaries.active().map_or(0, |d| d.stored_len())
     }
 
     pub(super) fn prefix_filter(&self) -> PrefixFilter {

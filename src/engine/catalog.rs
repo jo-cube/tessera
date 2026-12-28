@@ -456,7 +456,7 @@ impl Picture {
         let mut bytes = 0;
         let mut count = |d: &Arc<crate::run::SharedDictionary>| {
             if seen.insert(d.id) {
-                bytes += d.bytes.len();
+                bytes += d.stored_len();
             }
         };
         if let Some(active) = space.dictionaries.active() {

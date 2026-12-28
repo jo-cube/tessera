@@ -407,8 +407,9 @@ pub(crate) fn validate(
                     crate::run::frame::Frame::parse(start, header, stored).map_err(|_| Data)?;
                 let len = frame.decoded_len;
                 if frame.layout.keys.is_some()
-                    || len < m.bytes()
-                    || len > values::TARGET && (m.slot() != 0 || m.bytes() != len)
+                    || m.words(stream).is_none()
+                        && (len < m.bytes()
+                            || len > values::TARGET && (m.slot() != 0 || m.bytes() != len))
                 {
                     return Err(Data);
                 }
@@ -420,7 +421,20 @@ pub(crate) fn validate(
                 }
             }
         }
-        values.load(&pos).map_err(|_| Data)?;
+        let v = values
+            .0
+            .value(std::slice::from_ref(stream), 0, m)
+            .map_err(|_| Data)?;
+        if let Value::Bytes(bytes) = v
+            && let Some(d) = m.words(stream)
+            && d.words
+                .as_ref()
+                .unwrap()
+                .validate(key, bytes, &mut values.1)
+                != Some(m.bytes())
+        {
+            return Err(Data);
+        }
         if pos.advance().map_err(|_| Data)? != (row + 1 < stream.n) {
             return Err(Data);
         }

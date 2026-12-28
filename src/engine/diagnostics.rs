@@ -201,8 +201,8 @@ fn waiting_files(
                 stripe.raw += keys.weight as usize;
                 for d in keys.dictionaries() {
                     if dictionaries.insert(d.id) {
-                        stripe.dictionaries += d.bytes.len();
-                        stripe.physical += d.memory() - d.bytes.len();
+                        stripe.dictionaries += d.stored_len();
+                        stripe.physical += d.memory() - d.stored_len();
                     }
                 }
             }
@@ -246,8 +246,8 @@ pub fn stripes(engine: &Engine) -> Vec<StripeMemory> {
                 if let Some(dictionary) = run.dictionary()
                     && dictionaries.insert(dictionary.id)
                 {
-                    stripe.dictionaries += dictionary.bytes.len();
-                    stripe.physical += dictionary.memory() - dictionary.bytes.len();
+                    stripe.dictionaries += dictionary.stored_len();
+                    stripe.physical += dictionary.memory() - dictionary.stored_len();
                 }
             }
             stripe
@@ -259,8 +259,8 @@ pub fn stripes(engine: &Engine) -> Vec<StripeMemory> {
             && dictionaries.insert(dictionary.id)
         {
             let stripe = stripes.last_mut().expect("a slot for waiting files");
-            stripe.dictionaries += dictionary.bytes.len();
-            stripe.physical += dictionary.memory() - dictionary.bytes.len();
+            stripe.dictionaries += dictionary.stored_len();
+            stripe.physical += dictionary.memory() - dictionary.stored_len();
         }
     }
     stripes

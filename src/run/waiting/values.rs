@@ -101,7 +101,8 @@ impl Source {
         let (header, stored) = slice.split_first_chunk().ok_or_else(invalid)?;
         let mut f = Frame::parse(start, header, stored)?;
         f.verify_checksum()?;
-        if f.layout.keys.is_some() || f.decoded_len > MAX_VALUE_LEN {
+        let marker = usize::from(self.dictionary().is_some_and(|d| d.words.is_some()));
+        if f.layout.keys.is_some() || f.decoded_len > MAX_VALUE_LEN + marker {
             return Err(invalid());
         }
         f.dictionary = self.pages.dictionary.as_deref();
@@ -198,7 +199,7 @@ impl<'d> Flush<'d> {
         let encoding = encoding.into();
         let mut encoder = Compressor::new(encoding);
         if encoding.codec == Codec::Zstd {
-            encoder.dictionary = dictionary.filter(|d| d.words.is_none());
+            encoder.dictionary = dictionary;
         }
         encoder.begin_waiting(TARGET);
         Self {
@@ -232,10 +233,13 @@ impl<'d> Flush<'d> {
         slots: usize,
         singleton: Option<&[u8]>,
     ) -> Result<(), BuildError> {
-        // Singletons need no directory: their length is in the key stream.
+        // Packed keys give the original length. Reserve slot zero for
+        // a large singleton and give every smaller page a directory.
         // Otherwise the directory contains one end offset per occupied slot,
         // followed by the slot count. No padding for unoccupied slots.
-        if slots > 1 {
+        if slots > 1
+            || singleton.is_none() && self.encoder.dictionary.is_some_and(|d| d.words.is_some())
+        {
             self.raw.extend_from_slice(&self.offsets[..slots * 2]);
             self.raw.extend_from_slice(&(slots as u16).to_le_bytes());
         }
@@ -324,6 +328,14 @@ impl<'d> Flush<'d> {
             TARGET * 2
         };
         let mut large = None::<Charge>;
+        let words = self.encoder.dictionary.and_then(|d| d.words.as_deref());
+        let mut packing = words.map(|w| {
+            (
+                w,
+                crate::run::words::Packer::default(),
+                pool.ledger().charge(Account::BuildWorkspace, 0),
+            )
+        });
         let mut keys = Encoder::new(0, prefix);
         let mut sources = Vec::new();
         let mut data = Vec::new();
@@ -380,7 +392,14 @@ impl<'d> Flush<'d> {
             if let Value::Bytes(v) = value {
                 m.len = v.len() as u32;
                 if !v.is_empty() && !m.embed(v) {
-                    if self.full(slot, v.len()) {
+                    let v = if let Some((words, packer, charge)) = &mut packing {
+                        packer.pack(words, key, v);
+                        charge.resize(packer.capacity());
+                        &packer.out[..]
+                    } else {
+                        v
+                    };
+                    if words.is_some() && slot == SLOTS - 1 || self.full(slot, v.len()) {
                         self.seal(&mut data, &mut ends, slot, None)?;
                         slot = 0;
                     }
@@ -407,6 +426,7 @@ impl<'d> Flush<'d> {
                     if v.len() > TARGET - 4 {
                         self.seal(&mut data, &mut ends, 1, Some(v))?;
                     } else {
+                        m.addr += u32::from(words.is_some());
                         self.raw.extend_from_slice(v);
                         let end = self.raw.len() as u16;
                         self.offsets[2 * slot..2 * slot + 2].copy_from_slice(&end.to_le_bytes());
@@ -582,13 +602,23 @@ impl Decoder {
             return Ok(Value::Bytes(&self.inline[..m.bytes()]));
         }
         let invalid = || damaged(m.addr as usize);
+        let packed = m.words(&runs[input]).is_some();
         let raw = self.page(runs, input, m)?;
-        let v = if m.slot() == 0 && raw.len() == m.bytes() {
+        let v = if m.slot() == 0
+            && (if packed {
+                raw.len() > TARGET - 4
+            } else {
+                raw.len() == m.bytes()
+            }) {
             raw
         } else {
             let count = u16::from_le_bytes(*raw.last_chunk::<2>().ok_or_else(invalid)?) as usize;
-            let slot = m.slot();
-            if raw.len() > TARGET || !(2..=SLOTS).contains(&count) || slot >= count {
+            let offset = usize::from(packed);
+            let slot = m.slot().checked_sub(offset).ok_or_else(invalid)?;
+            if raw.len() > TARGET
+                || !(2 - offset..=SLOTS - offset).contains(&count)
+                || slot >= count
+            {
                 return Err(invalid());
             }
             let split = raw.len().checked_sub((count + 1) * 2).ok_or_else(invalid)?;
@@ -599,7 +629,7 @@ impl Decoder {
             let lo = if slot == 0 { 0 } else { end(slot - 1) };
             payload.get(lo..end(slot)).ok_or_else(invalid)?
         };
-        if v.len() != m.bytes() {
+        if !packed && v.len() != m.bytes() {
             return Err(invalid());
         }
         Ok(Value::Bytes(v))
@@ -650,6 +680,7 @@ impl Decoder {
                     self.raw.resize(f.decoded_len, 0);
                 }
             } else if self.raw.len() < f.decoded_len {
+                self.reserve_page(f.decoded_len);
                 self.raw.resize(f.decoded_len, 0);
             }
             let dst = &mut self.raw[..f.decoded_len];

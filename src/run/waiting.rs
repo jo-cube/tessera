@@ -89,6 +89,16 @@ struct Meta {
     len: u32,
 }
 impl Meta {
+    fn words(self, run: &Stream) -> Option<&SharedDictionary> {
+        if !self.has_page() {
+            return None;
+        }
+        run.sources
+            .get(self.source())?
+            .dictionary()
+            .filter(|d| d.words.is_some())
+            .map(Arc::as_ref)
+    }
     fn source(self) -> usize {
         (self.addr >> 16) as usize
     }
@@ -604,7 +614,7 @@ pub(crate) struct PageWork {
 }
 
 #[derive(Default)]
-pub(crate) struct Values(Decoder);
+pub(crate) struct Values(Decoder, Vec<u8>);
 impl Values {
     pub(crate) fn limit_gather(&mut self, bytes: usize) {
         self.0.gather_bytes = Some(bytes);
@@ -620,25 +630,37 @@ impl Values {
     }
     #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) fn capacity(&self) -> usize {
-        self.0.capacity()
+        self.0.capacity() + self.1.capacity()
     }
 
     pub(crate) fn scan() -> Self {
-        Self(Decoder::scan())
+        Self(Decoder::scan(), Vec::new())
     }
     pub(crate) fn begin_scan(&mut self) {
         self.0.begin_scan();
     }
     pub(crate) fn load(&mut self, pos: &Position<'_>) -> Result<Value<'_>, CorruptRun> {
-        self.0.value(std::slice::from_ref(pos.0), 0, pos.1.meta)
+        let m = pos.1.meta;
+        let v = self.0.value(std::slice::from_ref(pos.0), 0, m)?;
+        if let Value::Bytes(bytes) = v
+            && let Some(d) = m.words(pos.0)
+        {
+            d.words
+                .as_ref()
+                .unwrap()
+                .unpack(pos.head().0, bytes, &mut self.1);
+            return Ok(Value::Bytes(&self.1));
+        }
+        Ok(v)
     }
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.0.retained_bytes()
+        self.0.retained_bytes() + self.1.capacity()
     }
     pub(crate) fn reset(&mut self) {
         self.0.reset();
     }
     pub(crate) fn release_cache(&mut self, charge: &mut Option<Charge>) {
+        self.1 = Vec::new();
         self.0.release_cache(charge);
     }
 }

@@ -690,3 +690,53 @@ fn a_flush_refuses_repeated_keys_even_with_distinct_sequences() {
     ));
     assert!(files.is_empty());
 }
+
+#[test]
+fn word_pages_keep_input_lengths_and_gather_under_other_words() {
+    let pool = ChunkPool::new(0);
+    let rows: Vec<_> = (0..192u32)
+        .map(|i| {
+            let value = match i {
+                0 => None,
+                1 => Some(vec![]),
+                2 => Some(vec![5; 4]),
+                3 => Some(vec![0; 8]),
+                4 => Some(vec![0; values::TARGET - 4]),
+                5 => Some(vec![0xff; values::TARGET + 1]),
+                6 => Some(b"day=2000-01-01,count=12;".repeat(3000)),
+                _ => Some(format!("id={i},count=123;").repeat(5).into_bytes()),
+            };
+            (i.to_be_bytes(), value)
+        })
+        .collect();
+    let dict = |seed| {
+        let samples = rows
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_slice(), v.as_deref()?)));
+        crate::run::tests::dictionary::trained(seed, pool.ledger().clone())
+            .with_words(crate::run::words::Words::learn(samples).unwrap())
+    };
+    let first = dict(3);
+    let second = dict(5);
+    let files = [Flush::new(Codec::Zstd, Some(&first)).file(
+        &pool,
+        rows.iter().map(|(key, v)| (key.as_slice(), update(v))),
+    )];
+    let mut pages = Values::scan();
+    let mut total = 0;
+    for (k, v) in &rows {
+        assert_eq!(get(&files, k, &mut pages), Some(update(v)));
+        total += crate::run::input_len(k, update(v));
+    }
+    assert_eq!(files[0].weight, total as u64);
+    for to in [Some(&first), Some(&second), None] {
+        let run = gather(&pool, &files, to).unwrap().0;
+        let recovered = Run::recover_with(run.as_bytes(), &[], &pool, to.cloned()).unwrap();
+        assert_eq!(recovered.logical_len(), total);
+        assert_eq!(run.logical_len(), total);
+        let mut lookup = LookupWorkspace::default();
+        for (k, v) in &rows {
+            assert_eq!(recovered.get(k, &mut lookup).unwrap(), Some(update(v)));
+        }
+    }
+}

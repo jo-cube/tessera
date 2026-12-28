@@ -165,8 +165,29 @@ fn a_checkpoint_saves_a_dictionary_that_only_waiting_files_use() {
         planner::Kind::Gather => Err(CompactionError::Stale),
         _ => Ok(()),
     });
+    let sample = b"v=100,d=2000-01-01;".repeat(100);
+    let words = Words::learn([(&[][..], sample.as_slice())].into_iter()).unwrap();
+    let old = context.active().unwrap();
+    let d = SharedDictionary::new(
+        old.id.wrapping_add(1).max(1),
+        old.bytes.to_vec(),
+        engine.core.chunks.ledger().clone(),
+    )
+    .unwrap()
+    .with_words(words);
+    context.state.lock().unwrap().active = Some(d);
     for i in (0..256u32).rev() {
-        space.put(&i.to_be_bytes(), &value(i, 1, false)).unwrap();
+        space
+            .put(
+                &i.to_be_bytes(),
+                if i % 2 == 0 {
+                    sample.clone()
+                } else {
+                    value(i, 1, false)
+                }
+                .as_slice(),
+            )
+            .unwrap();
     }
     engine.flush().unwrap();
     assert!(engine.wait_for_compaction().is_err());
@@ -178,7 +199,14 @@ fn a_checkpoint_saves_a_dictionary_that_only_waiting_files_use() {
     let reopened = Engine::open(&scratch.0, Options::default()).unwrap();
     for i in 0..256u32 {
         let found = reopened.ks().get(&i.to_be_bytes()).unwrap();
-        assert_eq!(found, Some(value(i, 1, false)));
+        assert_eq!(
+            found,
+            Some(if i % 2 == 0 {
+                sample.clone()
+            } else {
+                value(i, 1, false)
+            })
+        );
     }
 }
 
