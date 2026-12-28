@@ -707,14 +707,11 @@ fn a_close_win_over_plain_encoding_can_fall_short_for_a_replacement() {
     assert!(close < adoption_limit(plain, Some(plain * 2.0)));
 }
 
-#[test]
-fn a_keyspace_uses_words_for_numeric_rows_and_retires_them_for_noise() {
-    let engine = Engine::in_memory(Options::default()).unwrap();
-    let space = engine.keyspace("rows").unwrap();
+fn numeric_rows(space: &Keyspace, label_len: usize) -> (WriteBatch, usize) {
     let mut batch = WriteBatch::new();
     let mut bytes = 0;
     for i in 0..2500u32 {
-        let v: String = (0..200)
+        let mut v: String = (0..200)
             .map(|j| {
                 format!(
                     "{{count={},stamp={},next={}}},",
@@ -724,28 +721,38 @@ fn a_keyspace_uses_words_for_numeric_rows_and_retires_them_for_noise() {
                 )
             })
             .collect();
-        batch.put(&space, &i.to_be_bytes(), v.as_bytes());
+        let label = char::from(b'a' + (i % 26) as u8);
+        v.extend(std::iter::repeat_n(label, label_len));
+        batch.put(space, &i.to_be_bytes(), v.as_bytes());
         bytes += 4 + v.len();
     }
+    (batch, bytes)
+}
+
+#[test]
+fn a_keyspace_uses_words_for_numeric_rows_and_retires_them_for_noise() {
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let space = engine.keyspace("rows").unwrap();
+    // Give the list enough distinct spellings for its cost on the
+    // replacement noise to exceed the adoption margin on its own.
+    let (batch, bytes) = numeric_rows(&space, 4096);
     engine.ingest_sorted(&batch).unwrap();
     finish_training(&engine);
-    assert!(
-        context_of(&engine, &space)
-            .active()
-            .is_some_and(|d| d.words.is_some())
-    );
+    let context = context_of(&engine, &space);
+    assert!(context.active().is_some_and(|d| d.words.is_some()));
     assert_eq!(engine.stats().logical_bytes, bytes);
 
     // Replace the numeric rows with unrelated bytes, well before
     // turnover alone could call for another comparison of forms.
-    let context = context_of(&engine, &space);
     let compare_at = context.state.lock().unwrap().compare_at;
     let due = due_of(&engine, &space).unwrap();
     while context.arrived() < due {
         fill(&engine, &space, 1, true);
+        // Keep hidden copies from diluting the dictionary's share of the sample.
+        finish_training(&engine);
     }
-    finish_training(&engine);
     assert!(context.arrived() < compare_at);
+    assert_ne!(context.state.lock().unwrap().compare_at, compare_at);
     assert!(context.active().is_none_or(|d| d.words.is_none()));
     for i in 0..4096u32 {
         assert_eq!(
