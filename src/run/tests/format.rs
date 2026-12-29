@@ -944,11 +944,10 @@ fn every_bit_flip_in_a_frame_is_detected() {
     }
 }
 
-/// Decoding a frame verifies it first; a raw frame is read in place and is
-/// checked only by full validation.
+/// A damaged frame does not prevent a lookup in a different block.
 #[test]
-fn lookups_verify_only_frames_they_decode() {
-    for codec in COMPRESSED {
+fn lookups_verify_only_frames_they_load() {
+    for codec in CODECS {
         let mut bytes = three_block_bytes(codec);
         let last_stored_byte = frame_ranges(&bytes)[1].1 - 1;
         bytes[last_stored_byte] ^= 1;
@@ -964,12 +963,6 @@ fn lookups_verify_only_frames_they_decode() {
             RunCorruption::ChecksumMismatch
         );
     }
-
-    let mut bytes = three_block_bytes(Codec::None);
-    bytes[4] ^= 1;
-    let view = RunView::open(&bytes).unwrap();
-    let mut workspace = LookupWorkspace::default();
-    assert!(view.get(b"apple", &mut workspace).unwrap().is_some());
 }
 
 // Bounded decoding.
