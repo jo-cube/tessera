@@ -122,7 +122,6 @@ impl PersistedFilters<'_> {
 
 impl<'a> RunView<'a> {
     /// Checks the footer and the index ends without allocating or decoding.
-    #[cfg(test)]
     pub fn open(bytes: &'a [u8]) -> Result<Self, CorruptRun> {
         Self::open_parts(bytes, None)
     }

@@ -532,11 +532,11 @@ and [migration](docs/releases.md#moving-to-a-new-format).
 
 [Recovery](src/engine/checkpoint/recover.rs) checks the manifest version
 before interpreting the rest of the header. It loads dictionaries and
-[rebuilds each packed index](src/run/reader/checkpoint.rs) once per backing.
-The file stores frame and separator lengths with the settled record and
-payload counts for each block. Run totals cover records, payload, largest
-block, sample weight, raw bytes and column expansion. A flag records
-tombstones. Logical input size follows from payload and record count.
+opens each [packed run](src/run/reader/checkpoint.rs) once per backing.
+The frames, index and footer are stored verbatim. Logical size, payload,
+largest block, sample weight, raw bytes and column expansion follow,
+then the tombstone flag and the width and bytes of the
+[settled block counts](src/run/settled.rs).
 [Waiting files](src/run/waiting/persist.rs) already contain the weights,
 restart index and page directories. Recovery reads them in parallel and
 links key streams to pages in manifest order.

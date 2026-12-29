@@ -237,7 +237,6 @@ impl Segmented {
     pub fn frame_chunks(&self) -> impl Iterator<Item = &[u8]> {
         self.frames.iter().map(|piece| self.bytes(piece))
     }
-    #[cfg(test)]
     pub fn chunks(&self) -> impl Iterator<Item = &[u8]> {
         self.frame_chunks().chain([&*self.tail])
     }

@@ -37,6 +37,13 @@ fn contents(engine: &Engine) -> Model {
     records
 }
 
+/// The verbatim run and the offset of its block table.
+fn packed_run<'a>(file: &'a [u8], entry: &RunEntry) -> (&'a [u8], usize) {
+    let len = u32::from_le_bytes(*file[..entry.run_len as usize].last_chunk().unwrap()) as usize;
+    let table = u32::from_le_bytes(file[len - 40..len - 36].try_into().unwrap()) as usize;
+    (&file[..len], table)
+}
+
 fn run_fields(bytes: &[u8]) -> Vec<(usize, usize)> {
     let footer = bytes.len() - 40;
     let mut fields = vec![
@@ -360,28 +367,11 @@ fn mutations(iterations: usize, seed: u64) {
                 let run_len = entry.run_len as usize;
                 // Raw validators are exercised even when outer file checksums
                 // would prevent recovery from reaching the run decoder.
-                let filters = crate::run::PersistedFilters {
-                    keys: &[],
-                    prefix: &[],
-                    tag: 0,
-                };
-                let run = Run::open_checkpoint(
-                    run_file[..run_len].to_vec(),
-                    filters,
-                    &ChunkPool::new(0),
-                    None,
-                )
-                .unwrap();
-                let original_run = run.as_bytes();
-                let frames = &run_file[..run.frame_bytes()];
-                let mut raw = mutate(
-                    &original_run,
-                    &run_fields(&original_run),
-                    iteration,
-                    &mut rng,
-                );
+                let (original_run, index) = packed_run(&run_file, entry);
+                let frames = &run_file[..index];
+                let mut raw = mutate(original_run, &run_fields(original_run), iteration, &mut rng);
                 if iteration % 2 == 0 && raw.len() == original_run.len() {
-                    reseal_run(&mut raw, &original_run);
+                    reseal_run(&mut raw, original_run);
                 }
                 validate_run(&raw);
                 let table = &manifest.tables[rng.below(manifest.tables.len())];
@@ -393,7 +383,12 @@ fn mutations(iterations: usize, seed: u64) {
                     2 => (
                         &run_path,
                         &run_file,
-                        vec![(4, 4), (frames.len(), 1), (run_len - 4, 4)],
+                        vec![
+                            (4, 4),
+                            (index, 4),
+                            (original_run.len(), 8),
+                            (run_len - 4, 4),
+                        ],
                     ),
                     _ => (&table_path, &table_file, table_fields(&table_file)),
                 };
@@ -420,10 +415,7 @@ fn mutations(iterations: usize, seed: u64) {
                     select(&scratch.0, &updated);
                 }
                 if resealed && path == &run_path {
-                    let mut repaired = original_run.clone();
-                    repaired[..frames.len()].copy_from_slice(&mutated[..frames.len()]);
-                    reseal_run(&mut repaired, &original_run);
-                    mutated[..frames.len()].copy_from_slice(&repaired[..frames.len()]);
+                    reseal_run(&mut mutated[..original_run.len()], original_run);
                     let mut updated = Manifest::decode(&original_manifest).unwrap();
                     updated
                         .runs
@@ -1012,20 +1004,13 @@ fn opening_names_each_changed_or_misplaced_checkpoint_file() {
         let entry = &manifest.runs[0];
         let path_run = FileId::Data(entry.id).path(dir);
         let bytes = fs::read(&path_run).unwrap();
-        let mut index = &bytes[..entry.run_len as usize];
-        let offset = u32::from_le_bytes(*index.last_chunk().unwrap());
-        index = &index[offset as usize..];
-        let mut next = || crate::block::varint::read(&mut index).unwrap() as usize;
-        for _ in 0..8 {
-            next();
-        }
-        let first = next();
-        for _ in 0..3 {
-            next();
-        }
-        let second = next();
+        let (_, index) = packed_run(&bytes, entry);
+        let offset = |i: usize| {
+            let at = index + 8 * i;
+            u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
+        };
         let mut swapped = bytes.clone();
-        swapped[..first + second].rotate_left(first);
+        swapped[..offset(2)].rotate_left(offset(1));
         fs::write(&path_run, swapped).unwrap();
         refused(dir, &path_run);
         fs::write(path_run, bytes).unwrap();

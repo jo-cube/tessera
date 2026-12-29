@@ -358,11 +358,7 @@ impl Run {
         self.filter_bytes()
             + self.prefix_filter_bytes()
             + size_of_val(&*self.backing.restart_heads)
-            + self
-                .backing
-                .settled
-                .as_ref()
-                .map_or(0, SettledCounts::held_bytes)
+            + self.backing.settled.as_ref().map_or(0, |c| c.bytes.len())
             + self.backing.data.held_bytes()
             + size_of_val(&self.backing.sample_weight)
             + size_of_val(&self.backing.raw_block_bytes)
@@ -585,7 +581,6 @@ impl Run {
         self.backing.data.stored_len()
     }
 
-    #[cfg(test)]
     pub(crate) fn chunks(&self) -> impl Iterator<Item = &[u8]> {
         self.backing.data.chunks()
     }

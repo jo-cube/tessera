@@ -217,7 +217,7 @@ impl<W: Write> Write for Summed<W> {
 /// The length of a run file beyond the run and its filters' words.
 pub(super) const RUN_TRAILER_LEN: usize = 12;
 
-/// The bytes after the compact run and before the end of the file.
+/// The bytes after the run and its counts and before the end of the file.
 pub(super) fn filter_len(run: &Run) -> u64 {
     (run.filter_bytes() + run.prefix_filter_encoded_bytes() + RUN_TRAILER_LEN) as u64
 }
