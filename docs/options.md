@@ -79,8 +79,7 @@ copied intact during compaction keep their encoding.
 A stored-size target for compressed packed blocks. Measure decoded bytes
 per read and space for the index together. The normal raw cap is 64 times
 the target. A [word dictionary](../ARCHITECTURE.md#dictionary-training)
-uses three quarters of the stored target, rounded up, before applying
-the raw cap.
+uses half the stored target, rounded up, before applying the raw cap.
 For values that share text the cap counts the decoded block
 before a reader reconstructs individual values.
 With a dictionary, [the builder](../ARCHITECTURE.md#runs) may cut blocks

@@ -517,8 +517,8 @@ impl<'d> RunBuilder<'d> {
             None
         };
         if self.word_id().is_some() {
-            // Leave a quarter of the hit budget for reconstruction.
-            self.target -= self.target / 4;
+            // Leave half the hit budget for reconstructing values.
+            self.target = self.target.div_ceil(2);
             self.raw_cap = self.raw_cap.min(raw_block_cap(self.target));
             self.block_target = self.raw_cap;
             self.columns = Columns::After(usize::MAX);
