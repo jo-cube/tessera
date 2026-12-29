@@ -359,11 +359,12 @@ impl Run {
             + self.prefix_filter_bytes()
             + size_of_val(&*self.backing.restart_heads)
             + self.backing.settled.as_ref().map_or(0, |c| c.bytes.len())
-            + self.backing.data.held_bytes()
-            + size_of_val(&self.backing.sample_weight)
-            + size_of_val(&self.backing.raw_block_bytes)
-            + size_of_val(&self.backing.column_expansion)
-            + size_of_val(&self.backing.cache_id)
+            + self.physical_bytes()
+    }
+
+    /// A run owns one backing, including the Arc counts. Its slices share it.
+    fn physical_bytes(&self) -> usize {
+        self.backing.data.held_bytes() + size_of::<RunBacking>() + 2 * size_of::<usize>()
     }
 
     /// Returns the number of stored records.

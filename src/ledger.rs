@@ -29,7 +29,7 @@ pub(crate) enum Account {
     Memtables,
     /// Retired tables still held by readers or publication cleanup.
     Retained,
-    /// Immutable directory pages, shared by catalog versions.
+    /// Live keyspace metadata and immutable pages shared by catalog versions.
     Directory,
     /// Retained Rust buffer capacity in thread-local reader slots.
     Readers,

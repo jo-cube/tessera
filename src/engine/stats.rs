@@ -63,7 +63,7 @@ pub struct EngineStats {
     pub build_output_bytes: usize,
     /// Estimated in-flight build workspace, including private ingestion staging.
     pub build_workspace_bytes: usize,
-    /// Shared catalog page allocations, including their vector capacity.
+    /// Live keyspace metadata, planner map capacity and shared catalog pages.
     pub directory_bytes: usize,
     /// Rust buffer capacity retained in idle reader slots.
     pub reader_bytes: usize,

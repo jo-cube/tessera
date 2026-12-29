@@ -440,8 +440,12 @@ charges allocated index pages and buys arena [credit](src/memtable/credit.rs)
 in 64 KiB steps. Freezing returns
 unused credit. Publication moves the exact table charge to retained
 memory until the last reference drops. Build output moves to run storage.
-A concurrent sample can count a transfer twice. Catalog pages, filters,
-dictionary tables, workspace, caches and idle reader buffers also count.
+A concurrent sample can count a transfer twice. Directory charges cover
+live keyspace entries and their shared state, planner map capacity and
+immutable catalog pages. Each packed run pays once for its shared header.
+Filters, dictionary tables, workspace, caches and idle reader buffers also
+count. Unused tree map capacity and small allocations such as handles can
+still make the live heap larger than the ledger total.
 
 Admission initially counts full checked-out [chunks](src/chunk.rs)
 alongside the other charges. Near the ceiling it sums unused capacity by

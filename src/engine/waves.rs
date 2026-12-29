@@ -81,6 +81,7 @@ impl Pool {
                 hooks: Default::default(),
                 state: Mutex::new(State {
                     planner: Planner::new(limits),
+                    directory: chunks.ledger().charge(Account::Directory, 0),
                     tables: BTreeMap::new(),
                     spaces: BTreeMap::new(),
                     deadlines: std::collections::BTreeSet::new(),
@@ -165,6 +166,7 @@ impl Pictures {
 
 struct State {
     planner: Planner,
+    directory: crate::ledger::Charge,
     tables: BTreeMap<Id, Table>,
     spaces: BTreeMap<u32, Space>,
     /// When to ask whether each keyspace has fallen silent.
@@ -291,6 +293,13 @@ enum Task {
 const SILENCE: Duration = Duration::from_secs(1);
 
 impl State {
+    /// The live catalog entries and the planner map that indexes them.
+    fn refresh_directory(&mut self) {
+        let entry = size_of::<(u32, Space)>() + size_of::<(u32, Arc<Picture>)>();
+        self.directory
+            .resize(self.spaces.len() * entry + self.planner.space_bytes());
+    }
+
     fn writing(
         &mut self,
         core: &Core,
@@ -314,6 +323,7 @@ impl State {
                     tidy: None,
                 },
             );
+            self.refresh_directory();
         }
         let space = self.spaces.get_mut(&id).unwrap();
         let previous = space.silence.replace(Silence {
@@ -749,6 +759,7 @@ impl Pool {
         #[cfg(test)]
         self.hooks.under_lock.run(());
         s.planner.drop_space(id);
+        s.refresh_directory();
         self.advance_writers(&s);
         s.train_check.remove(&id);
         if let Some((at, _)) = space.tidy {

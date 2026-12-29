@@ -308,6 +308,21 @@ impl SharedState {
         self.keyspaces.get(&id).ok_or(UpdateError::KeyspaceDropped)
     }
 
+    /// Charge the two map entries, live ID and shared allocations for each
+    /// live keyspace. The maps do not expose their unused node capacity.
+    pub(super) fn refresh_directory(&mut self) {
+        self.live_ids = self.keyspaces.keys().copied().collect();
+        let entry = size_of::<(u32, KeyspaceState)>()
+            + size_of::<(Arc<str>, u32)>()
+            + size_of::<u32>()
+            + size_of::<crate::run::DictionaryContext>()
+            + size_of::<AtomicBool>()
+            + size_of::<AtomicU64>()
+            + 4 * 2 * size_of::<usize>(); // Arc counts for name, context and two flags.
+        let names = self.names.keys().map(|name| name.len()).sum::<usize>();
+        self.directory.resize(self.keyspaces.len() * entry + names);
+    }
+
     /// Creates keyspace `name` with the next ID.
     pub(super) fn create_keyspace(
         &mut self,
@@ -337,7 +352,7 @@ impl SharedState {
         self.names.insert(Arc::clone(&name), id);
         self.keyspaces
             .insert(id, KeyspaceState::new(name, prefix_filter));
-        self.live_ids = self.keyspaces.keys().copied().collect();
+        self.refresh_directory();
         dir_version.fetch_add(1, Ordering::Release);
         Ok(id)
     }
@@ -351,7 +366,7 @@ impl SharedState {
             .remove(&id)
             .expect("named keyspaces are live");
         space.live.store(false, Ordering::Release);
-        self.live_ids = self.keyspaces.keys().copied().collect();
+        self.refresh_directory();
         dir_version.fetch_add(1, Ordering::Release);
         true
     }

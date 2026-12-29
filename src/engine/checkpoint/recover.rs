@@ -292,7 +292,7 @@ impl Generation<'_> {
                 state.keyspaces.insert(entry.id, space);
                 stripes.push((entry.id, runs));
             }
-            state.live_ids = state.keyspaces.keys().copied().collect();
+            state.refresh_directory();
             drop(state);
             // The unflushed cohorts return frozen, under their IDs, for the
             // flush worker to publish once it starts.

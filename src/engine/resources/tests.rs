@@ -610,14 +610,20 @@ fn remaining_options_validate_their_ranges() {
     let engine = start(Core::new(&Options::default()), 0);
     assert_eq!(engine.write_seq(&WriteBatch::new()), Ok(0));
     let ks = engine.keyspace("limited").unwrap();
+    let used = engine.engine_stats().directory_bytes;
+    assert!(used > 0);
     assert_eq!(
         ks.put_seq(b"a", b"v"),
-        Err(UpdateError::MemoryLimit { used: 0, limit: 0 })
+        Err(UpdateError::MemoryLimit { used, limit: 0 })
     );
     assert_eq!(
         ks.put(b"a", b"v").unwrap_err().kind(),
         ErrorKind::MemoryLimit
     );
+    assert_eq!(engine.engine_stats().used, used);
+    drop(ks);
+    assert!(engine.drop_keyspace("limited").unwrap());
+    assert_eq!(engine.engine_stats().used, 0);
 }
 
 #[test]

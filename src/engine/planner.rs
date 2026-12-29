@@ -593,6 +593,11 @@ impl Planner {
         }
     }
 
+    /// Capacity retained for per-keyspace state, even after a drop.
+    pub(super) fn space_bytes(&self) -> usize {
+        self.spaces.capacity() * size_of::<(SpaceId, Space)>()
+    }
+
     /// Adds a keyspace, with the sizes of the stripes it already has, oldest
     /// first. Returns the stripes' names.
     pub(super) fn add_space(&mut self, space: SpaceId, stripes: &[u64]) -> Vec<Id> {

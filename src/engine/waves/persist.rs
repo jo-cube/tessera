@@ -122,6 +122,7 @@ impl Pool {
             );
             state.writing(core, id, live, now, Writers::Light);
         }
+        state.refresh_directory();
         state.planner.check_restored(tables, bytes)?;
         if !input.0.is_empty() || !waiting.keys.is_empty() {
             return None;

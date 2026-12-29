@@ -214,6 +214,7 @@ struct SharedState {
     /// The ID the next keyspace created gets. IDs are never reused.
     next_keyspace: u32,
     live_ids: Arc<[u32]>,
+    directory: crate::ledger::Charge,
     /// Sources removed from the state, kept track of until no snapshot holds
     /// them. A bounded sweep advances whenever a source is retired.
     retired: BTreeMap<u64, RetainedCredit>,
@@ -404,6 +405,7 @@ impl Core {
                 names: BTreeMap::new(),
                 next_keyspace: 0,
                 live_ids: Arc::new([]),
+                directory: ledger.charge(crate::ledger::Account::Directory, 0),
                 retired: BTreeMap::new(),
                 retirement_next: 0,
                 retirement_cursor: 0,
