@@ -212,7 +212,20 @@ impl TableView {
 
     /// Moves `cursor` to its next update and returns whether there was one.
     #[inline]
+    #[cfg(test)]
     pub(crate) fn advance(&self, cursor: &mut Cursor) -> bool {
+        self.advance_cached(cursor, &mut None)
+    }
+
+    /// Keep the record already decoded during the step when its page
+    /// can lend it for the whole scan. An open page lends only to the
+    /// cursor's copy, so no guard survives a call to the reader.
+    #[inline]
+    pub(crate) fn advance_cached<'a>(
+        &'a self,
+        cursor: &mut Cursor,
+        sealed: &mut Option<Record<'a>>,
+    ) -> bool {
         let Some(row) = cursor.path.next(self.tree.view(self.bound)) else {
             cursor.at = false;
             return false;
@@ -220,7 +233,8 @@ impl TableView {
         cursor.at = true;
         cursor.seq = row.seq;
         cursor.address = row.data.address();
-        cursor.copied = row.data.sealed(row.seq).is_none();
+        *sealed = row.data.sealed(row.seq);
+        cursor.copied = sealed.is_none();
         if cursor.copied {
             cursor.bytes.clear();
             cursor.bytes.extend_from_slice(row.data.key());
@@ -268,8 +282,9 @@ impl TableView {
     ) -> Option<R> {
         let mut cursor = Cursor::default();
         self.seek(start, &mut cursor);
-        while self.advance(&mut cursor) {
-            if let Some(found) = visit(self.record(&cursor)?) {
+        let mut sealed = None;
+        while self.advance_cached(&mut cursor, &mut sealed) {
+            if let Some(found) = visit(sealed.or_else(|| self.record(&cursor))?) {
                 return Some(found);
             }
         }

@@ -706,6 +706,7 @@ impl<'a> View<'a> {
         }
     }
 
+    #[inline]
     fn newest(self, mut id: u32) -> Option<Row<'a>> {
         let mut best = 0;
         let mut found = None;
@@ -742,6 +743,8 @@ impl<'a> View<'a> {
         let mut link = self.table.root.load(Acquire);
         let offset = key.prefix.len() * PER_BYTE;
         while link & TAG != 0 {
+            #[cfg(feature = "diagnostics")]
+            super::work::visit();
             let b = self.table.forks.get(link & !TAG).unwrap();
             let at = b.at.load(Relaxed) as usize;
             let d = if at < offset {
@@ -752,6 +755,8 @@ impl<'a> View<'a> {
             link = b.children[d].load(Acquire);
         }
         let row = self.newest(link)?;
+        #[cfg(feature = "diagnostics")]
+        super::work::compare(true);
         key.order(row.data.key()).is_eq().then_some(row)
     }
 }
@@ -777,9 +782,13 @@ impl Path {
         let mut next = view.table.root.load(Acquire);
         let mut start = 0;
         while next & TAG != 0 {
+            #[cfg(feature = "diagnostics")]
+            super::work::visit();
             let b = view.table.forks.get(next & !TAG).unwrap();
             let at = b.at.load(Relaxed) as usize;
             if at != start {
+                #[cfg(feature = "diagnostics")]
+                super::work::compare(true);
                 let data = view.table.data(b.sample.load(Relaxed));
                 let other = data.key();
                 let diff = common(lower, other, start);
@@ -795,14 +804,19 @@ impl Path {
             start = at + 1;
             next = b.children[d].load(Acquire);
         }
-        if next != 0 && next & TAG == 0 && view.table.data(next).key() < lower {
-            next = 0;
+        if next != 0 && next & TAG == 0 {
+            #[cfg(feature = "diagnostics")]
+            super::work::compare(true);
+            if view.table.data(next).key() < lower {
+                next = 0;
+            }
         }
         self.next = next;
     }
 }
 
 impl Path {
+    #[inline]
     pub(super) fn next<'a>(&mut self, view: View<'a>) -> Option<Row<'a>> {
         loop {
             let link = std::mem::take(&mut self.next);
@@ -813,11 +827,16 @@ impl Path {
             }
             while self.next == 0 {
                 let (b, i) = self.stack.last_mut()?;
-                if *i >= RADIX {
-                    self.stack.pop();
-                } else {
-                    self.next = view.table.forks.get(*b).unwrap().children[*i].load(Acquire);
+                let fork = view.table.forks.get(*b).unwrap();
+                while *i < RADIX {
+                    self.next = fork.children[*i].load(Acquire);
                     *i += 1;
+                    if self.next != 0 {
+                        break;
+                    }
+                }
+                if *i == RADIX {
+                    self.stack.pop();
                 }
             }
         }

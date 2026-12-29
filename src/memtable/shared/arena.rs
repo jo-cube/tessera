@@ -68,6 +68,7 @@ impl<'a> Data<'a> {
     pub(crate) fn address(&self) -> u64 {
         self.address.0
     }
+    #[inline]
     pub(crate) fn sealed(&self, seq: u64) -> Option<Record<'a>> {
         let Bytes::Sealed(chunk) = self.bytes else {
             return None;

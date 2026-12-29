@@ -1346,11 +1346,12 @@ impl<'r> Scan<'r> {
                 self.tables.pass();
                 self.tables_stale = false;
             }
-            let order = match (self.tables.key(), self.runs.live_key()) {
-                (Some(table), Some(run)) => table.cmp(run),
-                (Some(_), None) => cmp::Ordering::Less,
-                (None, Some(_)) => cmp::Ordering::Greater,
-                (None, None) => return Ok(None),
+            let order = if let Some(run) = self.runs.live_key() {
+                self.tables
+                    .key()
+                    .map_or(cmp::Ordering::Greater, |table| table.cmp(run))
+            } else {
+                cmp::Ordering::Less
             };
             // A table's record hides the same key in the runs.
             self.tables_stale = order.is_le();
@@ -1358,8 +1359,13 @@ impl<'r> Scan<'r> {
             if order.is_gt() {
                 return self.runs.live();
             }
-            if matches!(self.tables.record(), Some(record) if record.value != Value::Tombstone) {
-                break;
+            match self.tables.record() {
+                None => {
+                    self.tables_stale = false;
+                    return Ok(None);
+                }
+                Some(record) if record.value != Value::Tombstone => break,
+                _ => {}
             }
         }
         Ok(self.tables.record().map(|record| match record.value {
