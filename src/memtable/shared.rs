@@ -764,6 +764,7 @@ impl<'a> View<'a> {
         })
     }
 
+    #[inline]
     pub(super) fn find(self, key: Key<'_>) -> Option<Row<'a>> {
         let mut link = self.table.root.load(Acquire);
         let offset = key.prefix.len() * PER_BYTE;
@@ -778,6 +779,12 @@ impl<'a> View<'a> {
                 digit(key.key, at - offset)
             };
             link = b.children[d].load(Acquire);
+        }
+        // Every version has the same key. A length mismatch rules out
+        // the leaf without settling a group or borrowing a payload page.
+        if link == 0 || Address(self.table.slot(link).address.load(Relaxed)).key_len() != key.len()
+        {
+            return None;
         }
         let row = self.newest(link)?;
         #[cfg(feature = "diagnostics")]

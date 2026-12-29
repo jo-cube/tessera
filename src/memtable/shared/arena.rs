@@ -50,6 +50,10 @@ pub(crate) struct Arena {
 pub(crate) struct Address(pub(crate) u64);
 
 impl Address {
+    pub(super) fn key_len(self) -> usize {
+        (self.0 >> 47) as usize
+    }
+
     fn new(number: u32, offset: usize, key_len: usize) -> Self {
         debug_assert!(number < 1 << 27 && offset < CHUNK_BYTES && key_len < 1 << 17);
         Self((key_len as u64) << 47 | u64::from(number) << 20 | offset as u64)
@@ -74,7 +78,7 @@ impl<'a> Data<'a> {
             return None;
         };
         let bytes = &chunk.bytes()[self.address.0 as usize & (CHUNK_BYTES - 1)..];
-        let n = (self.address.0 >> 47) as usize;
+        let n = self.address.key_len();
         let len = u32::from_le_bytes(*bytes.first_chunk().unwrap());
         Some(Record {
             seq,
@@ -96,12 +100,12 @@ impl<'a> Data<'a> {
         &chunk.bytes()[self.address.0 as usize & (CHUNK_BYTES - 1)..]
     }
     pub(crate) fn key(&self) -> &[u8] {
-        &self.record()[4..4 + (self.address.0 >> 47) as usize]
+        &self.record()[4..4 + self.address.key_len()]
     }
     pub(crate) fn value(&self) -> Option<&[u8]> {
         let bytes = self.record();
         let len = u32::from_le_bytes(*bytes.first_chunk().unwrap());
-        (len != u32::MAX).then(|| &bytes[4 + (self.address.0 >> 47) as usize..][..len as usize])
+        (len != u32::MAX).then(|| &bytes[4 + self.address.key_len()..][..len as usize])
     }
 }
 
