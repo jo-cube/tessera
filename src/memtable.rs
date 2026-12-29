@@ -382,16 +382,7 @@ impl FrozenMemtable {
         self.tree.before(end)
     }
     pub(crate) fn split_keys(&self, want: usize) -> Vec<&[u8]> {
-        // Keep a single page together. Dividing it would build many tiny files.
-        if want < 2 || self.len() <= shared::PAGE {
-            return Vec::new();
-        }
-        let step = self.len().div_ceil(want).max(1);
-        self.iter_from_in(Key::plain(&[]))
-            .skip(step)
-            .step_by(step)
-            .map(|r| r.key)
-            .collect()
+        self.tree.split_keys(want)
     }
     pub(crate) fn len(&self) -> usize {
         self.tree.len()

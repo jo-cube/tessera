@@ -622,6 +622,26 @@ impl Table {
         }
         Some(self.data(left).sealed(0).unwrap().key)
     }
+    /// A frozen table has exactly one leaf per distinct key. Select
+    /// evenly spaced leaves without fetching any intervening records or
+    /// walking version chains. Every version has the same key.
+    pub(super) fn split_keys(&self, want: usize) -> Vec<&[u8]> {
+        let len = self.len();
+        if want < 2 || len <= PAGE {
+            return Vec::new();
+        }
+        let step = len.div_ceil(want);
+        let mut path = Path {
+            next: self.root.load(Acquire),
+            ..Path::default()
+        };
+        std::iter::from_fn(|| path.leaf(self))
+            .skip(step)
+            .step_by(step)
+            .map(|id| self.data(id).sealed(0).unwrap().key)
+            .collect()
+    }
+
     pub(super) fn view(&self, cut: u64) -> View<'_> {
         View { table: self, cut }
     }
@@ -824,15 +844,24 @@ impl Path {
     #[inline]
     pub(super) fn next<'a>(&mut self, view: View<'a>) -> Option<Row<'a>> {
         loop {
+            if let Some(row) = view.newest(self.leaf(view.table)?) {
+                return Some(row);
+            }
+        }
+    }
+
+    #[inline]
+    fn leaf(&mut self, table: &Table) -> Option<u32> {
+        loop {
             let link = std::mem::take(&mut self.next);
             if link & TAG != 0 {
                 self.stack.push((link & !TAG, 0));
-            } else if let Some(row) = view.newest(link) {
-                return Some(row);
+            } else if link != 0 {
+                return Some(link);
             }
             while self.next == 0 {
                 let (b, i) = self.stack.last_mut()?;
-                let fork = view.table.forks.get(*b).unwrap();
+                let fork = table.forks.get(*b).unwrap();
                 while *i < RADIX {
                     self.next = fork.children[*i].load(Acquire);
                     *i += 1;
