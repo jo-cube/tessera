@@ -5,6 +5,54 @@
 //! length and checksum in the manifest.
 
 use super::*;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// The results for the items, in their order, up to and including the first that
+/// fails. Up to `threads` threads take one item at a time, this one included:
+/// if the system starts fewer, the others do the work.
+pub(super) fn files_in_order<I: Sync, T: Send, F: Fn(&I) -> Result<T> + Sync>(
+    items: &[I],
+    threads: usize,
+    process: F,
+) -> impl Iterator<Item = Result<T>> + use<I, T, F> {
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let work = || {
+        let mut done = Vec::new();
+        while !failed.load(Ordering::Acquire) {
+            let at = next.fetch_add(1, Ordering::AcqRel);
+            let Some(item) = items.get(at) else { break };
+            let result = process(item);
+            if result.is_err() {
+                failed.store(true, Ordering::Release);
+            }
+            done.push((at, result));
+        }
+        done
+    };
+    let mut done = std::thread::scope(|scope| {
+        let others: Vec<_> = (1..threads.min(items.len()))
+            .map_while(|_| {
+                let thread = std::thread::Builder::new();
+                thread.spawn_scoped(scope, work).ok()
+            })
+            .collect();
+        let mut done = work();
+        for thread in others {
+            done.extend(thread.join().unwrap());
+        }
+        done
+    });
+    // Items are taken in order and every taken item is finished, so nothing
+    // is missing before the first failure.
+    done.sort_unstable_by_key(|(at, _)| *at);
+    let mut going = true;
+    done.into_iter().map_while(move |(_, result)| {
+        let item = going.then_some(result);
+        going = item.as_ref().is_some_and(Result::is_ok);
+        item
+    })
+}
 
 pub(super) const DATA: &str = "data";
 pub(super) type Stamp = (u64, u64);
@@ -137,13 +185,13 @@ pub(super) struct Summed<W> {
 }
 
 impl<W: Write> Summed<W> {
-    /// Sums whole buffers rather than the small pieces written to them.
-    pub(super) fn buffered(out: W) -> BufWriter<Self> {
-        BufWriter::new(Self {
+    /// Place below the buffer so each update can sum whole stripes.
+    pub(super) fn new(out: W) -> Self {
+        Self {
             out,
             sum: Hasher::new(),
             len: 0,
-        })
+        }
     }
 
     /// The length and checksum of what has been written.
@@ -178,7 +226,7 @@ pub(super) fn filter_len(run: &Run) -> u64 {
 /// (`u64`) and whole-key filter length (`u32`). Returns the length and
 /// XXH64 of the entire file for the manifest.
 pub(super) fn encode_run(run: &Run, out: impl Write) -> io::Result<Stamp> {
-    let mut out = Summed::buffered(out);
+    let mut out = BufWriter::new(Summed::new(out));
     run.write_checkpoint(&mut out)?;
     for word in run.filter_words().chain(run.prefix_filter_words()) {
         out.write_all(&word)?;

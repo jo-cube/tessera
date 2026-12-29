@@ -177,6 +177,12 @@ struct Commit<'a> {
     report: CheckpointReport,
 }
 
+struct Stored {
+    id: FileId,
+    stamp: Stamp,
+    reused: bool,
+}
+
 impl<'a> Commit<'a> {
     fn new(
         dir: &'a Path,
@@ -228,7 +234,19 @@ impl<'a> Commit<'a> {
     }
 
     /// Sync the data directory before writing the manifest.
-    fn write(&mut self, image: &mut Image, previous: Option<&Manifest>) -> Result<()> {
+    fn write(
+        &mut self,
+        image: &mut Image,
+        previous: Option<&Manifest>,
+        workers: usize,
+    ) -> Result<()> {
+        // A test stopping the writer at a file boundary owns its thread.
+        #[cfg(test)]
+        let workers = if ON_STEP.with(|hook| hook.borrow().is_some()) {
+            1
+        } else {
+            workers
+        };
         self.manifest.catalog = image.catalog().ok_or_else(|| {
             let error = io::Error::other("inconsistent checkpoint catalog");
             write_error(self.dir)(error)
@@ -236,8 +254,8 @@ impl<'a> Commit<'a> {
         let path = self.dir.join(DATA);
         fs::create_dir_all(&path).map_err(write_error(&path))?;
         self.dictionaries(image)?;
-        self.runs(image)?;
-        self.waiting(image)?;
+        self.runs(image, workers)?;
+        self.waiting(image, workers)?;
         self.tables(image, previous)?;
         sync_dir(&path).map_err(write_error(&path))?;
         self.manifest()
@@ -246,12 +264,12 @@ impl<'a> Commit<'a> {
     /// Puts data file `id` in the data folder. Use the one there if its length is that of
     /// the `known` stamp, else a new one from `fill`, which returns its stamp.
     fn file(
-        &mut self,
+        dir: &Path,
         id: FileId,
         known: Option<Stamp>,
         fill: impl FnOnce(&File) -> io::Result<Stamp>,
-    ) -> Result<Stamp> {
-        let path = id.path(self.dir);
+    ) -> Result<Stored> {
+        let path = id.path(dir);
         let stored = match known {
             Some((len, _)) => is_stored(&path, len).map_err(write_error(&path))?,
             None => false,
@@ -260,8 +278,16 @@ impl<'a> Commit<'a> {
             Some(stamp) if stored => stamp,
             _ => write_file(&path, fill).map_err(write_error(&path))?,
         };
+        Ok(Stored {
+            id,
+            stamp,
+            reused: stored,
+        })
+    }
+
+    fn account(&mut self, Stored { id, stamp, reused }: Stored) -> Stamp {
         let report = &mut self.report;
-        let (bytes, runs) = if stored {
+        let (bytes, runs) = if reused {
             (&mut report.bytes_reused, &mut report.runs_reused)
         } else {
             (&mut report.bytes_written, &mut report.runs_written)
@@ -272,7 +298,7 @@ impl<'a> Commit<'a> {
             report.runs += 1;
             report.largest_run_bytes = report.largest_run_bytes.max(stamp.0 as usize);
         }
-        Ok(stamp)
+        stamp
     }
 
     /// The dictionaries each keyspace's files and its next flush use.
@@ -290,10 +316,11 @@ impl<'a> Commit<'a> {
                 .collect();
             for (id, dictionary) in used {
                 let stamp = dictionary_stamp(dictionary);
-                let (len, sum) = self.file(FileId::Dictionary(id), Some(stamp), |mut out| {
+                let file = Self::file(self.dir, FileId::Dictionary(id), Some(stamp), |mut out| {
                     out.write_all(&dictionary_file(dictionary))?;
                     Ok(stamp)
                 })?;
+                let (len, sum) = self.account(file);
                 let len = len as u32;
                 self.manifest.keyspaces[at]
                     .dictionaries
@@ -304,34 +331,16 @@ impl<'a> Commit<'a> {
     }
 
     /// The packed runs. Views of parts of one run share its file.
-    fn runs(&mut self, image: &Image) -> Result<()> {
+    fn runs(&mut self, image: &Image, workers: usize) -> Result<()> {
         let mut ordinals = HashMap::new();
+        let mut runs = Vec::new();
         for space in &image.keyspaces {
             for (row, run) in &space.runs {
-                let (id, sum) = run.checkpoint(new_run_id);
-                let index = match ordinals.entry(*id) {
-                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        let known = sum.get().copied();
-                        let (len, checksum) =
-                            self.file(FileId::Data(*id), known, |out| encode_run(run, out))?;
-                        let _ = sum.set((len, checksum));
-                        self.manifest.records += run.len() as u64;
-                        let index = self.manifest.runs.len();
-                        self.manifest.runs.push(RunEntry {
-                            id: *id,
-                            len,
-                            sum: checksum,
-                            keyspace: space.id,
-                            dictionary: run.dictionary().map_or(0, |d| d.id),
-                            run_len: (len - filter_len(run)).try_into().map_err(|_| {
-                                write_error(self.dir)(io::Error::other("run file too long"))
-                            })?,
-                        });
-                        e.insert(index);
-                        index
-                    }
-                };
+                let (id, stamp) = run.checkpoint(new_run_id);
+                let index = *ordinals.entry(*id).or_insert_with(|| {
+                    runs.push((space.id, run, *id, stamp));
+                    runs.len() - 1
+                });
                 self.manifest.views.push(View {
                     run: index,
                     row: *row,
@@ -339,18 +348,43 @@ impl<'a> Commit<'a> {
                 });
             }
         }
+        let dir = self.dir;
+        let files = files_in_order(&runs, workers, |&(_, run, id, stamp)| {
+            Self::file(dir, FileId::Data(id), stamp.get().copied(), |out| {
+                encode_run(run, out)
+            })
+        });
+        for ((keyspace, run, id, stamp), file) in runs.into_iter().zip(files) {
+            let (len, sum) = self.account(file?);
+            let _ = stamp.set((len, sum));
+            self.manifest.records += run.len() as u64;
+            self.manifest.runs.push(RunEntry {
+                id,
+                len,
+                sum,
+                keyspace,
+                dictionary: run.dictionary().map_or(0, |d| d.id),
+                run_len: (len - filter_len(run))
+                    .try_into()
+                    .map_err(|_| write_error(self.dir)(io::Error::other("run file too long")))?,
+            });
+        }
         Ok(())
     }
 
-    /// The value pages, then the key files, which name pages listed before
-    /// them.
-    fn waiting(&mut self, image: &Image) -> Result<()> {
+    /// Page identities are fixed when pinning the catalog. Files can be
+    /// written independently, but the manifest always lists pages first.
+    fn waiting(&mut self, image: &Image, workers: usize) -> Result<()> {
         let objects = || image.keyspaces.iter().flat_map(|s| s.waiting.values());
         let pages = objects().filter(|object| object.records() == 0);
-        for object in pages.chain(objects().filter(|object| object.records() != 0)) {
+        let ordered: Vec<_> = pages
+            .chain(objects().filter(|object| object.records() != 0))
+            .collect();
+        let dir = self.dir;
+        let files = files_in_order(&ordered, workers, |&object| {
             let disk = object.disk();
             let known = disk.stamp.get().copied();
-            let (len, sum) = self.file(FileId::Data(disk.id()), known, |mut out| {
+            Self::file(dir, FileId::Data(disk.id()), known, |mut out| {
                 let (header, data) = object.parts();
                 let parts = match object {
                     Object::Pages(_) => [data, header.as_slice()],
@@ -361,7 +395,11 @@ impl<'a> Commit<'a> {
                 }
                 let len = (header.len() + data.len()) as u64;
                 Ok((len, checksum(&parts)))
-            })?;
+            })
+        });
+        for (object, file) in ordered.into_iter().zip(files) {
+            let disk = object.disk();
+            let (len, sum) = self.account(file?);
             let _ = disk.stamp.set((len, sum));
             let records = object.records() as u64;
             self.manifest.records += records;
@@ -540,8 +578,13 @@ impl Core {
         reached(Step::Pinned).map_err(write_error(dir))?;
         let tmp = dir.join(CURRENT_TMP);
         let mut commit = Commit::new(dir, generation, previous.as_ref(), &image, metadata);
+        let workers = if self.memory_limit.is_some() {
+            1
+        } else {
+            self.background_threads
+        };
         commit
-            .write(&mut image, previous.as_ref())
+            .write(&mut image, previous.as_ref(), workers)
             .and_then(|()| {
                 write_synced(&tmp, |mut out| {
                     out.write_all(&encode_current(generation, commit.manifest.identity))

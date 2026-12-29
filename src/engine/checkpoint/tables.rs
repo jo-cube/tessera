@@ -65,7 +65,8 @@ pub(super) fn encode_table(
     (from, to): (u64, u64),
     records: impl FnOnce(&mut dyn FnMut(Record<'_>) -> io::Result<()>) -> io::Result<()>,
 ) -> io::Result<TableEntry> {
-    let mut out = Summed::buffered(out);
+    // Coalesce small records and allow a full user key in one buffer.
+    let mut out = BufWriter::with_capacity(MAX_KEY_LEN, Summed::new(out));
     out.write_all(&table_header(id, cohort, (from, to)))?;
     let mut count = 0u64;
     records(&mut |record| {

@@ -6,7 +6,7 @@ use super::*;
 use crate::run::waiting::persist::Files;
 #[cfg(test)]
 use crate::run::waiting::persist::{ValidationError, consistent, validate};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 /// A recovered engine core and the checkpoint's metadata.
 pub(in crate::engine) type Recovered = (Core, Option<Vec<u8>>);
@@ -151,7 +151,7 @@ impl Generation<'_> {
         let Manifest {
             keyspaces, runs, ..
         } = &self.manifest;
-        let mut read = read_in_order(runs, self.threads(), |entry| {
+        let mut read = files_in_order(runs, self.threads(), |entry| {
             let run = self.read_run(entry, dictionaries.get(&entry.dictionary))?;
             let _ = run.checkpoint(|| entry.id).1.set((entry.len, entry.sum));
             Ok(run)
@@ -219,7 +219,7 @@ impl Generation<'_> {
         let mut waiting = Files::default();
         let read = |entry: &WaitingEntry| read_file(&path(entry), (entry.len, entry.sum));
         let threads = self.threads();
-        let mut reads = (threads > 1).then(|| read_in_order(entries, threads, read));
+        let mut reads = (threads > 1).then(|| files_in_order(entries, threads, read));
         for entry in entries {
             self.room((entry.len as usize).saturating_mul(2))?;
             let bytes = match &mut reads {
@@ -255,7 +255,7 @@ impl Generation<'_> {
                 .saturating_sub(scratch)
         });
         let streams: Vec<_> = entries.iter().filter(|entry| entry.records != 0).collect();
-        let checked = read_in_order(&streams, self.threads(), |entry| {
+        let checked = files_in_order(&streams, self.threads(), |entry| {
             validate(&waiting.keys[&entry.id], available).map_err(|error| match error {
                 ValidationError::Memory => over_limit(self.options.memory_limit.unwrap()),
                 ValidationError::Data => corrupt(&path(entry), Damage::ORDER),
@@ -324,53 +324,6 @@ impl Generation<'_> {
         self.room(0)?;
         Ok(core)
     }
-}
-
-/// `read` of the items, in their order, up to and including the first that
-/// fails. Up to `threads` threads take one item at a time, this one included:
-/// if the system starts fewer, the others do the work.
-fn read_in_order<I: Sync, T: Send>(
-    items: &[I],
-    threads: usize,
-    read: impl Fn(&I) -> Result<T> + Sync,
-) -> impl Iterator<Item = Result<T>> {
-    let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let work = || {
-        let mut done = Vec::new();
-        while !failed.load(Ordering::Acquire) {
-            let at = next.fetch_add(1, Ordering::AcqRel);
-            let Some(item) = items.get(at) else { break };
-            let result = read(item);
-            if result.is_err() {
-                failed.store(true, Ordering::Release);
-            }
-            done.push((at, result));
-        }
-        done
-    };
-    let mut done = std::thread::scope(|scope| {
-        let others: Vec<_> = (1..threads.min(items.len()))
-            .map_while(|_| {
-                let thread = std::thread::Builder::new();
-                thread.spawn_scoped(scope, work).ok()
-            })
-            .collect();
-        let mut done = work();
-        for thread in others {
-            done.extend(thread.join().unwrap());
-        }
-        done
-    });
-    // Items are taken in order and every taken item is finished, so nothing
-    // is missing before the first failure.
-    done.sort_unstable_by_key(|(at, _)| *at);
-    let mut going = true;
-    done.into_iter().map_while(move |(_, result)| {
-        let item = going.then_some(result);
-        going = item.as_ref().is_some_and(Result::is_ok);
-        item
-    })
 }
 
 fn validation_threads(options: &Options, cpus: usize) -> usize {

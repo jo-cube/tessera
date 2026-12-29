@@ -54,7 +54,9 @@ packed stripes and trains dictionaries. Independent jobs can run
 concurrently when there is room for their outputs and scratch space. Recovery validates
 files on one thread with a memory limit. Otherwise its thread budget is
 `max(background_threads, min(available_cpus, 4))`. The worker count has
-no configured upper bound. If a pool worker cannot start,
+no configured upper bound. A checkpoint can use up to `background_threads`
+threads, including the caller, for independent packed and waiting files.
+With a memory limit the caller writes all files. If a pool worker cannot start,
 opening fails with `ErrorKind::Io`. Failure to start an extra recovery
 thread leaves the work to the remaining threads.
 

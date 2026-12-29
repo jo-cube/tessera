@@ -516,7 +516,9 @@ and [migration](docs/releases.md#moving-to-a-new-format).
    pinned rows. The manifest lists shared [data files](src/engine/checkpoint/files.rs)
    by kind, ID, length and checksum. A packed view names its file by
    position in the packed list, row and optional inclusive bounds.
-   Reuse checks the expected length. It does not reread all data.
+   Reuse checks the expected length. The writer can save independent
+   packed and waiting files concurrently. It joins every writer before
+   syncing the data directory and records results in catalog order.
 3. For each unflushed cohort, carry forward its previous table files
    if all have the recorded lengths. Add a file for newer live records
    if needed. Otherwise rewrite the cohort from its pinned views. Once

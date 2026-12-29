@@ -32,13 +32,13 @@ fn recovery_reads_files_in_parallel_and_reports_them_in_order() {
             13 | 29 => Err(corrupt(path, Damage::ORDER)),
             _ => Ok(at * 2),
         };
-        let results: Vec<_> = read_in_order(&items, threads, read).collect();
+        let results: Vec<_> = files_in_order(&items, threads, read).collect();
         assert_eq!(results.len(), 14, "threads={threads}");
         for (at, result) in results.iter().enumerate().take(13) {
             assert_eq!(result.as_ref().unwrap(), &(at * 2));
         }
         assert!(results[13].is_err(), "threads={threads}");
-        let all: Vec<_> = read_in_order(&items[..13], threads, read).collect();
+        let all: Vec<_> = files_in_order(&items[..13], threads, read).collect();
         assert_eq!(all.len(), 13);
     }
 }
