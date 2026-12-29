@@ -22,7 +22,7 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crc32fast::Hasher;
+use checksum::{Hasher, checksum};
 
 use crate::persist::{Decoder, Encoder};
 use crate::run::{CorruptRun, Run, SharedDictionary};
@@ -32,6 +32,7 @@ use std::hash::{BuildHasher, RandomState};
 use super::keyspaces::{KeyspaceState, MAX_KEYSPACES};
 use super::{Core, Error, ErrorKind, MAX_METADATA_LEN, Options, Result, catalog};
 
+mod checksum;
 mod errors;
 mod files;
 mod manifest;
@@ -134,14 +135,6 @@ fn generations(dir: &Path) -> Result<Vec<u64>> {
         }
     }
     Ok(found)
-}
-
-fn crc(parts: &[&[u8]]) -> u32 {
-    let mut hasher = Hasher::new();
-    for part in parts {
-        hasher.update(part);
-    }
-    hasher.finalize()
 }
 
 fn sync_dir(path: &Path) -> io::Result<()> {

@@ -7,19 +7,19 @@
 //!
 //! | Field | Bytes |
 //! | --- | --- |
-//! | magic `TSRTBL\0\x02` | 8 |
+//! | magic `TSRTBL\0\x03` | 8 |
 //! | file ID `u128`, cohort ID `u128`, from `u64`, to `u64` | 48 |
 //! | records: header, stored key (keyspace prefix and key), value | 8 or 16 + lengths each |
-//! | record count `u64`, then a CRC-32 of everything before it | 12 |
+//! | record count `u64`, then a XXH64 of everything before it | 16 |
 
 use super::super::keyspaces::KeyPrefix;
 use super::*;
 use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Value};
 use crate::memtable::{FrozenMemtable, Record};
 
-const TABLE_MAGIC: [u8; 8] = *b"TSRTBL\0\x02";
+const TABLE_MAGIC: [u8; 8] = *b"TSRTBL\0\x03";
 const HEADER_LEN: usize = 56;
-const TRAILER_LEN: usize = 12;
+const TRAILER_LEN: usize = 16;
 /// Bit 31 marks a deletion. With bit 30 set, the low 16 bits hold
 /// the key length and the next 14 the value length. A u32 distance
 /// back from the file ceiling follows. Otherwise the low 30 bits hold
@@ -42,7 +42,7 @@ pub(super) struct TableEntry {
     pub(super) to: u64,
     pub(super) records: u64,
     pub(super) len: u64,
-    pub(super) sum: u32,
+    pub(super) sum: u64,
 }
 
 /// What table file `id` starts with.
@@ -102,7 +102,7 @@ pub(super) fn encode_table(
         from,
         to,
         records: count,
-        len: len + 4,
+        len: len + 8,
         sum,
     })
 }
@@ -113,8 +113,8 @@ pub(super) fn decode_table<'a>(
     bytes: &'a [u8],
     entry: &TableEntry,
 ) -> Result<Vec<Record<'a>>, Damage> {
-    let (body, sum) = bytes.split_last_chunk::<4>().ok_or(Damage::TABLE)?;
-    if crc(&[body]) != entry.sum || *sum != entry.sum.to_le_bytes() {
+    let (body, sum) = bytes.split_last_chunk::<8>().ok_or(Damage::TABLE)?;
+    if checksum(&[body]) != entry.sum || *sum != entry.sum.to_le_bytes() {
         return Err(Damage::Checksum);
     }
     let header = table_header(entry.id, entry.cohort, (entry.from, entry.to));

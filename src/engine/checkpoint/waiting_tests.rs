@@ -6,6 +6,10 @@ use crate::test_support::Scratch;
 /// Stop immediately before the gather so the checkpoint can only write
 /// waiting files, even when the quiet timer has elapsed.
 fn waiting_store(dir: &Path) -> Engine {
+    waiting_with_value(dir, 0)
+}
+
+pub(super) fn waiting_with_value(dir: &Path, byte: u8) -> Engine {
     let options = Options::default();
     let core = Core::new(&options);
     let e = Engine::start(core, &options, None, None).unwrap();
@@ -19,7 +23,7 @@ fn waiting_store(dir: &Path) -> Engine {
     });
     let ks = e.ks();
     for i in (0..256u32).rev() {
-        ks.put(&i.to_be_bytes(), &[i as u8; 512]).unwrap();
+        ks.put(&i.to_be_bytes(), &[i as u8 ^ byte; 512]).unwrap();
     }
     e.flush().unwrap();
     assert!(e.wait_for_compaction().is_err());

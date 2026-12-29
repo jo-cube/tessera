@@ -172,7 +172,7 @@ fn table_headers_preserve_the_full_sequence_and_length_ranges() {
             value: crate::block::Value::Bytes(&value[..v]),
         };
         let entry = encode_table(&mut bytes, 1, 2, (0, u64::MAX), |write| write(record)).unwrap();
-        assert_eq!(bytes.len(), 56 + header + k + v + 12);
+        assert_eq!(bytes.len(), 56 + header + k + v + 16);
         let decoded = decode_table(&bytes, &entry).unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].key, record.key);
@@ -304,10 +304,10 @@ fn the_table_count_must_fit_the_records_before_allocation() {
         })
     })
     .unwrap();
-    let trailer = bytes.len() - 12;
+    let trailer = bytes.len() - 16;
     entry.records = u64::MAX;
     bytes[trailer..trailer + 8].copy_from_slice(&entry.records.to_le_bytes());
-    entry.sum = crc(&[&bytes[..trailer + 8]]);
+    entry.sum = checksum(&[&bytes[..trailer + 8]]);
     bytes[trailer + 8..].copy_from_slice(&entry.sum.to_le_bytes());
     assert!(matches!(decode_table(&bytes, &entry), Err(Damage::TABLE)));
 }

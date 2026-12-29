@@ -80,7 +80,7 @@ pub struct Run {
 #[derive(Debug)]
 struct RunBacking {
     /// All catalog views of this physical file share one disk identity.
-    checkpoint: std::sync::OnceLock<(u128, std::sync::OnceLock<u32>)>,
+    checkpoint: std::sync::OnceLock<(u128, std::sync::OnceLock<u64>)>,
     cache_id: u64,
     residency: Residency,
     dictionary: Option<Arc<SharedDictionary>>,
@@ -536,7 +536,7 @@ impl Run {
     pub(crate) fn checkpoint(
         &self,
         id: impl FnOnce() -> u128,
-    ) -> &(u128, std::sync::OnceLock<u32>) {
+    ) -> &(u128, std::sync::OnceLock<u64>) {
         self.backing
             .checkpoint
             .get_or_init(|| (id(), Default::default()))

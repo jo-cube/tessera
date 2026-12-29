@@ -96,11 +96,11 @@ fn run_payloads(dir: &Path) -> Vec<(PathBuf, usize)> {
     let u32_at = |at: usize| u32::from_le_bytes(manifest[at..at + 4].try_into().unwrap()) as usize;
     let (table, count) = (u32_at(64), u32_at(68));
     (0..count)
-        .take_while(|i| manifest[88 + table + i * 45] == 1)
+        .take_while(|i| manifest[88 + table + i * 49] == 1)
         .map(|i| {
-            let at = 88 + table + i * 45 + 1;
+            let at = 88 + table + i * 49 + 1;
             let id = u128::from_le_bytes(manifest[at..at + 16].try_into().unwrap());
-            let len = u32_at(at + 40);
+            let len = u32_at(at + 44);
             (dir.join("data").join(format!("{id:032x}")), len)
         })
         .collect()

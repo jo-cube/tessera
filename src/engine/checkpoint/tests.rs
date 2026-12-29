@@ -23,7 +23,7 @@ fn recovery_reports_damage_in_manifest_order_at_each_thread_count() {
     let damaged = FileId::Data(manifest.runs[1].id).path(&dir);
     let mut data = fs::read(&damaged).unwrap();
     data[0] ^= 1;
-    manifest.runs[1].sum = crc(&[&data]);
+    manifest.runs[1].sum = checksum(&[&data]);
     fs::write(&damaged, data).unwrap();
     fs::remove_file(FileId::Data(manifest.runs[3].id).path(&dir)).unwrap();
     fs::write(dir.join(LOCK), []).unwrap();
@@ -612,6 +612,15 @@ pub(super) fn committed(dir: &Path) -> (PathBuf, Manifest) {
     committed_manifest(dir, None).unwrap().unwrap()
 }
 
+fn select(dir: &Path, manifest: &Manifest) {
+    File::create(manifest.marker(dir)).unwrap();
+    fs::write(
+        dir.join(CURRENT),
+        encode_current(manifest.generation, manifest.identity),
+    )
+    .unwrap();
+}
+
 pub(super) fn manifest(dir: &Path) -> Manifest {
     committed(dir).1
 }
@@ -708,11 +717,11 @@ fn incremental_checkpoints_write_only_new_runs_and_gc_keeps_two_commits() {
         third_manifest.runs[0].len + third_manifest.encode().unwrap().len() as u64
     );
     // The preceding committed generation still recovers after GC.
-    fs::write(dir.join(CURRENT), encode_current(second.generation)).unwrap();
+    select(&dir, &second_manifest);
     let previous = Engine::open(&dir, options).unwrap();
     assert_eq!(state(&previous), state(&engine));
     previous.close().unwrap();
-    fs::write(dir.join(CURRENT), encode_current(third.generation)).unwrap();
+    select(&dir, &third_manifest);
 
     let fourth = engine.checkpoint_to(&dir).unwrap();
     assert_eq!(
@@ -943,7 +952,10 @@ fn concurrent_checkpoints_commit_one_after_the_other() {
     assert_eq!(recovered.metadata().as_deref(), Some(&b"second"[..]));
     recovered.close().unwrap();
     // The first generation, still kept, holds only what preceded its image.
-    fs::write(dir.join(CURRENT), encode_current(1)).unwrap();
+    select(
+        &dir,
+        &Manifest::decode(&fs::read(checkpoint_dir(&dir, 1).join(MANIFEST)).unwrap()).unwrap(),
+    );
     let first = Engine::open(&dir, Options::default()).unwrap();
     assert_eq!(state(&first), vec![(b"a".to_vec(), b"first".to_vec())]);
     assert_eq!(first.metadata().as_deref(), Some(&b"first"[..]));

@@ -195,6 +195,7 @@ impl<'a> Commit<'a> {
         Self {
             dir,
             manifest: Manifest {
+                identity: RandomState::new().hash_one(generation),
                 generation,
                 last_seq: image.ceiling,
                 records: 0,
@@ -312,15 +313,15 @@ impl<'a> Commit<'a> {
                     std::collections::hash_map::Entry::Occupied(e) => *e.get(),
                     std::collections::hash_map::Entry::Vacant(e) => {
                         let known = sum.get().map(|&sum| (run_file_len(run), sum));
-                        let (len, crc) =
+                        let (len, checksum) =
                             self.file(FileId::Data(*id), known, |out| encode_run(run, out))?;
-                        let _ = sum.set(crc);
+                        let _ = sum.set(checksum);
                         self.manifest.records += run.len() as u64;
                         let index = self.manifest.runs.len();
                         self.manifest.runs.push(RunEntry {
                             id: *id,
                             len,
-                            sum: crc,
+                            sum: checksum,
                             keyspace: space.id,
                             dictionary: run.dictionary().map_or(0, |d| d.id),
                             run_len: run.stored_len() as u32,
@@ -352,7 +353,7 @@ impl<'a> Commit<'a> {
                 out.write_all(&header)?;
                 out.write_all(data)?;
                 let len = (header.len() + data.len()) as u64;
-                Ok((len, crc(&[&header, data])))
+                Ok((len, checksum(&[&header, data])))
             })?;
             let _ = disk.stamp.set((len, sum));
             let records = object.records() as u64;
@@ -447,6 +448,8 @@ impl<'a> Commit<'a> {
         write_synced(&path, |mut out| out.write_all(&bytes)).map_err(write_error(&path))?;
         self.report.bytes_written += bytes.len() as u64;
         self.report.records += self.manifest.records;
+        let marker = self.manifest.marker(self.dir);
+        File::create(&marker).map_err(write_error(&marker))?;
         reached(Step::Manifest).map_err(write_error(&path))?;
         sync_dir(&folder).map_err(write_error(&folder))?;
         sync_dir(self.dir).map_err(write_error(self.dir))
@@ -459,6 +462,13 @@ impl<'a> Commit<'a> {
         let kept = std::iter::once(&self.manifest).chain(previous);
         let keep = kept.flat_map(Manifest::files).collect();
         let (removed, mut failed) = remove_others(self.dir, &keep);
+        // Only a durable successor can retire the old selection. Keep
+        // the manifest itself for recovery from an independent backup.
+        if let Some(previous) = previous
+            && fs::remove_file(previous.marker(self.dir)).is_err()
+        {
+            failed += 1;
+        }
         self.report.files_deleted = removed;
         for &generation in found {
             if generation != self.manifest.previous {
@@ -524,9 +534,11 @@ impl Core {
         commit
             .write(&mut image, previous.as_ref())
             .and_then(|()| {
-                write_synced(&tmp, |mut out| out.write_all(&encode_current(generation)))
-                    .and_then(|()| reached(Step::Rename))
-                    .map_err(write_error(&tmp))
+                write_synced(&tmp, |mut out| {
+                    out.write_all(&encode_current(generation, commit.manifest.identity))
+                })
+                .and_then(|()| reached(Step::Rename))
+                .map_err(write_error(&tmp))
             })
             .inspect_err(|_| discard(dir, generation))?;
         if let Err(error) = fs::rename(&tmp, dir.join(CURRENT)) {
@@ -537,7 +549,9 @@ impl Core {
             // removes it unless CURRENT names it.
             let failed = write_error(dir)(error);
             return Err(match current_generation(dir).ok().flatten() {
-                Some(named) if named == generation => {
+                Some((named, identity))
+                    if named == generation && identity == commit.manifest.identity =>
+                {
                     let _ = sync_dir(dir);
                     failed.with_committed(commit.report)
                 }

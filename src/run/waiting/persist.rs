@@ -11,11 +11,11 @@ use values::{Backing, Pages};
 #[derive(Default)]
 pub(crate) struct Disk {
     id: OnceLock<u128>,
-    pub stamp: OnceLock<(u64, u32)>,
+    pub stamp: OnceLock<(u64, u64)>,
 }
 
 impl Disk {
-    fn restored(id: u128, len: usize, sum: u32) -> Self {
+    fn restored(id: u128, len: usize, sum: u64) -> Self {
         Self {
             id: id.into(),
             stamp: (len as u64, sum).into(),
@@ -144,7 +144,7 @@ impl Files {
         dictionaries: &HashMap<u64, Arc<SharedDictionary>>,
         id: u128,
         records: usize,
-        sum: u32,
+        sum: u64,
         bytes: Vec<u8>,
     ) -> Option<()> {
         let disk = Disk::restored(id, bytes.len(), sum);

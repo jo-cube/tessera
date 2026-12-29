@@ -362,7 +362,7 @@ fn validation_threads(options: &Options, cpus: usize) -> usize {
 }
 
 /// The generation CURRENT names in `dir`, or `None` if `dir` has no CURRENT.
-pub(super) fn current_generation(dir: &Path) -> Result<Option<u64>> {
+pub(super) fn current_generation(dir: &Path) -> Result<Option<(u64, u64)>> {
     let path = dir.join(CURRENT);
     if !path.try_exists().map_err(read_error(&path))? {
         return Ok(None);
@@ -377,9 +377,24 @@ pub(super) fn committed_manifest(
     dir: &Path,
     limit: Option<usize>,
 ) -> Result<Option<(PathBuf, Manifest)>> {
-    current_generation(dir)?
-        .map(|generation| read_manifest(dir, generation, limit))
-        .transpose()
+    let Some((generation, identity)) = current_generation(dir)? else {
+        return Ok(None);
+    };
+    let selected = marker(dir, generation, identity);
+    if !selected.try_exists().map_err(read_error(&selected))? {
+        return Err(corrupt(
+            &dir.join(CURRENT),
+            Damage::Inconsistent("CURRENT does not match the selected generation"),
+        ));
+    }
+    let (path, manifest) = read_manifest(dir, generation, limit)?;
+    if manifest.identity != identity {
+        return Err(corrupt(
+            &path,
+            Damage::Inconsistent("manifest belongs to another checkpoint"),
+        ));
+    }
+    Ok(Some((path, manifest)))
 }
 
 /// The manifest of `generation`, and its path. One that would take more than
@@ -419,7 +434,7 @@ fn name_earlier(dir: &Path, limit: Option<usize>, error: Error) -> Error {
     }
     let refused = current_generation(dir).ok().flatten();
     let earlier = (generations(dir).unwrap_or_default().into_iter())
-        .filter(|&generation| refused.is_none_or(|refused| generation < refused))
+        .filter(|&generation| refused.is_none_or(|(refused, _)| generation < refused))
         .filter(|&generation| read_manifest(dir, generation, limit).is_ok())
         .max();
     match earlier {
