@@ -119,7 +119,10 @@ pub fn run(engine: &str, out: &Out) {
         "tessera" => {
             let filter = match rule.as_str() {
                 "plain" => tessera::PrefixFilter::None,
-                "filter" => tessera::PrefixFilter::Segments { delim: b'/', count: 1 },
+                "filter" => tessera::PrefixFilter::Segments {
+                    delim: b'/',
+                    count: 1,
+                },
                 other => panic!("unknown TESSERA_BENCH_ITEM_RULE {other}"),
             };
             out.emit(case, "rule", &rule);

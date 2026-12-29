@@ -576,15 +576,6 @@ pub fn run() {
                 after.writer_wait_ns - before.writer_wait_ns,
             ),
             ("flush_wait_ns", after.flush_wait_ns - before.flush_wait_ns),
-            ("read_locks", after.read_locks - before.read_locks),
-            (
-                "read_lock_wait_ns",
-                after.read_lock_wait_ns - before.read_lock_wait_ns,
-            ),
-            (
-                "write_lock_wait_ns",
-                after.write_lock_wait_ns - before.write_lock_wait_ns,
-            ),
             ("flush_busy_ns", after.flush_busy_ns - before.flush_busy_ns),
             (
                 "merge_thread_busy_ns",

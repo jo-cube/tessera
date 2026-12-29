@@ -126,7 +126,7 @@ fn run_reader_point(
     let stop = AtomicBool::new(false);
     let ready = AtomicUsize::new(0);
     let go = AtomicBool::new(false);
-    let m0 = store.maintenance();
+
     let (span, results, written) = thread::scope(|s| {
         let mut handles = Vec::with_capacity(threads);
         for tid in 0..threads {
@@ -258,7 +258,7 @@ fn run_reader_point(
         out.emit(case, "offered_rec_s", format!("{BG_WRITER_RATE:.0}"));
         out.emit(case, "written_records", written);
     }
-    if let (Some(b), Some(a)) = (m0, store.maintenance()) {
+    if store.engine().is_some() {
         out.emit(
             case,
             "decoded_bytes_per_get",
@@ -458,7 +458,7 @@ pub fn zipf_workloads(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
     for &(case, write_pct) in &[("zipf_mix_95_5", 5usize), ("zipf_mix_50_50", 50)] {
         let before = store.counters();
         let claimed = AtomicUsize::new(0);
-        let m0 = store.maintenance();
+
         let span = Span::new();
         let parts: Vec<MixPart> = thread::scope(|s| {
             let handles: Vec<_> = (0..4u64)
@@ -556,7 +556,7 @@ pub fn zipf_workloads(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
                 format!("{:.2}", wh.value_at_quantile(q) as f64 / 1e3),
             );
         }
-        if let (Some(b), Some(a)) = (m0, store.maintenance()) {
+        if store.engine().is_some() {
             out.emit(
                 case,
                 "decoded_bytes_per_get",
