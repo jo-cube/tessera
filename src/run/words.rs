@@ -213,9 +213,9 @@ fn date(n: u64) -> [u8; 10] {
     let [h, i] = pair(d as u64);
     [a, b, c, e, b'-', f, g, b'-', h, i]
 }
-// One 128-bit copy for short spellings. The next field overwrites any
+// One 64-bit copy for short spellings. The next field overwrites any
 // extra bytes, and unpack discards the spare space after the last field.
-const COPY: usize = 16;
+const COPY: usize = size_of::<u64>();
 
 struct Output<'a> {
     buf: &'a mut [u8],
@@ -563,7 +563,6 @@ pub(crate) struct Packer {
     // code uses slot zero. A miss only costs an ordinary lookup.
     follows: Vec<u16>,
     pub(crate) out: Vec<u8>,
-    pub(crate) render: usize,
 }
 
 impl Packer {
@@ -574,17 +573,7 @@ impl Packer {
     }
 
     pub(crate) fn pack(&mut self, words: &Words, key: &[u8], v: &[u8]) -> &[u8] {
-        self.encode::<false>(words, key, v)
-    }
-
-    pub(crate) fn encode<const SCORE: bool>(
-        &mut self,
-        words: &Words,
-        key: &[u8],
-        v: &[u8],
-    ) -> &[u8] {
         self.out.clear();
-        self.render = 0;
         if v.is_empty() {
             return &self.out;
         }
@@ -619,18 +608,6 @@ impl Packer {
                     (if id == 0 { h as u8 } else { id as u8 }, id)
                 };
             previous = id as u8 as usize;
-            if SCORE {
-                // The renderer writes digits in pairs. A word needs a
-                // lookup, or a kind and length when spelled inline.
-                self.render += 1
-                    + 2 * usize::from(id == 0)
-                    + match t.word.kind {
-                        END => 0,
-                        DATE => 4,
-                        KEY.. => 1,
-                        _ => 1 + t.n.checked_ilog10().unwrap_or(0) as usize / 2,
-                    };
-            }
             let start = t.word.gap.as_ptr() as usize - v.as_ptr() as usize;
             let part = Part {
                 n: t.n,
@@ -657,7 +634,6 @@ impl Packer {
         }
         if self.out.len() >= v.len() {
             self.out.clear();
-            self.render = 0;
             self.out.reserve_exact(v.len() + 1);
             self.out.push(0);
             self.out.extend_from_slice(v);

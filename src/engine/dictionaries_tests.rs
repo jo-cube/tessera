@@ -466,8 +466,7 @@ fn small_rewrites_wait_until_as_much_has_arrived_as_was_held() {
     let trainings = &engine.core.resources.dictionary_trainings;
     fill(&engine, &space, 1, false);
     finish_training(&engine);
-    let compare_at = context.state.lock().unwrap().compare_at;
-    assert!(compare_at > context.arrived());
+    assert_eq!(context.state.lock().unwrap().compare_at, 0);
     let due = due_of(&engine, &space).unwrap();
     let mut batch = WriteBatch::new();
     for i in 0..1_000u32 {
@@ -479,7 +478,7 @@ fn small_rewrites_wait_until_as_much_has_arrived_as_was_held() {
         finish_training(&engine);
     }
     assert_eq!(trainings.load(Ordering::Relaxed), 2);
-    assert_eq!(context.state.lock().unwrap().compare_at, compare_at);
+    assert_eq!(context.state.lock().unwrap().compare_at, 0);
 }
 
 #[test]
@@ -504,7 +503,8 @@ fn a_recovered_dictionary_is_judged_again_only_after_new_data() {
     reopened.ingest_sorted(&batch).unwrap();
     finish_training(&reopened);
     assert_eq!(trainings.load(Ordering::Relaxed), 1);
-    assert!(context.state.lock().unwrap().compare_at > context.arrived());
+    // A growing sample still compares both forms at the next training.
+    assert_eq!(context.state.lock().unwrap().compare_at, 0);
 }
 
 #[test]
@@ -740,30 +740,6 @@ fn a_close_win_over_plain_encoding_can_fall_short_for_a_replacement() {
     assert!(close < adoption_limit(plain, Some(plain * 2.0)));
 }
 
-#[test]
-fn a_close_refusal_is_provisional_until_the_sample_is_full() {
-    assert!(retry_words(MIN_SAMPLE, 100.0, 110.0));
-    assert!(retry_words(MAX_SAMPLE - 1, 100.0, 100.0));
-    assert!(!retry_words(MAX_SAMPLE, 100.0, 110.0));
-    assert!(!retry_words(MIN_SAMPLE, 75.0, 100.0));
-}
-
-#[test]
-fn replacing_word_codes_requires_a_quarter_better_score() {
-    let rows = |v| std::iter::repeat_n((&[][..], v), 2);
-    let old = Words::learn(rows(b"count".as_slice())).unwrap();
-    let fresh = Words::learn(rows(b"stamp")).unwrap();
-    let extended = Words::grow(Some(&old), rows(b"stamp")).unwrap();
-    let take = |new, price| replace_dictionary(Some(&old), Some(new), 100.0, price);
-    assert!(!take(&fresh, 95.0));
-    assert!(!take(&fresh, 75.1));
-    assert!(take(&fresh, 75.0));
-    assert!(take(&fresh, 67.0));
-    assert!(take(&extended, 95.0));
-    assert!(!take(&extended, 98.0));
-    assert!(replace_dictionary(None, Some(&fresh), 100.0, 95.0));
-}
-
 fn numeric_rows(space: &Keyspace, label_len: usize) -> (WriteBatch, usize) {
     let mut batch = WriteBatch::new();
     let mut bytes = 0;
@@ -799,17 +775,16 @@ fn a_keyspace_uses_words_for_numeric_rows_and_retires_them_for_noise() {
     assert!(context.active().is_some_and(|d| d.words.is_some()));
     assert_eq!(engine.stats().logical_bytes, bytes);
 
-    // Replace the numeric rows with unrelated bytes, well before
-    // turnover alone could call for another comparison of forms.
-    let compare_at = context.state.lock().unwrap().compare_at;
+    // While the sample is growing, the next training must also compare
+    // ordinary blocks, even with a word dictionary in use.
+    assert_eq!(context.state.lock().unwrap().compare_at, 0);
     let due = due_of(&engine, &space).unwrap();
     while context.arrived() < due {
         fill(&engine, &space, 1, true);
         // Keep hidden copies from diluting the dictionary's share of the sample.
         finish_training(&engine);
     }
-    assert!(context.arrived() < compare_at);
-    assert_ne!(context.state.lock().unwrap().compare_at, compare_at);
+    assert_eq!(context.state.lock().unwrap().compare_at, 0);
     assert!(context.active().is_none_or(|d| d.words.is_none()));
     for i in 0..4096u32 {
         assert_eq!(
@@ -850,10 +825,9 @@ fn a_retired_word_list_sets_no_replacement_margin() {
         .with_words(full);
     let total = rows.data.len() as u64;
     let plain = rows.trial(core, total, None);
-    let price = |d| rows.trial(core, total, Some(d)).price(&plain) / plain.space;
-    assert!(price(&old) > 1.0 / (1.0 - ADOPTION_GAIN));
-    assert!((1.0 - CLEAR_CHANGE..1.0 - ADOPTION_GAIN).contains(&price(&new)));
-    let (chosen, _) = rows.choose(core, total, Some(new), None, Some(&old));
+    assert!(rows.trial(core, total, Some(&old)) > plain);
+    assert!(rows.trial(core, total, Some(&new)) <= plain * (1.0 - WORD_GAIN));
+    let chosen = rows.choose(core, total, Some(new), None, Some(&old));
     assert!(chosen.is_some_and(|d| d.words.is_some() && d.id != old.id));
 }
 

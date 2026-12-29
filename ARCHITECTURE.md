@@ -314,24 +314,17 @@ every tenth thereafter for scoring, then mixes the
 remaining chunks. This spreads files and key ranges across the prefix
 FastCover trains on and the tail it uses to compare results.
 
-The first training with whole examples compares both forms, as does
-the first such training due after recovery. If ordinary blocks win by
-less than a quarter of the word candidate’s score on a sample below the
-maximum budget, the next training compares both again. Otherwise it refreshes the
-current form alone until new input, including overwrites, outweighs the
-volume at comparison by a factor of 50 (the reciprocal of the adoption
-margin), or stored bytes per input byte rise by more than a quarter
-above the best fraction seen since comparison. A superseded training
-leaves these two measurements alone.
+Training compares both forms whenever it has whole examples, up to and
+including the first full sample. Then it refreshes the current form alone
+until new input, including overwrites, reaches 50 times the volume at
+comparison (the reciprocal of the ordinary adoption margin). Recovery
+restarts this sequence. A superseded training leaves the threshold alone.
 
 The ordinary comparison includes a share of [dictionary and prepared table
-memory](src/run/dictionary.rs). A short result can prompt a second trial
-sized from how much the sample compresses without a dictionary. If a full
-candidate fails to pay for its tables, the worker can try the smallest
-size. It keeps the cheaper result only if it beats plain encoding by more
-than 2% and still beats the current choice after raising the candidate's
-estimate and lowering the current one by 2% each. The engine can also
-retire an active dictionary.
+memory](src/run/dictionary.rs). A candidate must beat plain encoding by
+more than 2% and still beat the current choice after raising the
+candidate's estimate and lowering the current one by 2% each. The engine
+can also retire an active dictionary.
 
 The chunk sample sees packed blocks, including their columns, and
 ordinary blocks built from waiting rows. The budget counts decoded bytes.
@@ -366,22 +359,12 @@ covers frequent eight-byte strings. A string scores once per window and
 stops scoring after selection. Even a section with no new matches leaves
 room for later sections. One dictionary ID covers both tables.
 
-The worker builds runs of the held-out records with the ordinary winner
-(including column trials), the word candidate and any active word
-dictionary. Word blocks have a [smaller target](docs/options.md#block_size).
-The score multiplies stored space, including the sample's share of the
-serialized dictionary, by estimated read work. A point and a scan of up to
-ten records get equal weight relative to ordinary reads, or to the
-active word dictionary on a word-only refresh. Each uses the
-median across starting rows, counting the stored frames touched once
-each and the lengths of the selected keys. Rendering adds one unit per
-value length, word and digit pair, with extra units for the kind and
-length of an inline spelling. These counts approximate read work without
-timing it. The lower score wins on first adoption or against plain
-encoding. Otherwise a new word list must beat the best remaining
-dictionary by 2%. If keeping the old list is still best and the new
-list discards its codes, the required gain rises to a quarter because
-every value must be packed again.
+The worker builds runs of held-out records and counts stored bytes,
+including each run's share of its serialized dictionary. Adopting or
+keeping words requires at least 10% less space than the best ordinary
+encoding, including column trials. A new word dictionary must save the
+same fraction over a qualifying incumbent. Word blocks have a
+[smaller target](docs/options.md#block_size).
 
 Each value stands alone. A word supplies the text before a number and
 its spelling rule, or the remaining text. An unknown word travels inline.

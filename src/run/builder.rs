@@ -796,28 +796,6 @@ impl<'d> RunBuilder<'d> {
         let at = self.table.len() - 4;
         self.table[at..].copy_from_slice(&end.to_le_bytes());
     }
-    /// Record each row's frame before compacting wide row counts.
-    /// The training trial contains only live values.
-    pub(crate) fn trial_frames(&mut self) -> Vec<std::ops::Range<usize>> {
-        self.flush_open_block();
-        let mut frames = Vec::with_capacity(self.record_count);
-        let mut end = self.storage.frames_len;
-        for (entry, &(rows, _)) in self
-            .table
-            .as_chunks::<TABLE_ENTRY_LEN>()
-            .0
-            .iter()
-            .zip(&self.settled)
-            .rev()
-        {
-            let start = u32::from_le_bytes(entry[..4].try_into().unwrap()) as usize;
-            frames.extend(std::iter::repeat_n(start..end, rows as usize));
-            end = start;
-        }
-        frames.reverse();
-        frames
-    }
-
     /// A calibration cut may leave a partial block. Flush that too
     /// before a copied frame or the end of a run.
     fn flush_open_block(&mut self) {
