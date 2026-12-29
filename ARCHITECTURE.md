@@ -500,7 +500,7 @@ the estimate.
 
 ## Checkpoints
 
-The [manifest](src/engine/checkpoint/manifest.rs) is version 9,
+The [manifest](src/engine/checkpoint/manifest.rs) is version 10,
 [packed runs](src/run/mod.rs) version 9 and [tables](src/engine/checkpoint/tables.rs)
 version 3. Dictionary files (`TSRDICT3`) store the ordered word spellings
 after the compression dictionary under the same checksum. Recovery
@@ -524,13 +524,10 @@ and [migration](docs/releases.md#moving-to-a-new-format).
    if needed. Otherwise rewrite the cohort from its pinned views. Once
    published, its files in the catalog take the place of these tables.
 4. Sync new data and the data directory, encode and decode the manifest,
-   then sync it and the directories leading to it. Each generation
-   includes an empty file named for the random identity shared by
-   its manifest and `CURRENT`. This identifies a misplaced file even
-   when two stores have the same generation number. Retire the previous
-   marker only after the new selection is durable. Sync `CURRENT.tmp`,
-   rename it over `CURRENT` and sync the store directory. Only then try
-   to reclaim files outside the new and previous generations. See
+   then sync it and the directories leading to it. Write the generation
+   and the manifest's XXH64 to `CURRENT.tmp` with their own checksum,
+   sync the file, rename it over `CURRENT` and sync the store directory.
+   Only then try to reclaim files outside the new and previous generations. See
    [commit outcomes](docs/guide.md#durability-checkpoints-and-recovery).
 
 [Recovery](src/engine/checkpoint/recover.rs) checks the manifest version

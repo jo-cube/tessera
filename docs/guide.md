@@ -392,16 +392,16 @@ dir/
   LOCK                         advisory exclusive lock while open
   data/<32 hex digits>         packed runs, waiting keys, value pages, tables
   data/<16 hex digits>         immutable trained dictionaries
-  ckpt-<20 digits>/selected-<16 hex digits>   selection marker
   ckpt-<20 digits>/MANIFEST    keyspaces, files, views, catalog, metadata
 ```
 
 Copy the whole directory while closed, including `CURRENT` and `data/`.
-A manifest alone cannot restore the store. Opening follows `CURRENT` only,
-checks the manifest and referenced files, and restores unflushed tables
-as frozen groups for workers to flush. A missing referenced file or a
-failed integrity check gives `Corruption`. XXH64 checks files for accidental
-damage. Opening trusts the builder's counts, filters and index. Packed
+Opening follows `CURRENT` only. It checks the manifest against the checksum
+in `CURRENT`, checks the referenced files and restores unflushed tables
+as frozen groups for workers to flush. A matching older copy of `CURRENT`
+and its manifest opens if all its files are present and intact.
+A missing referenced file or a failed integrity check gives `Corruption`.
+XXH64 checks files for accidental damage. Opening trusts the builder's counts, filters and index. Packed
 blocks and waiting value pages keep a separate CRC-32 checked on access.
 A message naming another readable manifest says nothing about its
 data files or, if `CURRENT` could not be read, whether it ever committed.

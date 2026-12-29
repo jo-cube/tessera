@@ -5,16 +5,16 @@ use super::*;
 const CURRENT_MAGIC: [u8; 8] = *b"TSRCUR\0\x02";
 pub(super) const CURRENT_LEN: usize = 32;
 const MANIFEST_MAGIC: [u8; 8] = *b"TSRCKPT\x01";
-pub(super) const MANIFEST_VERSION: u32 = 9;
+pub(super) const MANIFEST_VERSION: u32 = 10;
 /// The manifest flag for application metadata, which may be empty.
 const MANIFEST_METADATA: u32 = 1;
 pub(super) const MANIFEST_HEADER_LEN: usize = 88;
 
-pub(super) fn encode_current(generation: u64, identity: u64) -> [u8; CURRENT_LEN] {
+pub(super) fn encode_current(generation: u64, manifest_sum: u64) -> [u8; CURRENT_LEN] {
     let mut bytes = [0; CURRENT_LEN];
     bytes[..8].copy_from_slice(&CURRENT_MAGIC);
     bytes[8..16].copy_from_slice(&generation.to_le_bytes());
-    bytes[16..24].copy_from_slice(&identity.to_le_bytes());
+    bytes[16..24].copy_from_slice(&manifest_sum.to_le_bytes());
     let sum = checksum(&[&bytes[..24]]);
     bytes[24..].copy_from_slice(&sum.to_le_bytes());
     bytes
@@ -84,7 +84,7 @@ pub(super) struct WaitingEntry {
     pub sum: u64,
 }
 
-/// Manifest version 9. Integers are little-endian.
+/// Manifest version 10. Integers are little-endian.
 ///
 /// | Offset | Field |
 /// | --- | --- |
@@ -95,7 +95,7 @@ pub(super) struct WaitingEntry {
 /// | 88 | keyspaces by ID `u32`, active dictionary and prefix tag `u64`, name length `u8` and name |
 /// | | one entry per file with kind `u8`, ID `u128`, length `u64`, XXH64 and the fields below |
 /// | | packed views in row order until the catalog. Run ordinal `u32`, row `u64`, bounds present `u8`, then optional min and max (length `u64` and bytes) |
-/// | | catalog, metadata, commit identity and XXH64 of everything before it |
+/// | | catalog, metadata and XXH64 of everything before it |
 ///
 /// File kinds carry only what their readers need. Packed runs (1) have
 /// keyspace `u32`, dictionary `u64` and payload length `u32`. Dictionaries (2)
@@ -105,7 +105,6 @@ pub(super) struct WaitingEntry {
 /// A table's sum is the one at its end. Other sums cover the entire file.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Manifest {
-    pub(super) identity: u64,
     pub(super) generation: u64,
     pub(super) last_seq: u64,
     pub(super) records: u64,
@@ -199,7 +198,7 @@ impl Header {
                 return Err(Damage::Unsupported(version));
             }
         }
-        let shortest = MANIFEST_HEADER_LEN as u64 + 16;
+        let shortest = MANIFEST_HEADER_LEN as u64 + 8;
         let header = Self::of(head).ok_or(Damage::Length {
             expected: shortest,
             found,
@@ -231,17 +230,12 @@ impl Header {
     }
 }
 
-/// A generation directory independently identifies its selection. This
-/// distinguishes a misplaced CURRENT from a misplaced, valid manifest.
-pub(super) fn marker(dir: &Path, generation: u64, identity: u64) -> PathBuf {
-    checkpoint_dir(dir, generation).join(format!("selected-{identity:016x}"))
+/// The trailing XXH64 of an encoded or checked manifest.
+pub(super) fn manifest_sum(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes(*bytes.last_chunk().expect("manifest checksum"))
 }
 
 impl Manifest {
-    pub(super) fn marker(&self, dir: &Path) -> PathBuf {
-        marker(dir, self.generation, self.identity)
-    }
-
     /// File IDs in the shared directory. Dictionary names have 16 digits,
     /// all other files share the 32-digit namespace.
     pub(super) fn files(&self) -> impl Iterator<Item = FileId> + '_ {
@@ -324,7 +318,6 @@ impl Manifest {
         out.0[..MANIFEST_HEADER_LEN].copy_from_slice(&header.encode());
         out.0.extend_from_slice(&self.catalog);
         out.0.extend_from_slice(metadata);
-        out.word(self.identity);
         out.word(checksum(&[&out.0]));
         Ok(out.0)
     }
@@ -337,14 +330,12 @@ impl Manifest {
         if checksum(&[body]).to_le_bytes() != *sum {
             return Err(Damage::Checksum);
         }
-        let (body, identity) = body.split_last_chunk().unwrap();
         let mut rest = &body[MANIFEST_HEADER_LEN..];
         let mut section = |len: usize| Decoder(rest.split_off(..len).expect("a checked length"));
         let keyspaces = decode_keyspaces(&mut section(header.table as usize), &header)?;
         let mut directory = section(header.directory as usize);
         let catalog = section(header.catalog as usize).0.to_vec();
         let mut manifest = Self {
-            identity: u64::from_le_bytes(*identity),
             generation: header.generation,
             last_seq: header.last_seq,
             records: header.records,

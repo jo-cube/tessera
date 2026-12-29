@@ -18,7 +18,7 @@ fn recovery_reports_damage_in_manifest_order_at_each_thread_count() {
     }
     engine.checkpoint_to(&dir).unwrap();
     engine.close().unwrap();
-    let (path, mut manifest) = committed(&dir);
+    let mut manifest = manifest(&dir);
     assert_eq!(manifest.runs.len(), 5);
     let damaged = FileId::Data(manifest.runs[1].id).path(&dir);
     let mut data = fs::read(&damaged).unwrap();
@@ -31,7 +31,7 @@ fn recovery_reports_damage_in_manifest_order_at_each_thread_count() {
         if assembly_error {
             manifest.views[0].bounds = Some((vec![255], vec![255]));
         }
-        fs::write(&path, manifest.encode().unwrap()).unwrap();
+        select(&dir, &manifest);
         let before = files(&dir);
         let expected_path = if assembly_error {
             FileId::Data(manifest.runs[0].id).path(&dir)
@@ -103,9 +103,9 @@ fn recovery_with_an_exhausted_run_counter_can_flush_and_checkpoint() {
     engine.ks().put(b"a", b"old").unwrap();
     engine.checkpoint_to(&dir).unwrap();
     engine.close().unwrap();
-    let (path, mut manifest) = committed(&dir);
+    let mut manifest = manifest(&dir);
     manifest.next_run_id = u64::MAX;
-    fs::write(path, manifest.encode().unwrap()).unwrap();
+    select(&dir, &manifest);
     let recovered = Engine::open(&dir, Options::default()).unwrap();
     for key in [b"b", b"c"] {
         recovered.ks().put(key, b"new").unwrap();
@@ -612,13 +612,20 @@ pub(super) fn committed(dir: &Path) -> (PathBuf, Manifest) {
     committed_manifest(dir, None).unwrap().unwrap()
 }
 
-fn select(dir: &Path, manifest: &Manifest) {
-    File::create(manifest.marker(dir)).unwrap();
-    fs::write(
-        dir.join(CURRENT),
-        encode_current(manifest.generation, manifest.identity),
-    )
-    .unwrap();
+/// Keep CURRENT in step when a test changes a manifest on purpose.
+pub(super) fn select(dir: &Path, manifest: &Manifest) {
+    write_manifest(dir, manifest.generation, &manifest.encode().unwrap());
+}
+
+pub(super) fn write_manifest(dir: &Path, generation: u64, bytes: &[u8]) {
+    fs::write(checkpoint_dir(dir, generation).join(MANIFEST), bytes).unwrap();
+    if bytes.len() >= 8 {
+        fs::write(
+            dir.join(CURRENT),
+            encode_current(generation, manifest_sum(bytes)),
+        )
+        .unwrap();
+    }
 }
 
 pub(super) fn manifest(dir: &Path) -> Manifest {

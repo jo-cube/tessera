@@ -1,5 +1,5 @@
 //! Mutate real checkpoint files, then exercise both validation and recovery.
-use super::tests::{committed, manifest};
+use super::tests::{committed, manifest, select, write_manifest};
 use super::*;
 use crate::block::Value;
 use crate::engine::{Compression, Engine, ErrorKind};
@@ -162,10 +162,10 @@ fn boundary_lengths(
 
     let check = |path: &Path, original: &[u8], bytes: &[u8], manifest_bytes: &[u8]| {
         fs::write(path, bytes).unwrap();
-        fs::write(manifest_path, manifest_bytes).unwrap();
+        write_manifest(&scratch.0, manifest.generation, manifest_bytes);
         let result = catch_unwind(AssertUnwindSafe(|| Engine::open(&scratch.0, options)));
         fs::write(path, original).unwrap();
-        fs::write(manifest_path, original_manifest).unwrap();
+        write_manifest(&scratch.0, manifest.generation, original_manifest);
         let error = match result.expect("boundary-length recovery panicked") {
             Ok(engine) => {
                 let _ = engine.close();
@@ -302,7 +302,7 @@ fn mutations(iterations: usize, seed: u64) {
             if manifest.waiting.is_empty() {
                 manifest.next_run_id = (manifest.runs.len() + manifest.tables.len()) as u64 + 1;
             }
-            fs::write(&manifest_path, manifest.encode().unwrap()).unwrap();
+            select(&scratch.0, &manifest);
             assert!(!manifest.runs.is_empty() && !manifest.tables.is_empty());
             assert_eq!(
                 manifest
@@ -417,7 +417,7 @@ fn mutations(iterations: usize, seed: u64) {
                         .find(|t| t.id == table.id)
                         .unwrap();
                     entry.sum = checksum(&[&mutated[..mutated.len() - 8]]);
-                    fs::write(&manifest_path, updated.encode().unwrap()).unwrap();
+                    select(&scratch.0, &updated);
                 }
                 if resealed && path == &run_path {
                     let mut repaired = original_run.clone();
@@ -431,13 +431,17 @@ fn mutations(iterations: usize, seed: u64) {
                         .find(|r| r.id == entry.id)
                         .unwrap()
                         .sum = checksum(&[&mutated]);
-                    fs::write(&manifest_path, updated.encode().unwrap()).unwrap();
+                    select(&scratch.0, &updated);
                 }
-                fs::write(path, &mutated).unwrap();
+                if path == &manifest_path && resealed {
+                    write_manifest(&scratch.0, manifest.generation, &mutated);
+                } else {
+                    fs::write(path, &mutated).unwrap();
+                }
                 let in_frames = path == &run_path && !mutated.starts_with(frames);
                 let result = catch_unwind(AssertUnwindSafe(|| Engine::open(&scratch.0, options)));
                 fs::write(path, original).unwrap();
-                fs::write(&manifest_path, &original_manifest).unwrap();
+                write_manifest(&scratch.0, manifest.generation, &original_manifest);
                 match result.expect("mutated recovery panicked") {
                     Ok(recovered) => {
                         let actual = contents(&recovered);
@@ -571,14 +575,21 @@ impl Saved {
         let originals: Vec<_> = (files.iter())
             .map(|(path, _)| fs::read(path).unwrap())
             .collect();
+        let replace = |path: &Path, bytes: &[u8]| {
+            if path.ends_with(MANIFEST) {
+                write_manifest(dir, self.manifest.generation, bytes);
+            } else {
+                fs::write(path, bytes).unwrap();
+            }
+        };
         for (path, bytes) in files {
-            fs::write(path, bytes).unwrap();
+            replace(path, bytes);
         }
         let before = super::tests::files(dir);
         let result = catch_unwind(AssertUnwindSafe(|| Engine::open(dir, Options::default())));
         assert_eq!(before, super::tests::files(dir), "recovery changed files");
         for ((path, _), original) in files.iter().zip(originals) {
-            fs::write(path, original).unwrap();
+            replace(path, &original);
         }
         let error = match result.expect("recovery panicked") {
             Ok(_) => panic!("recovery accepted {message}"),
@@ -764,7 +775,7 @@ fn a_manifest_whose_fields_disagree_is_refused_with_the_reason() {
     // The rest: no catalog, no next ID, a table with an empty range, another
     // generation or number of records.
     bytes(ORDER, &|b| {
-        let end = b.len() - 16 - lengths.metadata as usize;
+        let end = b.len() - 8 - lengths.metadata as usize;
         b.drain(end - lengths.catalog as usize..end);
         set(b, 80, 0);
     });
@@ -953,7 +964,7 @@ fn filters_that_disagree_with_their_run_or_rule_are_refused() {
 #[test]
 fn recovery_names_an_unsupported_manifest_version() {
     let saved = Saved::keyspaces("manifest-version");
-    for version in [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, u32::MAX] {
+    for version in (0..MANIFEST_VERSION).chain([MANIFEST_VERSION + 1, u32::MAX]) {
         let bytes = saved.with_bytes(|b| b[8..12].copy_from_slice(&version.to_le_bytes()));
         let message = format!("unsupported manifest version {version}");
         // Whatever its length.
@@ -964,8 +975,8 @@ fn recovery_names_an_unsupported_manifest_version() {
     saved.refuses_manifest(bytes, "unsupported manifest flags 0x2");
 }
 
-/// A copied file can have a good checksum of its own. Even CURRENT and
-/// MANIFEST from another store at the same generation must be distinguishable.
+/// A copied file can have a good checksum of its own. CURRENT and
+/// MANIFEST must agree even at the same generation in two stores.
 #[test]
 fn opening_names_each_changed_or_misplaced_checkpoint_file() {
     fn files(dir: &Path, byte: u8) -> Vec<PathBuf> {
@@ -997,10 +1008,6 @@ fn opening_names_each_changed_or_misplaced_checkpoint_file() {
         drop(space);
         engine.close().unwrap();
         let (path, manifest) = committed(dir);
-        let selected = manifest.marker(dir);
-        fs::write(&selected, [1]).unwrap();
-        refused(dir, &selected);
-        fs::write(selected, []).unwrap();
         // Exchange two whole frames, including their individual CRCs.
         let entry = &manifest.runs[0];
         let path_run = FileId::Data(entry.id).path(dir);
@@ -1041,7 +1048,10 @@ fn opening_names_each_changed_or_misplaced_checkpoint_file() {
         let path = dir.join(CURRENT);
         let current = fs::read(&path).unwrap();
         fs::write(&path, old).unwrap();
-        refused(dir, &path);
+        // The matching earlier manifest and all its files are still here.
+        let restored = Engine::open_existing(dir, Options::default()).unwrap();
+        assert_eq!(restored.metadata().as_deref(), Some(b"empty".as_slice()));
+        restored.close().unwrap();
         fs::write(path, current).unwrap();
         files
             .into_iter()
@@ -1070,18 +1080,22 @@ fn opening_names_each_changed_or_misplaced_checkpoint_file() {
             swapped[..2 * width].rotate_left(width);
             let mut longer = bytes.clone();
             longer.push(0);
-            for damage in [
-                changed,
-                span,
-                swapped,
-                bytes[..n - 1].to_vec(),
-                longer,
-                fs::read(other).unwrap(),
-            ] {
+            for damage in [changed, span, swapped, bytes[..n - 1].to_vec(), longer] {
                 assert_ne!(bytes, damage, "{}", path.display());
                 fs::write(&path, damage).unwrap();
                 refused(&left.0, &path);
             }
+            // With two valid but mismatched files, the manifest is the
+            // one that fails the check against CURRENT.
+            let copied = fs::read(other).unwrap();
+            assert_ne!(bytes, copied);
+            fs::write(&path, copied).unwrap();
+            let expected = if path.ends_with(CURRENT) {
+                checkpoint_dir(&left.0, 1).join(MANIFEST)
+            } else {
+                path.clone()
+            };
+            refused(&left.0, &expected);
             fs::write(path, bytes).unwrap();
         }
         Engine::open_existing(&left.0, Options::default())

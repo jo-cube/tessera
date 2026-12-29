@@ -1,4 +1,4 @@
-use super::tests::{CRASHES, committed, crash_at, manifest, refused, state};
+use super::tests::{CRASHES, committed, crash_at, manifest, refused, select, state};
 use super::*;
 use crate::engine::{CompactionError, Engine, planner::Kind};
 use crate::test_support::Scratch;
@@ -116,9 +116,9 @@ fn a_resealed_catalog_cannot_claim_a_future_publication() {
     let dir = Scratch::new("catalog-future");
     let e = waiting_store(&dir.0);
     e.checkpoint_to(&dir.0).unwrap();
-    let (path, mut image) = committed(&dir.0);
+    let (_, mut image) = committed(&dir.0);
     image.catalog[..8].copy_from_slice(&(image.last_seq + 1).to_le_bytes());
-    fs::write(&path, image.encode().unwrap()).unwrap();
+    select(&dir.0, &image);
     let error = refused(&dir.0, &Options::default());
     assert_eq!(error.kind(), ErrorKind::Corruption);
 }
@@ -186,7 +186,7 @@ fn a_catalog_must_reference_every_waiting_key_file() {
     // a keyspace with no catalog. All files and their checksums are intact.
     image.catalog.truncate(16);
     image.catalog.extend_from_slice(&[0; 24]);
-    fs::write(&path, image.encode().unwrap()).unwrap();
+    select(&dir.0, &image);
     let error = refused(&dir.0, &Options::default());
     assert_eq!(error.path(), Some(path.as_path()));
     assert!(error.to_string().contains(&Damage::ORDER.to_string()));

@@ -201,7 +201,6 @@ impl<'a> Commit<'a> {
         Self {
             dir,
             manifest: Manifest {
-                identity: RandomState::new().hash_one(generation),
                 generation,
                 last_seq: image.ceiling,
                 records: 0,
@@ -233,13 +232,13 @@ impl<'a> Commit<'a> {
         }
     }
 
-    /// Sync the data directory before writing the manifest.
+    /// Sync the data directory, write the manifest and return its checksum.
     fn write(
         &mut self,
         image: &mut Image,
         previous: Option<&Manifest>,
         workers: usize,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         // A test stopping the writer at a file boundary owns its thread.
         #[cfg(test)]
         let workers = if ON_STEP.with(|hook| hook.borrow().is_some()) {
@@ -475,7 +474,7 @@ impl<'a> Commit<'a> {
     }
 
     /// The manifest, once it passes the checks that opening will make.
-    fn manifest(&mut self) -> Result<()> {
+    fn manifest(&mut self) -> Result<u64> {
         // The counter is above every ID it gave, unless it started a fresh
         // namespace since. Recovery takes it from here.
         let counter = RUN_IDS.lock().unwrap_or_else(PoisonError::into_inner).1;
@@ -493,13 +492,12 @@ impl<'a> Commit<'a> {
         write_synced(&path, |mut out| out.write_all(&bytes)).map_err(write_error(&path))?;
         self.report.bytes_written += bytes.len() as u64;
         self.report.records += self.manifest.records;
-        let marker = self.manifest.marker(self.dir);
-        File::create(&marker).map_err(write_error(&marker))?;
         #[cfg(test)]
         recover::check_written(self.dir, self.manifest.generation)?;
         reached(Step::Manifest).map_err(write_error(&path))?;
         sync_dir(&folder).map_err(write_error(&folder))?;
-        sync_dir(self.dir).map_err(write_error(self.dir))
+        sync_dir(self.dir).map_err(write_error(self.dir))?;
+        Ok(manifest_sum(&bytes))
     }
 
     /// Removes what neither this generation nor the one before it needs, once
@@ -509,13 +507,6 @@ impl<'a> Commit<'a> {
         let kept = std::iter::once(&self.manifest).chain(previous);
         let keep = kept.flat_map(Manifest::files).collect();
         let (removed, mut failed) = remove_others(self.dir, &keep);
-        // Only a durable successor can retire the old selection. Keep
-        // the manifest itself for recovery from an independent backup.
-        if let Some(previous) = previous
-            && fs::remove_file(previous.marker(self.dir)).is_err()
-        {
-            failed += 1;
-        }
         self.report.files_deleted = removed;
         for &generation in found {
             if generation != self.manifest.previous {
@@ -583,14 +574,15 @@ impl Core {
         } else {
             self.background_threads
         };
-        commit
+        let sum = commit
             .write(&mut image, previous.as_ref(), workers)
-            .and_then(|()| {
+            .and_then(|sum| {
                 write_synced(&tmp, |mut out| {
-                    out.write_all(&encode_current(generation, commit.manifest.identity))
+                    out.write_all(&encode_current(generation, sum))
                 })
                 .and_then(|()| reached(Step::Rename))
-                .map_err(write_error(&tmp))
+                .map_err(write_error(&tmp))?;
+                Ok(sum)
             })
             .inspect_err(|_| discard(dir, generation))?;
         if let Err(error) = fs::rename(&tmp, dir.join(CURRENT)) {
@@ -601,9 +593,7 @@ impl Core {
             // removes it unless CURRENT names it.
             let failed = write_error(dir)(error);
             return Err(match current_generation(dir).ok().flatten() {
-                Some((named, identity))
-                    if named == generation && identity == commit.manifest.identity =>
-                {
+                Some(named) if named == (generation, sum) => {
                     let _ = sync_dir(dir);
                     failed.with_committed(commit.report)
                 }

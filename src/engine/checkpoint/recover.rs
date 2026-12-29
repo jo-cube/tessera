@@ -44,7 +44,7 @@ fn open_current(dir: &Path, options: &Options) -> Result<Option<Recovered>> {
 /// Walk even checkpoints the test never reopens, before publishing them.
 #[cfg(test)]
 pub(super) fn check_written(dir: &Path, number: u64) -> Result<()> {
-    let (path, manifest) = read_manifest(dir, number, None)?;
+    let (path, manifest) = read_manifest(dir, number, None, None)?;
     let generation = Generation {
         dir,
         path,
@@ -333,7 +333,7 @@ fn validation_threads(options: &Options, cpus: usize) -> usize {
     }
 }
 
-/// The generation CURRENT names in `dir`, or `None` if `dir` has no CURRENT.
+/// The generation and manifest checksum in CURRENT, if present.
 pub(super) fn current_generation(dir: &Path) -> Result<Option<(u64, u64)>> {
     let path = dir.join(CURRENT);
     if !path.try_exists().map_err(read_error(&path))? {
@@ -349,39 +349,19 @@ pub(super) fn committed_manifest(
     dir: &Path,
     limit: Option<usize>,
 ) -> Result<Option<(PathBuf, Manifest)>> {
-    let Some((generation, identity)) = current_generation(dir)? else {
-        return Ok(None);
-    };
-    let selected = marker(dir, generation, identity);
-    let selection = fs::metadata(&selected).map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound {
-            corrupt(
-                &dir.join(CURRENT),
-                Damage::Inconsistent("CURRENT does not match the selected generation"),
-            )
-        } else {
-            read_error(&selected)(error)
-        }
-    })?;
-    if !selection.is_file() || selection.len() != 0 {
-        return Err(corrupt(
-            &selected,
-            Damage::Inconsistent("expected an empty selection marker"),
-        ));
-    }
-    let (path, manifest) = read_manifest(dir, generation, limit)?;
-    if manifest.identity != identity {
-        return Err(corrupt(
-            &path,
-            Damage::Inconsistent("manifest belongs to another checkpoint"),
-        ));
-    }
-    Ok(Some((path, manifest)))
+    current_generation(dir)?
+        .map(|(generation, sum)| read_manifest(dir, generation, limit, Some(sum)))
+        .transpose()
 }
 
 /// The manifest of `generation`, and its path. One that would take more than
 /// `limit` bytes to load is refused before it is read.
-fn read_manifest(dir: &Path, generation: u64, limit: Option<usize>) -> Result<(PathBuf, Manifest)> {
+fn read_manifest(
+    dir: &Path,
+    generation: u64,
+    limit: Option<usize>,
+    expected: Option<u64>,
+) -> Result<(PathBuf, Manifest)> {
     let path = checkpoint_dir(dir, generation).join(MANIFEST);
     let file = File::open(&path).map_err(read_error(&path))?;
     let found = file.metadata().map_err(read_error(&path))?.len();
@@ -405,6 +385,12 @@ fn read_manifest(dir: &Path, generation: u64, limit: Option<usize>) -> Result<(P
         let damage = Damage::Inconsistent("CURRENT names another generation than the manifest");
         return Err(corrupt(&path, damage));
     }
+    if expected.is_some_and(|sum| sum != manifest_sum(&bytes)) {
+        return Err(corrupt(
+            &path,
+            Damage::Inconsistent("manifest checksum disagrees with CURRENT"),
+        ));
+    }
     Ok((path, manifest))
 }
 
@@ -417,7 +403,7 @@ fn name_earlier(dir: &Path, limit: Option<usize>, error: Error) -> Error {
     let refused = current_generation(dir).ok().flatten();
     let earlier = (generations(dir).unwrap_or_default().into_iter())
         .filter(|&generation| refused.is_none_or(|(refused, _)| generation < refused))
-        .filter(|&generation| read_manifest(dir, generation, limit).is_ok())
+        .filter(|&generation| read_manifest(dir, generation, limit, None).is_ok())
         .max();
     match earlier {
         Some(generation) => error.with_note(&format!(
