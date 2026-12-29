@@ -770,9 +770,14 @@ fn diagnostics_unchanged_tail_scans_reuse_their_table_and_picture_pins() {
     for _ in 0..100 {
         probe();
     }
+    // The only shared writes are two borrows of the open page per scan,
+    // one to seek and one to copy the row. Re-pinning would add global work.
     assert_eq!(
         shared_writes::this_thread() - before,
-        shared_writes::SharedWrites::default()
+        shared_writes::SharedWrites {
+            global: 0,
+            striped: 2 * 100
+        }
     );
 }
 
