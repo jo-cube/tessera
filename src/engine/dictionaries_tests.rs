@@ -51,6 +51,78 @@ fn finish_training(engine: &Engine) {
 }
 
 #[test]
+fn writers_waiting_for_the_first_dictionary_resume_or_observe_shutdown() {
+    use crate::ledger::Account;
+    use crate::test_support::{HANG_GUARD, wait_until};
+    enum Exit {
+        Trained,
+        Dropped,
+        Closed,
+        Panicked,
+    }
+    for exit in [Exit::Trained, Exit::Dropped, Exit::Closed, Exit::Panicked] {
+        let engine = Engine::in_memory(Options {
+            memory_limit: Some(32 << 20),
+            background_threads: 2,
+            ..Options::default()
+        })
+        .unwrap();
+        let space = engine.keyspace("data").unwrap();
+        let core = &engine.core;
+        let panic = matches!(exit, Exit::Panicked);
+        let trainer = core.hooks.before_dictionary.stop_then(1, move || {
+            assert!(!panic, "training failed");
+        });
+        fill(&engine, &space, 3, false);
+        trainer.reached();
+        // Fill the remaining writer room. Only the trainer can free it.
+        let ledger = core.chunks.ledger();
+        let _pin = ledger.charge(Account::Retained, ledger.writer_limits().0 - ledger.used());
+        let (send, wait) = std::sync::mpsc::channel();
+        core.waves
+            .hooks
+            .on_memory_wait
+            .once(move |()| send.send(()).unwrap());
+        std::thread::scope(|scope| {
+            let writes = [0, 1].map(|i| {
+                let ks = &space;
+                scope.spawn(move || ks.put(&[i], b"after"))
+            });
+            wait.recv_timeout(HANG_GUARD).unwrap();
+            if matches!(exit, Exit::Closed) {
+                let closing = scope.spawn(|| engine.clone().close());
+                for write in writes {
+                    assert_eq!(
+                        write.join().unwrap().unwrap_err().kind(),
+                        ErrorKind::Stopped
+                    );
+                }
+                trainer.release();
+                closing.join().unwrap().unwrap();
+                return;
+            }
+            if matches!(exit, Exit::Dropped) {
+                engine.drop_keyspace("data").unwrap();
+            }
+            trainer.release();
+            for write in writes {
+                let result = write.join().unwrap();
+                if matches!(exit, Exit::Dropped) {
+                    assert_eq!(result.unwrap_err().kind(), ErrorKind::KeyspaceDropped);
+                } else {
+                    result.unwrap();
+                }
+            }
+            if panic {
+                wait_until(|| engine.background_status().failures != 0);
+                engine.flush().unwrap();
+            }
+        });
+        wait_until(|| engine.engine_stats().build_workspace_bytes == 0);
+    }
+}
+
+#[test]
 fn training_adopts_useful_tables_and_rejects_noise() {
     let engine = Engine::in_memory(Options::default()).unwrap();
     let data = engine.keyspace("data").unwrap();

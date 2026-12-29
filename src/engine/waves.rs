@@ -87,7 +87,7 @@ impl Pool {
                     deadlines: std::collections::BTreeSet::new(),
                     tidies: std::collections::BTreeSet::new(),
                     train_check: std::collections::BTreeSet::new(),
-                    training: false,
+                    training: Trainer::Idle,
                     issued: 0,
                     reserved: 0,
                     mode: Mode::Working,
@@ -175,7 +175,7 @@ struct State {
     tidies: std::collections::BTreeSet<(Instant, u32)>,
     /// Keyspaces to ask whether a dictionary training is due, one at a time.
     train_check: std::collections::BTreeSet<u32>,
-    training: bool,
+    training: Trainer,
     /// Bytes requested since the pacing gather was chosen.
     issued: usize,
     /// Memory set aside for the tasks under way, beside what they have charged
@@ -280,6 +280,13 @@ impl Drop for Witness<'_> {
             self.0.tell_failure(self.1);
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trainer {
+    Idle,
+    Shared,
+    Alone,
 }
 
 #[derive(Clone, Copy)]
@@ -403,12 +410,14 @@ impl State {
         self.reserved == 0
             && !matches!(self.tail, Tail::Checking)
             && (self.parked()
-                || self.planner.idle() && !self.training && self.train_check.is_empty())
+                || self.planner.idle()
+                    && self.training == Trainer::Idle
+                    && self.train_check.is_empty())
     }
 
     /// Whether a worker could begin something, memory permitting.
     fn has_work(&self) -> bool {
-        self.planner.ready() || !self.training && !self.train_check.is_empty()
+        self.planner.ready() || self.training == Trainer::Idle && !self.train_check.is_empty()
     }
 
     /// Whether a deadline comes before anyone wakes up.
@@ -905,7 +914,41 @@ impl Pool {
         let mut drain = false;
         if let Some(b) = self.budget {
             let used = core.chunks.ledger().totals().used();
-            let left = b.usable.saturating_sub(used).saturating_sub(s.reserved);
+            let free = b.usable.saturating_sub(used);
+            let left = free.saturating_sub(s.reserved);
+            if s.training == Trainer::Alone {
+                return None;
+            }
+            // If a full pool could crowd out a first trial, let claimed
+            // pieces finish and give the trainer one turn on its own.
+            // Never wait for memory that only a writer or reader can free.
+            if s.training == Trainer::Idle
+                && let Some(&id) = s.train_check.first()
+                && free >= dictionaries::FIRST_ROOM
+                && free - dictionaries::FIRST_ROOM
+                    < b.slot
+                        .saturating_mul(core.background_threads)
+                        .saturating_add(b.writer_margin)
+                && let Some(space) = s.spaces.get(&id)
+                && dictionaries::starting(&space.context)
+                && dictionaries::due(
+                    &space.context,
+                    &space.catalog.pin(),
+                    space.silence.is_none(),
+                )
+                .is_some()
+            {
+                if s.reserved != 0 {
+                    #[cfg(test)]
+                    self.hooks.on_training_wait.run(());
+                    return None;
+                }
+                s.unpark();
+                s.training = Trainer::Alone;
+                s.train_check.pop_first();
+                s.reserved += b.slot;
+                return Some(Task::Train(id));
+            }
             scratch.limit_gather(b.cache);
             if left < b.slot && s.has_work() {
                 // Only wait for work already in flight, never for
@@ -932,8 +975,8 @@ impl Pool {
         // for flushes and merges, or when there is nothing else to do.
         let spare = s.planner.stop().is_none() && s.planner.running() + 1 < core.background_threads;
         let training = |s: &mut State| {
-            let id = (!s.training).then(|| s.train_check.pop_first())??;
-            s.training = true;
+            let id = (s.training == Trainer::Idle).then(|| s.train_check.pop_first())??;
+            s.training = Trainer::Shared;
             Some(Task::Train(id))
         };
         let piece = |s: &mut State| {
@@ -1083,7 +1126,7 @@ impl Pool {
                     s.planner.give_back(piece);
                 }
                 Some(Task::Train(id)) => {
-                    s.training = false;
+                    s.training = Trainer::Idle;
                     s.planner.set_hold_gather(id, false);
                 }
                 Some(Task::Tail(_)) => self.set_tail(&mut s, Tail::Off),
@@ -1111,20 +1154,27 @@ impl Pool {
             s.spaces.get(&id).and_then(|space| {
                 // The trainer already holds one dispatch slot. Keep the
                 // others available even before their builds start charging.
-                let others = self.budget.map_or(0, |b| s.reserved - b.slot);
+                let reserved = self.budget.map_or(0, |b| {
+                    if s.training == Trainer::Alone {
+                        debug_assert_eq!(s.reserved, b.slot);
+                        0
+                    } else {
+                        (s.reserved - b.slot).saturating_add(b.writer_margin)
+                    }
+                });
                 core.claim_training(
                     space.catalog.pin(),
                     space.context.clone(),
                     space.live.clone(),
                     space.silence.is_none(),
-                    others,
+                    reserved,
                 )
             })
         };
         let claimed = job.is_some();
         let changed = job.map_or(Ok(false), |job| core.train(job))?;
         let mut s = self.lock();
-        s.training = false;
+        s.training = Trainer::Idle;
         // Much can arrive during a training. Gathers then wait for the next.
         let again = s.spaces.get(&id).is_some_and(|space| {
             let still = space.silence.is_none();

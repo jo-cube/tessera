@@ -484,11 +484,18 @@ from charges. A slot allows two target pieces, a chunk, scratch and a
 gather cache. The piece target is `min(L / 48, 64 MiB)` and the cache
 budget is `min(L / 32, 40 MiB)`. Subtract current charges and active
 reservations from `L - R`. If another full slot will not fit, wait for
-running work. Dictionary training sizes its sample and allows for two
-prepared candidates after setting aside other workers' slots. A lone
-worker can trim its cache and drain frozen tables
+running work. A lone worker can trim its cache and drain frozen tables
 before parking rewrites. A large record or uneven interval can overshoot
 the estimate.
+
+Dictionary training normally leaves other workers their slots and writers
+`min(L / 8, 64 MiB)`. If a minimum trial fits alone but could lose that
+room to a full pool, the first [training](#dictionary-training) gets a
+turn after running builds finish. Writers can fill the remaining table
+room, then wait for the usual flush or memory relief. If the trial wins
+while the sample is still at its minimum, training keeps this priority
+until there is enough input to sample one byte in sixteen. A rejected
+dictionary gets no such priority on later trials.
 
 ## Checkpoints
 

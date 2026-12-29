@@ -133,6 +133,8 @@ pub(super) struct PoolHooks {
     pub(super) after_fold_publish: Hook,
     /// As a writer begins to wait for memory.
     pub(super) on_memory_wait: Hook,
+    /// A due trainer is waiting for the remaining worker reservations.
+    pub(super) on_training_wait: Hook,
     paused: Mutex<bool>,
     resumed: Condvar,
 }

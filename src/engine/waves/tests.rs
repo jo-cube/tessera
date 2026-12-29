@@ -1425,23 +1425,25 @@ fn dictionary_training_leaves_room_for_claimed_flush_slices() {
     let left = (25 << 20) + limit / 8;
     assert!(left >= 4 * budget.slot);
     assert!(left - 3 * budget.slot < 16 << 20);
-    let pin = ledger.charge(Account::Retained, budget.usable - ledger.used() - left);
+    let _pin = ledger.charge(Account::Retained, budget.usable - ledger.used() - left);
+    let (waiting, observed) = mpsc::channel();
+    pool.hooks
+        .on_training_wait
+        .once(move |()| waiting.send(()).unwrap());
+    let trainer = core.hooks.before_dictionary.stop();
     context.state.lock().unwrap().trained = None;
     pool.lock().train_check.insert(data.id());
     pool.work.notify_one();
-    wait_until(|| {
-        let s = pool.lock();
-        s.train_check.is_empty() && !s.training
-    });
-    let skipped = context.state.lock().unwrap().trained.is_none();
-    drop(pin);
+    observed.recv_timeout(HANG_GUARD).unwrap();
+    assert!(context.state.lock().unwrap().trained.is_none());
     drop(resume);
-    pool.settle(core).unwrap();
-    assert!(skipped);
-    data.put(b"tail", b"new").unwrap();
-    engine.flush().unwrap();
+    trainer.reached();
+    assert_eq!(pool.lock().reserved, budget.slot);
+    trainer.release();
     pool.settle(core).unwrap();
     assert!(context.state.lock().unwrap().trained.is_some());
+    assert!(context.active().is_none());
+    assert!(!dictionaries::starting(&context));
 }
 
 #[test]

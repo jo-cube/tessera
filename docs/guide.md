@@ -277,7 +277,9 @@ on your workload.
 ### Waits
 
 Writers can wait for a writer stripe, room in the queue of
-frozen tables, an overlapping bulk write or memory relief. A bulk write
+frozen tables, an overlapping bulk write or memory relief. Under a tight
+limit [early dictionary training](../ARCHITECTURE.md#wave-admission)
+can delay a flush. A bulk write
 may have to drain earlier frozen tables, overlapping active keys and
 pending extensions of packed files. Readers can use the published inputs
 while new files are built. See [write visibility](../ARCHITECTURE.md#from-a-call-to-a-visible-write).

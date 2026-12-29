@@ -18,6 +18,8 @@ const MAX_SAMPLE: usize = 64 * MAX_DICTIONARY;
 const TRAINER_WORKSPACE: usize = 16 << 20;
 /// Space per candidate including prepared tables, charged separately.
 const CANDIDATE_ROOM: usize = 4 << 20;
+/// A minimum sample, its whole examples, the trainer and both trials.
+pub(super) const FIRST_ROOM: usize = 2 * MIN_SAMPLE + TRAINER_WORKSPACE + 2 * CANDIDATE_ROOM;
 /// Allow for error on each side of a comparison before rewriting a keyspace.
 const ADOPTION_GAIN: f64 = 0.02;
 /// Required saving when switching to words or changing existing codes.
@@ -348,6 +350,15 @@ fn word_gain(old: Option<&Words>, new: Option<&Words>) -> f64 {
     }
 }
 
+/// Give a keyspace its first trial. If the minimum sample won, let it
+/// grow to the ordinary sampling rate before relying on spare room.
+pub(super) fn starting(context: &DictionaryContext) -> bool {
+    let state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
+    state
+        .trained
+        .is_none_or(|last| state.active.is_some() && last.held < SAMPLED_SHARE * MIN_SAMPLE as u64)
+}
+
 /// What a keyspace holds if its dictionary should be judged again, `still`
 /// being whether its writers have paused.
 pub(super) fn due(
@@ -410,7 +421,7 @@ impl Core {
         context: Arc<DictionaryContext>,
         live: Arc<AtomicBool>,
         still: bool,
-        reserved_by_others: usize,
+        reserved: usize,
     ) -> Option<Training> {
         if self.encoding.codec != crate::run::Codec::Zstd || !live.load(Ordering::Acquire) {
             return None;
@@ -424,8 +435,7 @@ impl Core {
                 // runs. Use spare writer room before the store fills.
                 usable
                     .saturating_sub(self.chunks.ledger().totals().used())
-                    .saturating_sub(reserved_by_others)
-                    .saturating_sub((limit / 8).min(64 << 20))
+                    .saturating_sub(reserved)
             },
         );
         // Sampling needs one decoded block, flattening needs a second
