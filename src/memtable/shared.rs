@@ -1,41 +1,35 @@
 //! One radix tree shared by writers. Edges name either rows or forks.
 //! Allocate forks only where keys diverge, and history only on replacement.
 //! The last row holds the stamp for every operation in its group.
-mod arena;
+pub(crate) mod arena;
+use super::{
+    ENTRY_OVERHEAD, Key,
+    credit::{self, Credit},
+    slots::Slots,
+};
+use crate::chunk::ChunkPool;
+use crate::engine::shared_writes::{Scope, note};
 use arena::{Address, Arena, Data};
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 
 const TAG: u32 = 1 << 31;
-const READY: u64 = 1 << 63;
-const CLOSED: u64 = TAG as u64;
-const PAGE: usize = 256;
+
+pub(super) const PAGE: usize = 256;
 // Three digits per byte. The first uses two bits and reserves zero
 // for the end of a key. The other two use all eight children.
 const RADIX: usize = 8;
 const PER_BYTE: usize = 3;
 
-#[derive(Clone, Copy)]
-pub struct Op<'a> {
-    pub space: u32,
-    pub key: &'a [u8],
-    pub value: Option<&'a [u8]>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
-    Memory,
-    Full,
-    Frozen,
-    Failed,
-}
-
-#[derive(Default, Debug)]
-pub struct Work {
-    pub admitted_again: u64,
-    pub routed_again: u64,
-    pub published_again: u64,
-    pub payload: u64,
+#[derive(Default)]
+pub(super) struct Work {
+    #[cfg(test)]
+    routed_again: u64,
+    #[cfg(test)]
+    published_again: u64,
+    #[cfg(test)]
+    payload: u64,
 }
 
 #[derive(Default)]
@@ -63,14 +57,14 @@ struct Links {
 }
 
 struct Pages<T> {
-    directory: Box<[OnceLock<Box<[T]>>]>,
+    directory: Slots<OnceLock<Box<[T]>>>,
     next: Counter,
 }
 
 impl<T: Default> Pages<T> {
-    fn new(n: usize) -> Self {
+    fn new() -> Self {
         Self {
-            directory: (0..n).map(|_| OnceLock::new()).collect(),
+            directory: Slots::new(),
             next: Counter(AtomicU64::new(0)),
         }
     }
@@ -78,20 +72,28 @@ impl<T: Default> Pages<T> {
         self.next.0.load(Relaxed) as usize
     }
     fn allocated(&self, n: usize) -> usize {
-        size_of_val(&*self.directory) + n.div_ceil(PAGE) * PAGE * size_of::<T>()
+        Slots::<OnceLock<Box<[T]>>>::allocated(n.div_ceil(PAGE))
+            + n.div_ceil(PAGE) * PAGE * size_of::<T>()
     }
     #[inline]
     fn get(&self, id: u32) -> Option<&T> {
         let i = (id - 1) as usize;
-        Some(&self.directory[i / PAGE].get()?[i % PAGE])
+        Some(&self.directory.get((i / PAGE) as u32)?.get()?[i % PAGE])
     }
     fn add(&self, id: u32) -> &T {
         let i = (id - 1) as usize;
-        &self.directory[i / PAGE].get_or_init(|| (0..PAGE).map(|_| T::default()).collect())
-            [i % PAGE]
+        &self
+            .directory
+            .add((i / PAGE) as u32)
+            .get_or_init(|| (0..PAGE).map(|_| T::default()).collect())[i % PAGE]
     }
-    fn allocate(&self) -> (u32, &T) {
+    fn allocate(&self, credit: &Credit) -> (u32, &T) {
+        note(Scope::Global, 1);
         let id = self.next.0.fetch_add(1, Relaxed) as u32 + 1;
+        let n = id as usize;
+        if (n - 1).is_multiple_of(PAGE) {
+            credit.add(self.allocated(n) - self.allocated(n - 1));
+        }
         (id, self.add(id))
     }
 }
@@ -123,23 +125,43 @@ fn common(a: &[u8], b: &[u8], start: usize) -> usize {
 #[repr(align(128))]
 struct Counter(AtomicU64);
 
-const HEAD: usize = 4;
-const OVERHEAD: usize = HEAD + size_of::<Slot>() + size_of::<Branch>();
-
-pub struct Table {
-    // (charged bytes, closed bit | row count)
-    reserved: Counter,
-    // A losing offer leaves a gap. Wait for completions separately.
-    issued: Counter,
-    finished: Counter,
+/// One clock across rotations, bulk publication and helpers. Even an
+/// unsuccessful offer consumes its interval. Zero means no stamp yet.
+#[repr(align(128))]
+#[derive(Default)]
+pub(crate) struct Clock {
+    pub(crate) issued: AtomicU64,
     failed: AtomicBool,
+}
+impl Clock {
+    pub(crate) fn current(&self) -> u64 {
+        assert!(!self.failed.load(Acquire), "a table write panicked");
+        self.issued.load(Acquire)
+    }
+    pub(crate) fn draw(&self, len: u64) -> Option<u64> {
+        note(Scope::Global, 1);
+        self.issued
+            .fetch_update(AcqRel, Acquire, |v| v.checked_add(len))
+            .ok()
+            .map(|n| n + len)
+    }
+}
+
+pub(super) struct Table {
+    reserved: Counter,
+    pub(super) clock: Arc<Clock>,
+    pub(super) credit: Arc<Credit>,
     root: AtomicU32,
-    limit: u32,
-    capacity: u32,
     rows: Pages<Slot>,
     forks: Pages<Branch>,
     links: Pages<Links>,
-    arena: Arena,
+    pub(super) arena: Arena,
+    // Paid arena bytes at the last return of unused credit.
+    settled: AtomicU64,
+    #[cfg(test)]
+    capacity: u32,
+    #[cfg(test)]
+    limit: u32,
 }
 
 struct InFlight<'a>(&'a Table);
@@ -147,13 +169,13 @@ struct InFlight<'a>(&'a Table);
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.0.failed.store(true, Release);
+            self.0.clock.failed.store(true, Release);
         }
     }
 }
 
-#[derive(Clone, Copy)]
-enum Stage {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
     Reserved,
     Linking,
     Linked(u32),
@@ -162,12 +184,32 @@ enum Stage {
     Numbered,
     Published,
     Visit,
-    Closed,
 }
 
 #[cfg(test)]
-mod hooks {
+pub(crate) mod hooks {
     use super::*;
+    use std::sync::mpsc;
+    pub(crate) fn pause(
+        at: impl Fn(Stage) -> bool + Send + 'static,
+    ) -> (impl FnOnce() + Send, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (ready, paused) = mpsc::channel();
+        let (go, until) = mpsc::channel();
+        (
+            move || {
+                let mut once = true;
+                HOOK.set(Some(Box::new(move |s| {
+                    if once && at(s) {
+                        once = false;
+                        ready.send(()).unwrap();
+                        until.recv().unwrap();
+                    }
+                })));
+            },
+            paused,
+            go,
+        )
+    }
     type Hook = Box<dyn FnMut(Stage)>;
     thread_local! { pub static HOOK: std::cell::RefCell<Option<Hook>> = const {std::cell::RefCell::new(None)}; }
 }
@@ -187,96 +229,99 @@ fn hook(stage: Stage) {
 }
 
 impl Table {
-    /// Reserve enough for a fork or a replacement at each insertion.
-    /// The charge reported separately counts actual pages, including slack.
-    pub fn new(capacity: u32, limit: u32) -> Result<Self, Error> {
-        if capacity >= TAG {
-            return Err(Error::Full);
-        }
-        let n = (capacity as usize)
-            .min(limit as usize / OVERHEAD)
-            .div_ceil(PAGE);
-        let base = size_of::<Self>() + 3 * n * size_of::<OnceLock<Box<[Slot]>>>();
-        if base > limit as usize {
-            return Err(Error::Memory);
-        }
-        Ok(Self {
-            reserved: Counter(AtomicU64::new((base as u64) << 32)),
-            issued: Counter(AtomicU64::new(0)),
-            finished: Counter(AtomicU64::new(0)),
+    pub(super) fn create(pool: &ChunkPool, clock: Arc<Clock>) -> Self {
+        Self {
+            reserved: Counter(AtomicU64::new(0)),
+            clock,
+            credit: Arc::new(Credit::new(pool.ledger())),
             root: AtomicU32::new(0),
-            failed: AtomicBool::new(false),
-            limit,
-            capacity,
-            rows: Pages::new(n),
-            forks: Pages::new(n),
-            links: Pages::new(n),
-            arena: Arena::new(limit as usize),
-        })
+            rows: Pages::new(),
+            forks: Pages::new(),
+            links: Pages::new(),
+            arena: Arena::new(pool),
+            settled: AtomicU64::new(0),
+            #[cfg(test)]
+            capacity: u32::MAX,
+            #[cfg(test)]
+            limit: u32::MAX,
+        }
     }
 
-    pub fn charged(&self) -> usize {
-        let n = (self.reserved.0.load(Acquire) as u32 & !TAG) as usize;
-        size_of::<Self>()
-            + self.rows.allocated(n)
-            + self.forks.allocated(self.forks.count())
-            + self.links.allocated(self.links.count())
-            + self.arena.allocated()
+    pub(super) fn used(&self) -> usize {
+        (self.reserved.0.load(Acquire) >> 32) as usize
     }
-
-    fn check(&self) -> Result<(), Error> {
-        if self.failed.load(Acquire) {
-            Err(Error::Failed)
+    pub(super) fn count(&self) -> usize {
+        self.reserved.0.load(Acquire) as u32 as usize
+    }
+    pub(super) fn len(&self) -> usize {
+        self.count() - self.links.count()
+    }
+    fn body(state: u64) -> usize {
+        (state >> 32) as usize - (state as u32 as usize) * (ENTRY_OVERHEAD - 4)
+    }
+    pub(super) fn memory(&self, budget: usize) -> super::MemoryUsage {
+        let state = self.reserved.0.load(Acquire);
+        let n = state as u32 as usize;
+        let arena_bytes = Self::body(state);
+        let charged = if n == 0 {
+            0
         } else {
-            Ok(())
+            arena_bytes
+                + size_of::<Self>()
+                + self.rows.allocated(n)
+                + self.forks.allocated(self.forks.count())
+                + self.links.allocated(self.links.count())
+                + self.arena.directory_bytes()
+        };
+        super::MemoryUsage {
+            charged,
+            payload: arena_bytes - 4 * n,
+            arena_bytes,
+            budget,
         }
     }
 
-    fn reserve(&self, ops: &[Op<'_>], work: &mut Work) -> Result<u32, Error> {
-        self.check()?;
-        if ops.is_empty() || ops.len() > self.capacity as usize {
-            return Err(Error::Full);
-        }
-        let mut bytes = 0u64;
-        for op in ops {
-            if op.key.len() > crate::block::MAX_KEY_LEN
-                || op
-                    .value
-                    .is_some_and(|v| v.len() > crate::block::MAX_VALUE_LEN)
-            {
-                return Err(Error::Full);
-            }
-            bytes += (OVERHEAD + 4 + op.key.len() + op.value.map_or(0, <[u8]>::len)) as u64;
-            if bytes > u64::from(self.limit) {
-                return Err(Error::Memory);
-            }
-        }
+    /// Called with all writers excluded. Return unused steps and charge
+    /// the exact occupied pages, including partially filled index pages.
+    pub(super) fn settle(&self) {
+        let m = self.memory(0);
+        self.credit.settle(m.charged);
+        self.settled.store(m.arena_bytes as u64, Relaxed);
+    }
+
+    /// The two halves change together. The upper half bounds all records
+    /// including a fork per key, the lower half hands out consecutive IDs.
+    pub(super) fn reserve(&self, len: usize, charge: usize, limit: usize) -> Option<u32> {
         let mut old = self.reserved.0.load(Relaxed);
         loop {
-            if old & CLOSED != 0 {
-                return Err(Error::Frozen);
+            let used = (old >> 32) as usize;
+            if charge > u32::MAX as usize - used || (used != 0 && used + charge > limit) {
+                return None;
             }
-            let first = old as u32 + 1;
-            if ops.len() > (self.capacity - old as u32) as usize {
-                return Err(Error::Full);
-            }
-            if (old >> 32) + bytes > u64::from(self.limit) {
-                return Err(Error::Memory);
-            }
-            let new = old + (bytes << 32) + ops.len() as u64;
-            match self
+            let new = old + ((charge as u64) << 32) + len as u64;
+            note(Scope::Global, 1);
+            if let Err(now) = self
                 .reserved
                 .0
                 .compare_exchange_weak(old, new, Relaxed, Relaxed)
             {
-                Ok(_) => {
-                    return Ok(first);
-                }
-                Err(now) => {
-                    old = now;
-                    work.admitted_again += 1;
+                old = now;
+                continue;
+            }
+            let paid = self.settled.load(Relaxed) as usize;
+            let steps = |bytes: usize| (bytes - paid).div_ceil(credit::STEP);
+            let before = old as u32 as usize;
+            let mut add = (steps(Self::body(new)) - steps(Self::body(old))) * credit::STEP;
+            if before.div_ceil(PAGE) != (before + len).div_ceil(PAGE) {
+                add += self.rows.allocated(before + len) - self.rows.allocated(before);
+                if before == 0 {
+                    add += size_of::<Self>();
                 }
             }
+            if add != 0 {
+                self.credit.add(add);
+            }
+            return Some(old as u32 + 1);
         }
     }
 
@@ -289,14 +334,6 @@ impl Table {
     fn data(&self, id: u32) -> Data<'_> {
         self.arena
             .read(Address(self.slot(id).address.load(Relaxed)))
-    }
-
-    fn prepare(&self, id: u32, last: u32, op: Op<'_>, work: &mut Work) -> &Slot {
-        let slot = self.rows.add(id);
-        slot.address.store(self.arena.append(op).0, Relaxed);
-        slot.last.store(last, Relaxed);
-        work.payload += (4 + op.key.len() + op.value.map_or(0, <[u8]>::len)) as u64;
-        slot
     }
 
     fn history(&self, slot: &Slot) -> Option<&Links> {
@@ -321,11 +358,11 @@ impl Table {
         let (second, c, hi) = step(b);
         let merge = depth > 0 && depth - second == second - step(c).0;
         let (skip, floor) = if merge {
-            let cut = self.issued.0.load(Acquire);
+            let cut = self.clock.issued.load(Acquire);
             let view = View { table: self, cut };
             let bound = |id| {
-                let end = view.end(self.slot(id).last.load(Relaxed));
-                if end == 0 { cut + 1 } else { end }
+                let end = view.end(id, self.slot(id)).0;
+                if end == 0 { cut.saturating_add(1) } else { end }
             };
             (c, lo.min(hi).min(bound(older)).min(bound(b)))
         } else {
@@ -340,17 +377,13 @@ impl Table {
 
     /// An edge above us may grow a new parent. It cannot detach us.
     /// Only a race on our target edge can invalidate this insertion.
-    fn link(&self, id: u32, new: &Slot, op: Op<'_>, work: &mut Work) -> bool {
-        let prefix = op.space.to_be_bytes();
-        let key = crate::memtable::Key {
-            prefix: &prefix,
-            key: op.key,
-        };
+    fn link(&self, id: u32, new: &Slot, key: Key<'_>, _work: &mut Work) -> bool {
+        let offset = key.prefix.len() * PER_BYTE;
         let digit_at = |at| {
-            if at < 4 * PER_BYTE {
-                digit(&prefix, at)
+            if at < offset {
+                digit(key.prefix, at)
             } else {
-                digit(op.key, at - 4 * PER_BYTE)
+                digit(key.key, at - offset)
             }
         };
         let mut edge = &self.root;
@@ -358,6 +391,8 @@ impl Table {
         let mut fork = None;
         let mut history = None;
         loop {
+            #[cfg(feature = "diagnostics")]
+            super::work::visit();
             let old = edge.load(Acquire);
             let mut target = id;
             let mut undo = None;
@@ -376,16 +411,22 @@ impl Table {
                 let (diff, len, d) = {
                     let data = self.data(sample);
                     let other = data.key();
-                    let shared = if start < 4 * PER_BYTE {
-                        common(&prefix, other, start)
+                    #[cfg(feature = "diagnostics")]
+                    super::work::compare(true);
+                    let shared = if start < offset {
+                        common(key.prefix, other, start)
                     } else {
-                        4 * PER_BYTE
+                        offset
                     };
-                    let diff = if shared < 4 * PER_BYTE {
+                    let diff = if shared < offset {
                         shared
                     } else {
-                        4 * PER_BYTE
-                            + common(op.key, &other[4..], start.saturating_sub(4 * PER_BYTE))
+                        offset
+                            + common(
+                                key.key,
+                                &other[key.prefix.len()..],
+                                start.saturating_sub(offset),
+                            )
                     };
                     (diff, other.len(), digit(other, diff))
                 };
@@ -397,12 +438,13 @@ impl Table {
                     continue;
                 }
                 if branch.is_none() && diff == key.len() * PER_BYTE && key.len() == len {
-                    let (h, links) = *history.get_or_insert_with(|| self.links.allocate());
+                    let (h, links) =
+                        *history.get_or_insert_with(|| self.links.allocate(&self.credit));
                     self.jump(old, links);
                     new.history.store(h, Relaxed);
                     replaces = true;
                 } else {
-                    let (index, f) = *fork.get_or_insert_with(|| self.forks.allocate());
+                    let (index, f) = *fork.get_or_insert_with(|| self.forks.allocate(&self.credit));
                     let a = &f.children[digit_at(diff)];
                     let b = &f.children[d];
                     f.sample.store(id, Relaxed);
@@ -423,93 +465,168 @@ impl Table {
             } else {
                 new.history.store(0, Relaxed);
             }
-            work.routed_again += 1;
-        }
-    }
-
-    /// Offers for a group race on that group's stamp alone. A helper
-    /// always offers a range *after* its snapshot. Losing offers are holes.
-    fn offer(&self, stamp: &AtomicU64, ready: u64) -> Result<u64, u64> {
-        let len = ready - READY;
-        let end = self.issued.0.fetch_add(len, AcqRel) + len;
-        assert!(end < READY, "sequence exhausted");
-        hook(Stage::Numbered);
-        stamp
-            .compare_exchange(ready, end, AcqRel, Acquire)
-            .map(|_| end)
-    }
-
-    fn publish(&self, last: u32, len: u32, work: &mut Work) -> u64 {
-        hook(Stage::Publishing);
-        let stamp = &self.slot(last).stamp;
-        let ready = READY + u64::from(len);
-        stamp.store(ready, Release);
-        hook(Stage::Ready);
-        match self.offer(stamp, ready) {
-            Ok(end) => end,
-            Err(end) => {
-                work.published_again += 1;
-                end
+            #[cfg(test)]
+            {
+                _work.routed_again += 1;
             }
         }
     }
 
-    /// Both atomic and individually ordered groups may commit as one.
-    /// The result is the first sequence number, in input order.
-    pub fn write(&self, ops: &[Op<'_>], work: &mut Work) -> Result<u64, Error> {
-        let first = self.reserve(ops, work)?;
-        let guard = InFlight(self);
-        hook(Stage::Reserved);
-        let last = first + ops.len() as u32 - 1;
-        let mut overwritten = false;
-        for (i, &op) in ops.iter().enumerate() {
-            let id = first + i as u32;
-            let slot = self.prepare(id, last, op, work);
-            overwritten |= self.link(id, slot, op, work);
-            hook(Stage::Linked(id));
+    /// Readers that see ready must settle the group. Their own offer
+    /// falls after their cut. If it loses, the winner can precede the cut.
+    fn offer(&self, slot: &Slot, len: u32) -> Result<u64, u64> {
+        let Some(end) = self.clock.draw(u64::from(len)) else {
+            let winner = slot.stamp.load(Acquire);
+            if winner != 0 {
+                return Err(winner);
+            }
+            panic!("sequence numbers are exhausted");
+        };
+        hook(Stage::Numbered);
+        slot.stamp
+            .compare_exchange(0, end, AcqRel, Acquire)
+            .map(|_| end)
+    }
+
+    fn insert(
+        &self,
+        id: u32,
+        last: u32,
+        key: Key<'_>,
+        value: Option<&[u8]>,
+        work: &mut Work,
+    ) -> bool {
+        let slot = self.rows.add(id);
+        slot.address
+            .store(self.arena.append(key, value, &self.credit).0, Relaxed);
+        slot.last.store(last, Relaxed);
+        let changed = self.link(id, slot, key, work);
+        hook(Stage::Linked(id));
+        changed
+    }
+
+    /// Restore an already committed key with its original sequence.
+    pub(super) fn restore(&self, id: u32, key: Key<'_>, value: Option<&[u8]>, seq: u64) {
+        // A restored row is already committed, even with stamp zero.
+        // Initialize it before the edge release publishes the row.
+        self.rows.add(id).stamp.store(seq, Relaxed);
+        let changed = self.insert(id, 0, key, value, &mut Work::default());
+        if changed {
+            View {
+                table: self,
+                cut: seq,
+            }
+            .shorten(id);
         }
-        let end = self.publish(last, ops.len() as u32, work);
+    }
+
+    pub(super) fn install<'a, P: AsRef<[u8]>>(
+        &self,
+        first: u32,
+        ops: impl ExactSizeIterator<Item = (P, &'a [u8], Option<&'a [u8]>)>,
+        _work: &mut Work,
+    ) -> u64 {
+        let _guard = InFlight(self);
+        hook(Stage::Reserved);
+        let len = ops.len() as u32;
+        let last = first + len - 1;
+        let mut overwritten = false;
+        for (i, (prefix, key, value)) in ops.enumerate() {
+            overwritten |= self.insert(
+                first + i as u32,
+                last,
+                Key {
+                    prefix: prefix.as_ref(),
+                    key,
+                },
+                value,
+                _work,
+            );
+        }
+        hook(Stage::Publishing);
+        let slot = self.slot(last);
+        // The tagged last field belongs only to the stamp row. Its
+        // release makes every link in the group visible before any draw.
+        slot.last.store(TAG | len, Release);
+        hook(Stage::Ready);
+        let end = self.offer(slot, len).unwrap_or_else(|winner| {
+            #[cfg(test)]
+            {
+                _work.published_again += 1;
+            }
+            winner
+        });
         hook(Stage::Published);
         if overwritten {
             let view = View {
                 table: self,
                 cut: end,
             };
-            // In input order so a repeated key can use its previous shortcut.
             for id in first..=last {
-                view.shorten(id);
+                view.shorten(id)
             }
         }
-        self.finished.0.fetch_add(ops.len() as u64, Release);
-        drop(guard);
-        self.check()?;
-        Ok(end - u64::from(last - first))
+        end
     }
 
-    pub fn snapshot(&self) -> Result<View<'_>, Error> {
-        let cut = self.issued.0.load(Acquire);
-        self.check()?;
-        Ok(View { table: self, cut })
-    }
-
-    pub fn freeze(&self) -> Result<View<'_>, Error> {
-        let count = self.reserved.0.fetch_or(CLOSED, Relaxed) as u32 & !TAG;
-        hook(Stage::Closed);
-        loop {
-            if self.finished.0.load(Acquire) == u64::from(count) {
-                self.arena.seal();
-                return self.snapshot();
+    /// The last smaller sibling on the search path contains the
+    /// predecessor. Follow its rightmost edges without scanning the range.
+    pub(super) fn before(&self, end: &[u8]) -> Option<&[u8]> {
+        let mut link = self.root.load(Acquire);
+        let mut left = 0;
+        while link & TAG != 0 {
+            let b = self.forks.get(link & !TAG).unwrap();
+            let at = b.at.load(Relaxed) as usize;
+            let data = self.data(b.sample.load(Relaxed));
+            let diff = common(end, data.key(), 0);
+            if diff < at {
+                if data.key() < end {
+                    left = link
+                }
+                link = 0;
+                break;
             }
-            self.check()?;
-            std::thread::yield_now();
+            let d = digit(end, at);
+            if let Some(child) = b.children[..d]
+                .iter()
+                .rev()
+                .map(|x| x.load(Relaxed))
+                .find(|v| *v != 0)
+            {
+                left = child
+            }
+            link = b.children[d].load(Relaxed);
         }
+        if link != 0 && self.data(link).key() < end {
+            left = link
+        }
+        while left & TAG != 0 {
+            left = self
+                .forks
+                .get(left & !TAG)
+                .unwrap()
+                .children
+                .iter()
+                .rev()
+                .map(|x| x.load(Relaxed))
+                .find(|v| *v != 0)
+                .unwrap();
+        }
+        if left == 0 {
+            return None;
+        }
+        Some(self.data(left).sealed(0).unwrap().key)
+    }
+    pub(super) fn view(&self, cut: u64) -> View<'_> {
+        View { table: self, cut }
     }
 }
 
-pub struct Row<'a> {
-    data: Data<'a>,
+pub(super) struct Row<'a> {
+    pub(super) data: Data<'a>,
     pub seq: u64,
 }
+#[cfg(test)]
 impl Row<'_> {
     pub fn space(&self) -> u32 {
         u32::from_be_bytes(self.data.key()[..4].try_into().unwrap())
@@ -532,19 +649,35 @@ impl<'a> View<'a> {
         self.cut
     }
 
-    fn end(self, last: u32) -> u64 {
-        let Some(slot) = self.table.rows.get(last) else {
-            return 0;
-        };
-        let stamp = &slot.stamp;
-        let state = stamp.load(Acquire);
-        if state < READY {
-            state
-        } else {
-            self.table
-                .offer(stamp, state)
-                .unwrap_or_else(|winner| winner)
+    fn end(self, id: u32, slot: &Slot) -> (u64, u32) {
+        let word = slot.last.load(Acquire);
+        // A restored row has its own stamp, including sequence zero.
+        if word == 0 {
+            return (slot.stamp.load(Acquire), 0);
         }
+        let last = if word & TAG != 0 { id } else { word };
+        let stamp = if last == id {
+            slot
+        } else {
+            let Some(other) = self.table.rows.get(last) else {
+                return (0, last);
+            };
+            other
+        };
+        let end = stamp.stamp.load(Acquire);
+        if end != 0 {
+            return (end, last);
+        }
+        let ready = stamp.last.load(Acquire);
+        if ready & TAG == 0 {
+            return (0, last);
+        }
+        (
+            self.table
+                .offer(stamp, ready & !TAG)
+                .unwrap_or_else(|end| end),
+            last,
+        )
     }
 
     /// Bypass only predecessors that this row supersedes. A predecessor
@@ -559,7 +692,7 @@ impl<'a> View<'a> {
         let mut next = older;
         while next != 0 {
             let prev = self.table.slot(next);
-            let end = self.end(prev.last.load(Relaxed));
+            let end = self.end(next, prev).0;
             if end == 0 || end > self.bound() {
                 break;
             }
@@ -579,12 +712,11 @@ impl<'a> View<'a> {
         while id != 0 {
             hook(Stage::Visit);
             let slot = self.table.slot(id);
-            let last = slot.last.load(Relaxed);
-            let end = self.end(last);
-            let visible = end != 0 && end <= self.cut;
+            let (end, last) = self.end(id, slot);
+            let visible = (end != 0 || last == 0) && end <= self.cut;
             if visible {
-                let seq = end - u64::from(last - id);
-                if seq > best {
+                let seq = end - u64::from(last.saturating_sub(id));
+                if found.is_none() || seq > best {
                     best = seq;
                     found = Some(slot.address.load(Relaxed));
                 }
@@ -606,51 +738,41 @@ impl<'a> View<'a> {
         })
     }
 
-    pub fn get(self, space: u32, key: &[u8]) -> Option<Row<'a>> {
+    pub(super) fn find(self, key: Key<'_>) -> Option<Row<'a>> {
         let mut link = self.table.root.load(Acquire);
+        let offset = key.prefix.len() * PER_BYTE;
         while link & TAG != 0 {
             let b = self.table.forks.get(link & !TAG).unwrap();
             let at = b.at.load(Relaxed) as usize;
-            let d = if at < 4 * PER_BYTE {
-                digit(&space.to_be_bytes(), at)
+            let d = if at < offset {
+                digit(key.prefix, at)
             } else {
-                digit(key, at - 4 * PER_BYTE)
+                digit(key.key, at - offset)
             };
             link = b.children[d].load(Acquire);
         }
         let row = self.newest(link)?;
-        (row.space() == space && row.key() == key).then_some(row)
-    }
-
-    pub fn scan(self, space: u32, key: &[u8]) -> Cursor<'a> {
-        let mut cursor = Cursor {
-            view: self,
-            lower: Vec::new(),
-            stack: Vec::new(),
-            next: 0,
-        };
-        cursor.seek(self, space, key);
-        cursor
+        key.order(row.data.key()).is_eq().then_some(row)
     }
 }
 
 /// Keeps the unvisited right siblings. A later fork above an edge already
 /// taken adds only invisible keys. Below it the old keys still occur once.
-pub struct Cursor<'a> {
-    view: View<'a>,
+#[derive(Default)]
+pub(super) struct Path {
     lower: Vec<u8>,
-    stack: Vec<(&'a Branch, usize)>,
+    stack: Vec<(u32, usize)>,
     next: u32,
 }
-
-impl<'a> Cursor<'a> {
-    /// Start a new range, reusing only the buffers from the previous seek.
-    pub fn seek(&mut self, view: View<'a>, space: u32, key: &[u8]) {
-        self.view = view;
+impl Path {
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.stack.capacity() * size_of::<(u32, usize)>() + self.lower.capacity()
+    }
+    pub(super) fn seek(&mut self, view: View<'_>, key: Key<'_>) {
         self.stack.clear();
         self.lower.clear();
-        self.lower.extend_from_slice(&space.to_be_bytes());
-        self.lower.extend_from_slice(key);
+        self.lower.extend_from_slice(key.prefix);
+        self.lower.extend_from_slice(key.key);
         let lower = self.lower.as_slice();
         let mut next = view.table.root.load(Acquire);
         let mut start = 0;
@@ -669,7 +791,7 @@ impl<'a> Cursor<'a> {
                 }
             }
             let d = digit(lower, at);
-            self.stack.push((b, d + 1));
+            self.stack.push((next & !TAG, d + 1));
             start = at + 1;
             next = b.children[d].load(Acquire);
         }
@@ -680,15 +802,13 @@ impl<'a> Cursor<'a> {
     }
 }
 
-impl<'a> Iterator for Cursor<'a> {
-    type Item = Row<'a>;
-    fn next(&mut self) -> Option<Self::Item> {
+impl Path {
+    pub(super) fn next<'a>(&mut self, view: View<'a>) -> Option<Row<'a>> {
         loop {
             let link = std::mem::take(&mut self.next);
             if link & TAG != 0 {
-                let b = self.view.table.forks.get(link & !TAG).unwrap();
-                self.stack.push((b, 0));
-            } else if let Some(row) = self.view.newest(link) {
+                self.stack.push((link & !TAG, 0));
+            } else if let Some(row) = view.newest(link) {
                 return Some(row);
             }
             while self.next == 0 {
@@ -696,7 +816,7 @@ impl<'a> Iterator for Cursor<'a> {
                 if *i >= RADIX {
                     self.stack.pop();
                 } else {
-                    self.next = b.children[*i].load(Acquire);
+                    self.next = view.table.forks.get(*b).unwrap().children[*i].load(Acquire);
                     *i += 1;
                 }
             }

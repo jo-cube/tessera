@@ -111,8 +111,7 @@ pub struct EngineStats {
     pub waiting_files: usize,
     /// Maximum packed stripe count across keyspaces.
     pub max_stripes: usize,
-    /// Memtable partitions, fixed at open.
-    pub partitions: usize,
+
     /// Flushes published since the engine started, whether a write or the
     /// caller started them.
     pub flushes: u64,
@@ -226,7 +225,7 @@ fn publishing_a_flush_at_the_counter_limit_keeps_the_data_readable() {
 impl Core {
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub(super) fn stats(&self) -> EngineStats {
-        let parts = self.read_all_partitions();
+        let parts = self.lock_writers();
         let shared = self.read_shared();
         let mut retained = shared.retained();
         // Catalog backings remain charged in Runs until final drop.
@@ -246,21 +245,12 @@ impl Core {
             charged: a.charged + b.charged,
             budget: a.budget + b.budget,
         };
-        let active = parts.iter().fold(
-            MemoryUsage {
-                budget: self.memtable_budget,
-                ..MemoryUsage::default()
-            },
-            |acc, part| MemoryUsage {
-                budget: acc.budget,
-                ..sum_usage(acc, part.active.memory())
-            },
-        );
+        let active = parts[0].active.memory();
         let visible = self.cohorts.visible();
         let mut frozen_tables = 0usize;
         let frozen = visible
             .iter()
-            .flat_map(|c| c.tables())
+            .map(|c| &c.table)
             .map(|t| {
                 frozen_tables += 1;
                 t.memory()
@@ -301,7 +291,7 @@ impl Core {
             max_waiting_rows: most(|s| s.waiting_rows),
             waiting_files: sum(|space| space.waiting_files),
             max_stripes: most(|space| space.stripes),
-            partitions: self.partitions.len(),
+
             flushes: shared.flushes,
             flushed_bytes: shared.flushed_bytes,
         }
@@ -351,13 +341,6 @@ impl Core {
     }
 }
 
-/// Shared partition-lock acquisitions by the threads of one stripe, on a cache
-/// line of their own so that counting them adds no sharing between readers.
-#[cfg(any(test, feature = "diagnostics"))]
-#[derive(Default)]
-#[repr(align(128))]
-struct ReadLocks(AtomicU64);
-
 /// Aligned so that waits and background builds, which write it, share no
 /// line with the engine's read-only settings.
 #[derive(Default)]
@@ -376,16 +359,8 @@ pub(super) struct Progress {
     pub(super) merge_thread_busy_ns: AtomicU64,
     #[cfg(feature = "diagnostics")]
     pub(super) memory_wait_ns: AtomicU64,
-    pub(super) gate_waits: AtomicU64,
-    pub(super) write_locks: AtomicU64,
-    pub(super) write_lock_wait_ns: AtomicU64,
-    read_locks: [ReadLocks; super::handle::OPEN_STRIPES],
     #[cfg(test)]
     pub(super) catalog_read_locks: AtomicU64,
-    pub(super) read_lock_wait_ns: AtomicU64,
-    pub(super) write_groups: AtomicU64,
-    pub(super) grouped_writes: AtomicU64,
-    pub(super) write_group_sizes: [AtomicU64; write_queue::GROUP_SIZE_BUCKETS],
     pub(super) dictionary_trainings: AtomicU64,
     pub(super) dictionary_adoptions: AtomicU64,
 }
@@ -403,53 +378,13 @@ impl Drop for AtomicWaitCharge<'_> {
     }
 }
 
-#[cfg(any(test, feature = "diagnostics"))]
+#[cfg(feature = "diagnostics")]
 fn elapsed_ns(start: std::time::Instant) -> u64 {
     u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 #[cfg(any(test, feature = "diagnostics"))]
 impl Progress {
-    pub(super) fn record_write_group(&self, size: usize) {
-        self.write_groups.fetch_add(1, Ordering::Relaxed);
-        self.grouped_writes
-            .fetch_add(size as u64, Ordering::Relaxed);
-        self.write_group_sizes[write_queue::group_size_bucket(size)]
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Counts one exclusive partition-lock acquisition and the time from `start`
-    /// until it held the lock, the writer-priority gate included.
-    pub(super) fn note_write_lock(&self, start: std::time::Instant) {
-        let ns = elapsed_ns(start);
-        self.write_locks.fetch_add(1, Ordering::Relaxed);
-        self.write_lock_wait_ns.fetch_add(ns, Ordering::Relaxed);
-    }
-
-    /// Counts one shared partition-lock acquisition on the thread's stripe.
-    pub(super) fn note_read_lock(&self) {
-        self.read_locks[super::handle::open_stripe()]
-            .0
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Adds the time since `waiting`, if the shared acquisition had to wait.
-    pub(super) fn note_read_wait(&self, waiting: Option<std::time::Instant>) {
-        if let Some(start) = waiting {
-            self.read_lock_wait_ns
-                .fetch_add(elapsed_ns(start), Ordering::Relaxed);
-        }
-    }
-
-    /// Shared state-lock acquisitions so far, over all stripes.
-    #[cfg(feature = "diagnostics")]
-    pub(super) fn read_locks(&self) -> u64 {
-        self.read_locks
-            .iter()
-            .map(|stripe| stripe.0.load(Ordering::Relaxed))
-            .sum()
-    }
-
     #[cfg(feature = "diagnostics")]
     pub(super) fn flush_waiting(&self) -> AtomicWaitCharge<'_> {
         AtomicWaitCharge {

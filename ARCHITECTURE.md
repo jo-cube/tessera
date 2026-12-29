@@ -18,7 +18,7 @@ bulk write → private packed files ──────────────�
 
 A file here is an immutable object in RAM. Only a checkpoint needs a
 filesystem. The [public handles](src/engine/handle.rs) share one
-[core](src/engine.rs) with partitioned write buffers, a keyspace directory
+[core](src/engine.rs) with one shared write table, a keyspace directory
 and a worker pool. Follow a write through [publication](#catalog), then
 look at [reads](#reads-and-caches), [memory](#memory-accounting) and
 [recovery](#checkpoints).
@@ -27,59 +27,56 @@ look at [reads](#reads-and-caches), [memory](#memory-accounting) and
 
 Each [keyspace](src/engine/keyspaces.rs) has a numeric ID. The memtable
 stores its prefix-free LEB128 encoding before the user's key. This keeps
-one keyspace's entries contiguous. Routing uses only [selected user key
-bytes](docs/options.md#partition_key), so a batch can update related
-records across keyspaces through one partition. A drop retires the ID.
+one keyspace's entries contiguous. A drop retires the ID.
 Reusing the name creates a distinct keyspace.
 
 ### Admission and insertion
 
 1. Validate the engine and [batch](src/engine/batch.rs). Count each
    operation at the full [record charge](docs/guide.md#limits). A large
-   batch can take the [bulk path](#bulk-publication). For `write_each`,
-   [partition slices](src/engine/batch/each.rs) keep insertion order
-   within a partition. A failure can leave other partitions committed.
-2. The [partition queue](src/engine/write_queue.rs) lets the first caller
-   apply a group in ticket order, up to 64 requests and 1 MiB of combined
-   payload. Larger requests run alone. A [wide batch](src/engine/batch/wide.rs)
-   locks its partitions in ascending order. Its leader retains the guards
-   and lends whole partitions to other writers. A caller waiting beyond
-   the group can help without joining its commit or losing its place.
-   The final reply replaces any invitation the caller has yet to take.
-   A batch too large to combine waits without copying its input. The
-   first such writer on an idle queue uses its own buffers. A successor
-   can copy its batch on taking the lead to share the insertion work,
-   subject to the [queue allowance](#memory-accounting).
-3. Check closure, worker health, keyspace liveness, overlapping ingestion,
-   [memory](#wave-admission) and table room. A group that cannot fit can
-   split. Release partition locks before waiting for relief, a rotation or
-   an ingestion gate, then recheck.
-4. Reserve a sequence range and insert with the original operation offsets.
-   Each [memtable](src/memtable.rs) has one writer. Replacing a key links
-   the new record to older records. A view can still find the version at
-   its sequence bound. The [tree](src/memtable/tree.rs) uses version checks
-   during a walk. Readers borrow sealed [arena pages](src/memtable/arena.rs)
-   and take a read lock on the page still being filled.
+   batch can take the [bulk path](#bulk-publication).
+   The independent operations of `write_each` use the same insertion
+   path in groups that fit the rotation target, in input order.
+2. Take one writer stripe, chosen by thread. Check closure, worker health,
+   keyspace liveness, overlapping ingestion and [memory](#wave-admission).
+   Release the stripe before waiting for relief, a rotation or the bulk
+   gate. Recheck on each retry.
+3. Reserve the group's bytes and consecutive row numbers together. Copy
+   each key and value into [pooled pages](src/memtable/shared/arena.rs).
+   Each stripe fills one open page. Readers borrow sealed bytes directly
+   and take a short read lock to inspect an open page.
+4. Each [radix tree](src/memtable/shared.rs) edge names a fork or a row.
+   A writer changes one edge per insertion. A failed compare and exchange
+   resumes at that edge. Growing a parent above an edge preserves the
+   subtree and the order of its leaves.
 
 ### Visibility
 
-The writer commits under the partition locks before answering callers.
-It closes the affected [commit logs](src/engine/commits.rs), takes one
-commit number and records each partition's sequence bound under that
-number. This is why a reader cannot observe half a cross-partition write,
-even if the records went into different trees at different times.
+The last row of a group holds its stamp. After all links are in place,
+the writer marks this row ready and adds the group length to the engine
+clock. It tries to install the resulting number in the empty stamp.
+A reader that finds a ready group without a stamp makes the same offer.
+Only one offer wins. The rest leave gaps. A stalled writer holds up
+neither a reader nor publication by other writers.
 
-A read of one partition uses its latest bound. Across partitions a reader
-samples the commit counter and takes the latest entry at or below it
-from each log. Each log remembers seven entries. If a log has already
-lost the needed entry the reader retries the cut. A snapshot keeps the
-resulting views and needs no further log history.
+A snapshot takes one clock reading. A group still linking cannot get a
+number that low. An earlier offer can still win, so a reader resolves
+any ready group before deciding whether its stamp falls within the
+snapshot. All rows in the group pass or fail together. Their individual
+sequence numbers follow input order, ending at the winning stamp.
+
+Replacement links to the previous head. Installation order can differ
+from publication order. A visible row can skip versions it supersedes
+but must still consider any rival with a later stamp. For old snapshots,
+each longer jump records a lower bound on the stamps it skips. An
+unready row can get only a number above the clock sampled before checking
+it. A reader takes the jump only if the entire interval is too new.
 
 ### Bulk publication
 
 At the [ingestion threshold](docs/guide.md#bulk-loading-and-write-heavy-tuning),
 the caller [builds private packed files](src/engine/ingest.rs) outside
-partition locks. Sorting unsorted input by stored key and then by descending
+writer stripes. Sorting unsorted input by stored key and then by descending
 operation index lets it keep the final operation per key. Sorted input can
 avoid staging keys until overlap checks need them.
 
@@ -91,8 +88,7 @@ freezes. Memory relief releases the gates and requires fresh checks.
 
 [Pool::ingest](src/engine/waves.rs) checks for failure under the scheduler
 lock before allocating one sequence for the batch. It installs the affected
-pictures together, commits the partition bounds and changes the directory
-version under the picture map lock. It advances the published sequence
+pictures together, changes the directory version and advances the clock under the picture map lock. It advances the published sequence
 only if the preceding sequence was already covered. Otherwise an earlier
 unrelated write could still be in an active table.
 
@@ -100,15 +96,16 @@ unrelated write could still be in an active table.
 
 ### Rotation and flush
 
-When combined active charges trigger rotation, `Core::freeze_cohort`
-takes all nonempty tables together. The [queue](src/engine/cohorts.rs)
-keeps them visible, oldest cohort first. Normal rotation permits two
+When the next reservation would exceed the target, `Core::freeze_cohort`
+takes all writer stripes, seals the active pages and installs an empty
+successor. The [queue](src/engine/cohorts.rs) keeps frozen tables visible,
+oldest cohort first. Normal rotation permits two
 frozen cohorts. Recovery can start with more. A table waiting for publication
 and a published table still being released have separate progress markers.
 
 If a rotation fills the queue and the waiting-file ceiling prevents the
 oldest cohort from starting, an unlimited engine can pace the next active
-table against a queued gather. Before joining either write queue, requests
+table against a queued gather. Before admission, requests
 take positions by byte charge. The first share is available immediately.
 Each gather interval completed makes another share available. A request
 can start when its first byte fits. Finishing the gather or lifting the
@@ -121,7 +118,7 @@ the scheduler lock. In cohort order it records each keyspace's high key,
 including deletions. An input wholly above that high key can extend
 packed data. With no previous high key, the worker samples write sequences
 in key order to predict an append. That prediction affects the destination,
-never the order of updates. Each slice merges partitions, strips keyspace
+never the order of updates. Each slice walks the frozen tree, strips keyspace
 prefixes and emits one winning record per key.
 
 The last slice assembles files outside the scheduler lock. [Publication](src/engine/waves/table.rs)
@@ -262,7 +259,7 @@ fold. A checkpoint can save this intermediate state.
 ### Workers
 
 The [pool](src/engine/waves.rs) owns the planner and catalogs. When
-nested, the main lock order is partitions in ascending order, shared
+nested, the main lock order is writer stripes in ascending order, shared
 metadata, scheduler, then cohort queue. Readers take pictures through a
 separate map. Workers claim under the scheduler lock, then choose cuts,
 build files or train outside it.
@@ -302,7 +299,7 @@ an earlier fold or dictionary rewrite.
 A keyspace's quiet deadline can seal waiting work. A separate
 [active-table watch](src/engine/waves/tail.rs) checks for five seconds
 of silence or low growth once active charges reach one eighth of
-`memtable_size`. It rechecks under partition locks before freezing.
+`memtable_size`. It rechecks under writer stripes before freezing.
 Neither mechanism makes writes durable.
 
 ### Dictionary training
@@ -397,11 +394,11 @@ dictionaries until the last reference drops.
 ## Reads and caches
 
 The [pinning protocol](src/engine/pins.rs) brackets source selection with
-the directory version. A latest reader takes pictures, active tables and
-frozen tables in that order, then sets commit bounds. When published files
+the directory version. A latest reader takes pictures, the active table and
+frozen tables in that order, then samples the clock. When published files
 cover all allocated sequences it can omit tables. It retries on a version
 change. A snapshot also captures live IDs, including empty keyspaces.
-Neither the directory nor commit-log retry has a fixed bound.
+Directory changes can require any number of retries.
 
 - [Gets](src/engine/read.rs) search the newest table first, then rows
   newest first. A deletion ends the search. The [record cache](src/engine/records.rs)
@@ -437,7 +434,8 @@ after pinning and can continue, as can snapshots.
 ## Memory accounting
 
 The [ledger](src/ledger.rs) tracks charges by owner. An active table
-buys [credit](src/memtable/credit.rs) in 64 KiB steps. Freezing returns
+charges allocated index pages and buys arena [credit](src/memtable/credit.rs)
+in 64 KiB steps. Freezing returns
 unused credit. Publication moves the exact table charge to retained
 memory until the last reference drops. Build output moves to run storage.
 A concurrent sample can count a transfer twice. Catalog pages, filters,
@@ -445,14 +443,11 @@ dictionary tables, workspace, caches and idle reader buffers also count.
 
 Admission initially counts full checked-out [chunks](src/chunk.rs)
 alongside the other charges. Near the ceiling it sums unused capacity by
-partition to avoid counting used bytes twice. Statistics take that more
+stripe to avoid counting used bytes twice. Statistics take that more
 precise sum. With a limit, idle reader buffers across threads can keep up
 to one sixteenth of the ordinary writer ceiling.
 
-Queue copies have a separate engine-wide allowance of `L / 64` in input
-charges. A wide group keeps its share until the last helper releases
-the copied inputs. When no share fits the caller keeps its own input. Ticket
-metadata, spare buffers, active readers, checkpoint buffers, thread stacks
+Spare buffers, active readers, checkpoint buffers, thread stacks
 and allocator overhead also affect [resident memory](docs/performance.md#sizing-a-store).
 
 ### Wave admission
@@ -475,7 +470,8 @@ immediately. Bulk ingestion can fill `W` exactly and cannot spend `D`.
 Under pressure the engine sheds caches, drains work, seals waves and
 can freeze tables, reclaim buffers or request folds. For ordinary writes
 below the active floor of `ceil(T / 16)` it can return credit in place of
-a tiny flush. See [handling refusal](docs/guide.md#memory-and-admission).
+a tiny flush. A table with deletes still flushes under pressure
+because a few tombstones can free large values. See [handling refusal](docs/guide.md#memory-and-admission).
 
 [Worker reservations](src/engine/waves/memory.rs) gate dispatch separately
 from charges. A slot allows two target pieces, a chunk, scratch and a
@@ -500,7 +496,7 @@ and [migration](docs/releases.md#moving-to-a-new-format).
 1. [Serialize checkpoints](src/engine/handle.rs) and read the committed
    manifest, if present. The [writer](src/engine/checkpoint/write.rs)
    pins published pictures, schedules, frozen cohorts and active views
-   under all partition locks and shared metadata at one sequence ceiling.
+   under all writer stripes and shared metadata at one sequence ceiling.
    It releases those locks before file I/O.
 2. Check the saved [schedule](src/engine/waves/persist.rs) against the
    pinned rows. The manifest lists shared [data files](src/engine/checkpoint/files.rs)
@@ -535,7 +531,8 @@ In unit tests each checkpoint also goes through the full record walk.
 It checks keys, filters, word lengths, overlapping page copies and the
 stored counts against the decoded records.
 
-Recovery reconstructs table cohorts under the new partition rule, sorting by
+Recovery resumes above the saved clock, including unused numbers. It
+rebuilds each frozen table from its checkpoint files, sorting by
 key then descending sequence and keeping the newest copy per key within
 a cohort. Recovered tables start frozen.
 

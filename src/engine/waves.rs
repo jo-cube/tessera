@@ -4,7 +4,7 @@
 //! moment: its [`Mode`], every frozen [`Table`], every keyspace, and the watch
 //! over the active table ([`Tail`]).
 //!
-//! Lock order is partitions, shared metadata, pool, cohort queue. A worker
+//! Lock order is writer stripes, shared metadata, pool, cohort queue. A worker
 //! never holds the pool while choosing cuts, building a file, training a
 //! dictionary or releasing a replaced picture.
 //!
@@ -39,17 +39,12 @@ use tail::{TAIL_PERIOD, Tail, TailWatch};
 mod tests;
 
 impl Pool {
-    pub(super) fn new(
-        options: &Options,
-        chunks: &ChunkPool,
-        parts: usize,
-        step: &mut usize,
-    ) -> (Box<Self>, usize) {
+    pub(super) fn new(options: &Options, chunks: &ChunkPool) -> (Box<Self>, usize) {
         let mut limits = Limits::new(options.memtable_size as u64, options.background_threads);
         let budget = options.memory_limit.map(|limit| {
             let share = (limit / 12).min(320 << 20);
             let deletes = (limit / 64).clamp(512 << 10, 8 << 20).min(limit / 16);
-            chunks.limit_arena(limit, parts);
+            chunks.limit_arena(limit, STRIPES);
             chunks.ledger().configure_limits(
                 share,
                 0,
@@ -57,7 +52,6 @@ impl Pool {
                 deletes,
                 chunks.reserve_limit(),
             );
-            *step = (*step).min((limit / (384 * parts)).max(1));
 
             let b = Budget::new(chunks, options.block_size, limit);
             limits.table = limits.table.min(limit as u64);
@@ -582,10 +576,8 @@ impl Pool {
             self.set_tail(&mut s, Tail::Off);
         }
         let now = Instant::now();
-        let size = cohort
-            .tables()
-            .map(|t| (t.memory().payload + t.len() * crate::run::RECORD_INPUT_OVERHEAD) as u64)
-            .sum();
+        let t = &cohort.table;
+        let size = (t.memory().payload + t.len() * crate::run::RECORD_INPUT_OVERHEAD) as u64;
         // Recovery can also enqueue the active tail after a full queue.
         // Backlog at handover measures whether this machine can keep up.
         let writers = if s.planner.idle() {
@@ -609,8 +601,8 @@ impl Pool {
         s.tables.insert(
             job,
             Table {
-                // Freeze still owns all partition locks. Even a wide write
-                // reserves its sequences under those locks.
+                // Freeze still owns all writer stripes. All rows in this table
+                // have a final stamp by this point.
                 through,
                 cohort,
                 built: Built::Uncut,
@@ -620,7 +612,7 @@ impl Pool {
         self.work.notify_one();
     }
 
-    /// The caller holds the touched partitions and shared metadata and
+    /// The caller holds all writer stripes and shared metadata and
     /// has drained all older cohorts. Swap the pictures under a single
     /// lock so even a lock-free cut sees the entire batch or none of it.
     pub(super) fn ingest(
@@ -628,14 +620,13 @@ impl Pool {
         core: &Core,
         shared: &SharedState,
         batches: Vec<(u32, catalog::Batch)>,
-        commit: impl FnOnce(u64),
     ) -> Result<(u64, Vec<Arc<Picture>>), UpdateError> {
         let _witness = Witness(self, core);
         let mut s = self.lock();
         // The pool can fail between the last admission and taking its
         // lock. Check under the lock before spending a sequence.
         self.check_locked(core, &mut s)?;
-        let Some(seq) = core.try_alloc_seqs(1) else {
+        let Some(_) = core.current_seq().checked_add(1) else {
             drop(s);
             panic!("{SEQUENCES}");
         };
@@ -678,11 +669,12 @@ impl Pool {
         for (id, picture) in next {
             pictures.insert(id, picture);
         }
-        commit(seq);
+
         // Pin steps 1 and 5. Only extend an unbroken published prefix.
         // A disjoint put may have taken an earlier sequence and still
         // need its table. Publish coverage after invalidating old pictures.
         core.gates.dir_version.fetch_add(1, Ordering::Release);
+        let seq = core.clock.draw(1).expect(SEQUENCES);
         if self.published.load(Ordering::Relaxed) == seq - 1 {
             self.published.store(seq, Ordering::Release);
         }

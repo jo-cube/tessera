@@ -1,5 +1,5 @@
 //! A checkpoint saves the state at one sequence ceiling. The writer pins views
-//! under the partition and metadata locks, then releases them before file I/O.
+//! under the writer and metadata locks, then releases them before file I/O.
 //! Each `ckpt-<20-digit generation>` contains a [`Manifest`] referring to
 //! shared files in `data/`.
 //!

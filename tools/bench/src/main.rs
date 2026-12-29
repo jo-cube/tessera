@@ -1106,9 +1106,8 @@ fn scans(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
 
 /// Keep earlier snapshots pinned so only the serving layer differs.
 fn read_layers(out: &Out) {
-    use tessera::{Engine, KeyspaceOptions, Options, PartitionKey, PrefixFilter};
+    use tessera::{Engine, KeyspaceOptions, Options, PrefixFilter};
     let mut opts = Options::default();
-    opts.partition_key = PartitionKey::Prefix(4);
     opts.memtable_size = 32 << 20;
     let e = Engine::in_memory(opts).unwrap();
     let ks = e

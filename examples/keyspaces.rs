@@ -2,9 +2,9 @@
 //! step by cross-keyspace batches, read through one consistent snapshot, then
 //! checkpointed and reopened.
 
-use tessera::{Engine, Keyspace, Options, PartitionKey, WriteBatch};
+use tessera::{Engine, Keyspace, Options, WriteBatch};
 
-/// Adds an order and its index entry in one atomic, partition-local batch.
+/// Adds an order and its index entry in one atomic batch.
 fn place(
     engine: &Engine,
     orders: &Keyspace,
@@ -49,13 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::temp_dir().join(format!("tessera-keyspaces-{}", std::process::id()));
     std::fs::create_dir(&dir)?;
 
-    // Route each customer’s keys together across both keyspaces. The index's
-    // separate filter lets a scan rule out some files after the tables flush.
-    let mut options = Options::default();
-    options.partition_key = PartitionKey::Segments {
-        delim: b'/',
-        count: 1,
-    };
+    let options = Options::default();
 
     let engine = Engine::open(&dir, options)?;
     let orders = engine.keyspace("orders")?;

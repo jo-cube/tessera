@@ -16,7 +16,6 @@ enough memory for [recovery](guide.md#memory-and-admission). The separate
 | `block_size` | `1 KiB` (stored) | `1 B..=4 KiB` | Compression and index size vs point-read decoding |
 | `record_cache_size` | `0` (off) | `0..=usize::MAX / 2` | Reuse of exact results vs memory for keys and values |
 | `block_cache_size` | `0` (off) | `0..=usize::MAX / 2` | Fewer decompressions when threads read neighbouring keys vs memory for whole raw blocks |
-| `partition_key` | `PartitionKey::WholeKey` | `WholeKey`, `Prefix(n)`, `Segments { delim, count }`, `Custom(fn)` | Distributing writes vs grouping related keys |
 
 ## Field details
 
@@ -37,14 +36,16 @@ still exceed the per-entry budget of its cache shard.
 
 ### `memtable_size`
 
-The engine rotates active tables together based on their combined charge.
+The engine rotates the active table based on the sum of record charges,
+including replacements. It rotates before the charge would exceed the
+32-bit table capacity even with a larger target.
 With a limit, the target is `min(memtable_size, memory_limit / 24)`.
 This is a trigger. An individual write can exceed it. Validation still
 compares each [record charge](guide.md#limits) with `memtable_size`, even
 for a replacement or a bulk load. A value of exactly `MAX_VALUE_LEN`
 therefore needs a larger table than the default, even with an empty key.
 
-This setting also influences [partition count](#partition-count) and
+This setting also influences
 [bulk ingestion](guide.md#bulk-loading-and-write-heavy-tuning).
 
 ### `background_threads`
@@ -99,30 +100,6 @@ including latest-state multi-gets and absent keys.
 Sets the budget for [sharing decoded blocks](guide.md#block-cache) across
 single-key gets, including snapshot gets.
 
-### `partition_key`
-
-The engine hashes the selected key bytes across all keyspaces. The keyspace
-ID plays no part. A key that lacks the required bytes or delimiters routes
-by its whole key.
-
-- `WholeKey` hashes the whole key. Scans consider all partitions.
-- `Prefix(n)` hashes the first `n` bytes. Zero sends all keys to one partition.
-- `Segments { delim, count }` hashes the bytes before the `count`-th
-  delimiter. Zero count gives `Config`.
-- `Custom(fn(&[u8]) -> Option<usize>)` hashes the first `n` bytes for
-  `Some(n)`. `None` or a length beyond the input falls back to the whole
-  key. Use a pure function. If it selects a length for a scan prefix,
-  it must select the same length for every extension, or scans can miss keys.
-
-When the rule finds routing bytes in a scan prefix or in the common prefix
-of two range bounds, the scan needs only one memtable partition. A batch
-whose keys share routing bytes can use one write queue. Rotation and
-ingestion may still coordinate across partitions. See [scan
-examples](guide.md#keyspaces-and-partitioning).
-
-Recovery repartitions unflushed records by the new rule and partition
-count. Published runs have no memtable partitions.
-
 ### Keyspace options
 
 `Engine::keyspace_with(name, KeyspaceOptions)` configures options saved per
@@ -132,7 +109,7 @@ with defaults and keeps an existing keyspace's options unchanged.
 #### `KeyspaceOptions::prefix_filter`
 
 Which prefix of a key the keyspace indexes in its runs' prefix Bloom filters
-(default `PrefixFilter::None`, off). Separate from `Options::partition_key`.
+(default `PrefixFilter::None`, off).
 
 - `PrefixFilter::None` (default) disables prefix filters.
 - `PrefixFilter::Prefix(n)` indexes the first `n` bytes of each key.
@@ -146,7 +123,7 @@ Which prefix of a key the keyspace indexes in its runs' prefix Bloom filters
   `count >= 1`, zero fails with `ErrorKind::InvalidInput`). Larger counts
   are accepted. Only the first 64 depths can contribute to the filter.
 
-Use the [scan examples](guide.md#keyspaces-and-partitioning) to pick a
+Use the [scan examples](guide.md#keyspaces-and-scans) to pick a
 depth. A constant leading segment such as `item/` adds one to each depth
 without distinguishing any items.
 
@@ -162,10 +139,3 @@ block. Keys that lack the requested prefix add nothing to its filter.
 A different rule passed to `keyspace_with` applies to
 future builds and scans. Existing files keep their filters for verification.
 Scans ignore filters built with a different rule.
-
-### Partition count
-
-At open the engine starts with one partition per available CPU, capped at
-32, one per 2 MiB of `memtable_size` and one per 8 MiB of `memory_limit`
-if set. The minimum is one. `background_threads` plays no part.
-This limits slack from partially filled chunks.

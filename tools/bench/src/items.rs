@@ -91,7 +91,7 @@ pub fn run(engine: &str, out: &Out) {
     let scale: usize = std::env::var("TESSERA_BENCH_SCALE").map_or(1, |s| s.parse().unwrap());
     let count: u32 = std::env::var("TESSERA_BENCH_ITEMS").map_or(8192, |s| s.parse().unwrap());
     let count = (count as usize / scale).max(64) as u32;
-    let rule = std::env::var("TESSERA_BENCH_ITEM_RULE").unwrap_or_else(|_| "hashed".into());
+    let rule = std::env::var("TESSERA_BENCH_ITEM_RULE").unwrap_or_else(|_| "plain".into());
     let setup = Instant::now();
     let mut order: Vec<u32> = (0..count).collect();
     Rng(0x6974_6f72 ^ u64::from(count)).shuffle(&mut order);
@@ -117,30 +117,13 @@ pub fn run(engine: &str, out: &Out) {
         << 20;
     let store = match engine {
         "tessera" => {
-            let (key, filter) = match rule.as_str() {
-                "hashed" => (tessera::PartitionKey::WholeKey, tessera::PrefixFilter::None),
-                "until" => (
-                    tessera::PartitionKey::Segments {
-                        delim: b'/',
-                        count: 1,
-                    },
-                    tessera::PrefixFilter::Segments {
-                        delim: b'/',
-                        count: 1,
-                    },
-                ),
-                "filter" => (
-                    tessera::PartitionKey::WholeKey,
-                    tessera::PrefixFilter::Segments {
-                        delim: b'/',
-                        count: 1,
-                    },
-                ),
-                other => panic!("TESSERA_BENCH_ITEM_RULE=hashed|until|filter, not {other}"),
+            let filter = match rule.as_str() {
+                "plain" => tessera::PrefixFilter::None,
+                "filter" => tessera::PrefixFilter::Segments { delim: b'/', count: 1 },
+                other => panic!("unknown TESSERA_BENCH_ITEM_RULE {other}"),
             };
             out.emit(case, "rule", &rule);
-            let mut options = Store::tessera_options();
-            options.partition_key = key;
+            let options = Store::tessera_options();
             let e = tessera::Engine::in_memory(options).unwrap();
             let ks = match filter {
                 tessera::PrefixFilter::None => e.keyspace("bench").unwrap(),
@@ -170,7 +153,6 @@ pub fn run(engine: &str, out: &Out) {
     mem.report(&store, out, "items_settled", raw);
     if let Some(e) = store.engine() {
         let s = e.engine_stats();
-        out.emit(case, "partitions", s.partitions);
         out.emit(case, "waiting_files", s.waiting_files);
         out.emit(case, "max_stripes", s.max_stripes);
         out.emit(case, "runs", s.runs);

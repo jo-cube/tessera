@@ -515,10 +515,7 @@ impl Saved {
     /// so that its ID is 3 and the next ID is 4, with one run each and a table
     /// file of four records of "a".
     fn keyspaces(name: &str) -> Self {
-        let options = Options {
-            partitions: Some(1),
-            ..Options::default()
-        };
+        let options = Options::default();
         let engine = Engine::in_memory(options).unwrap();
         let put = |space: &str, key: &[u8], value: &[u8]| {
             let ks = engine.keyspace(space).unwrap();

@@ -98,8 +98,7 @@ const HANDLE: usize = 512;
 fn memtable_only() -> (Engine, Keyspace) {
     let mut options = options();
     options.memtable_size = 64 << 20;
-    // An empty partition key: every key in one partition, one table to measure.
-    options.partition_key = tessera::PartitionKey::Prefix(0);
+
     let engine = Engine::in_memory(options).unwrap();
     let ks = engine.keyspace("data").unwrap();
     (engine, ks)

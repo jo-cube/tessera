@@ -219,7 +219,7 @@ Tessera stores using the suite options.
 | `BACKGROUND_THREADS`, `BLOCK_CACHE_MIB` | Both suites |
 | `MEMTABLE_MIB`, `MEMORY_MIB`, `RECORD_CACHE_MIB` | Synthetic suite |
 | `COMPRESSION=zstd\|fast-decode\|uncompressed` | Synthetic suite |
-| `ITEMS`, `ITEM_RULE=hashed\|until\|filter` | Item count and choice of routing and prefix filter for `items` |
+| `ITEMS`, `ITEM_RULE=plain\|filter` | Item count and prefix filter choice for `items` |
 | `REPLAY_MEMTABLE_MIB` | Replay |
 
 For the optional macOS adapter see [build.rs](build.rs) and

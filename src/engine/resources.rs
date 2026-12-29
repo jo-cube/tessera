@@ -17,8 +17,6 @@ pub(super) enum WriteKind<'a> {
     DeleteOne(u32),
     /// Delete-only batch: may use `D` if every referenced keyspace holds data.
     DeleteBatch(&'a WriteBatch),
-    /// One partition of a delete-only write_each call.
-    DeleteKeyspaces(&'a [u32]),
 }
 
 impl<'a> WriteKind<'a> {
@@ -60,7 +58,7 @@ pub(super) struct Usage {
 }
 
 impl Core {
-    /// Samples accounting without partition, catalog, or pool locks.
+    /// Samples accounting without writer, catalog, or pool locks.
     pub(super) fn usage_all(&self) -> Usage {
         let ledger = self.chunks.ledger().totals();
         Usage {
@@ -111,8 +109,8 @@ impl Core {
     }
 
     /// Whether every keyspace referenced by a delete `kind` holds data in the
-    /// given active partition(s), frozen cohorts, or published runs.
-    fn delete_keyspaces_have_data<G: std::ops::Deref<Target = PartState>>(
+    /// active table, frozen cohorts, or published runs.
+    fn delete_keyspaces_have_data<G: std::ops::Deref<Target = Writer>>(
         &self,
         kind: WriteKind<'_>,
         parts: &[G],
@@ -144,7 +142,6 @@ impl Core {
             WriteKind::Put => false,
             WriteKind::DeleteOne(ks) => check_all(&mut std::iter::once(ks)),
             WriteKind::DeleteBatch(batch) => check_all(&mut batch.keyspace_ids()),
-            WriteKind::DeleteKeyspaces(ids) => check_all(&mut ids.iter().copied()),
         }
     }
 
@@ -165,21 +162,9 @@ impl Core {
         )
     }
 
-    /// A group may spend only ordinary headroom. Otherwise try its
-    /// members separately, each with its own charge and keyspaces.
-    pub(super) fn admits_group(&self, charge: usize) -> bool {
-        if self.memory_limit.is_none() {
-            return true;
-        }
-        let (ordinary, _) = self.writer_ceilings(charge);
-        !self.needs_large_turn(charge) && self.chunks.ledger().admission_used(ordinary) < ordinary
-    }
-
-    /// Recheck under the partition locks. Only the all-partition check
-    /// outside these locks can see data in another active partition.
     pub(super) fn memory_admits(
         &self,
-        parts: &[PartWriteGuard<'_>],
+        parts: &[WriterGuard<'_>],
         kind: WriteKind<'_>,
         ceiling: Option<usize>,
         need: usize,
@@ -245,7 +230,7 @@ impl Core {
         }
     }
 
-    /// With no partition locks held, try relief and return the ceiling
+    /// With no writer stripes held, try relief and return the ceiling
     /// this request must still meet after reacquiring its locks.
     pub(super) fn admit_sized(
         &self,
@@ -257,14 +242,14 @@ impl Core {
             return Ok(usize::MAX);
         };
         let reserve =
-            kind.is_delete() && self.delete_keyspaces_have_data(kind, &self.read_all_partitions());
+            kind.is_delete() && self.delete_keyspaces_have_data(kind, &self.lock_writers());
         let (ordinary, deletes) = self.writer_ceilings(need);
         let ceiling = if reserve { deletes } else { ordinary };
         self.admit_below(ceiling, limit, reserve)?;
         Ok(ceiling)
     }
 
-    /// Called without partition locks, including between bulk build steps.
+    /// Called without writer stripes, including between bulk build steps.
     pub(super) fn admit_below(
         &self,
         ceiling: usize,

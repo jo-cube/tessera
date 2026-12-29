@@ -56,7 +56,7 @@ to the encoder and bytes stored separately.
 A point read checks tables first, then can probe one file per overlapping
 row, newest first. A miss in a waiting row can be resolved from keys alone.
 A packed lookup can need a block decode in each overlapping stripe. See
-[why even an empty scan can decode a block](guide.md#keyspaces-and-partitioning).
+[why even an empty scan can decode a block](guide.md#keyspaces-and-scans).
 
 ## Tuning trade-offs
 

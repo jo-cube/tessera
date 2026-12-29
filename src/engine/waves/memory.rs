@@ -47,17 +47,17 @@ pub(super) fn filter_workspace(limit: usize) -> usize {
 
 impl Core {
     /// One credit step always fits the small-write allowance. Only
-    /// larger writes need to divide the available room among partitions.
+    /// larger writes need to divide the available room among writers.
     pub(in crate::engine) fn needs_large_turn(&self, bytes: usize) -> bool {
         bytes > crate::memtable::credit::STEP
             && self
                 .waves
                 .budget
-                .is_some_and(|budget| bytes > budget.usable / (64 * self.partitions.len()))
+                .is_some_and(|budget| bytes > budget.usable / (64 * STRIPES))
     }
 
-    /// Large requests on disjoint partitions must not all spend the same
-    /// headroom. Take this turn before queuing or locking any partition.
+    /// Large requests on different stripes must not all spend the same
+    /// headroom. Take this turn before taking a writer stripe.
     pub(in crate::engine) fn large_write(
         &self,
         bytes: usize,
@@ -73,9 +73,9 @@ impl Core {
 }
 
 impl Pool {
-    /// The caller holds no partition locks. Let already admitted work
+    /// The caller holds no writer stripes. Let already admitted work
     /// finish before spending a rotation or an extra pass. Return the
-    /// charge at refusal, or `None` to retry admission under partition locks.
+    /// charge at refusal, or `None` to retry admission under writer stripes.
     pub(in crate::engine) fn relieve(
         &self,
         core: &Core,

@@ -96,19 +96,6 @@ impl<A: 'static> Hook<A> {
     }
 }
 
-/// The steps of a wide batch.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Event {
-    Between,
-    Leading,
-    Queued,
-    Published,
-    Claimed,
-    Inserted,
-    Grouped,
-    Applied,
-}
-
 /// The points in reads, writes and what they share with the pool.
 #[derive(Default)]
 pub(super) struct Hooks {
@@ -126,18 +113,9 @@ pub(super) struct Hooks {
     pub(super) after_ingest_build: Hook,
     /// After each wait of an ingest's drain, with no lock held.
     pub(super) after_ingest_drain: Hook,
-    pub(super) before_queue_drain: Hook,
-    pub(super) before_queue_apply: Hook,
-    /// Before each request of a write queue is written, under the lock of
-    /// its partition.
-    pub(super) before_queue_write: Hook,
-    pub(super) after_queue_enqueue: Hook,
-    pub(super) before_queue_handoff: Hook,
+    pub(super) before_admit: Hook,
     /// When a writer over its ceiling has sampled usage.
     pub(super) after_admit_sample: Hook,
-    pub(super) after_multi_batch_partition: Hook,
-    /// At each step of a wide batch.
-    pub(super) wide: Hook<Event>,
     /// Writers that have waited at an ingest's gate.
     pub(super) ingest_gate_waits: AtomicUsize,
 }
@@ -166,19 +144,6 @@ impl PoolHooks {
     pub(super) fn pause_flushes(&self) -> FlushPause<'_> {
         *self.paused.lock().unwrap() = true;
         FlushPause(self)
-    }
-
-    /// Stops the pool before its next job, which fails once released. A pool
-    /// that has come to this point needs no lock of a writer to fail.
-    pub(super) fn fail_next(&self) -> Stop {
-        let (come, came) = mpsc::channel();
-        let (go, wait) = mpsc::channel::<()>();
-        self.before.once(move |_| {
-            let _ = come.send(());
-            let _ = wait.recv_timeout(HANG_GUARD);
-            Err(CompactionError::Stale)
-        });
-        Stop { came, _go: go }
     }
 
     /// Called by the pool before it takes a slice of a table to flush.

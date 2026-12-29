@@ -25,7 +25,6 @@ impl World {
         let options = Options {
             record_cache_size: 1 << 20,
             block_cache_size: 1 << 20,
-            partitions: Some(4),
             background_threads: 2,
             ..Options::default()
         };
@@ -41,7 +40,7 @@ impl World {
         Arc::new(Self { engine, ks, states })
     }
 
-    /// Writes a batch across partitions, freezes the tables, or publishes
+    /// Writes a batch, freezes the table, or publishes
     /// them.
     fn act(&self) {
         let mut states = self.states.lock().unwrap();
@@ -223,8 +222,7 @@ fn a_reader_pins_again_only_after_a_freeze_or_publication() {
         ks.put(b"a", &[value]).unwrap();
         assert!(pinned_by(&[value]) < first, "only a new cut");
     }
-    let partition = ks.partition_of(b"a");
-    let table = engine.core.read_partition_at(partition).active.latest();
+    let table = engine.core.writer(0).active.latest();
     engine.flush().unwrap();
     engine.wait_for_compaction().unwrap();
     crate::test_support::wait_until(|| table.holders() == 1);
@@ -233,8 +231,7 @@ fn a_reader_pins_again_only_after_a_freeze_or_publication() {
 }
 
 /// Writers and readers run freely over tables small enough to be frozen and
-/// published all the time. Each writer overwrites its group of keys, spread
-/// over the partitions, in one batch, then notes the batch in one more key.
+/// published all the time. Each writer overwrites its group of keys in one batch, then notes the batch in one more key.
 #[test]
 fn concurrent_reads_see_whole_batches_in_order_and_every_acknowledged_write() {
     const WRITERS: u64 = 3;
@@ -245,7 +242,6 @@ fn concurrent_reads_see_whole_batches_in_order_and_every_acknowledged_write() {
         15_000
     };
     let options = Options {
-        partitions: Some(4),
         background_threads: 2,
         memtable_size: 256 << 10,
         ..Options::default()
@@ -362,7 +358,6 @@ fn a_bulk_publication_cannot_overtake_an_active_put_in_a_snapshot() {
 fn read_during_bulk_publication(snapshot: bool) {
     let engine = Engine::in_memory(Options {
         bulk_ingest_min: Some(1),
-        partitions: Some(1),
         ..Options::default()
     })
     .unwrap();
@@ -420,7 +415,7 @@ fn a_snapshot_during_drop_releases_the_dropped_picture() {
     let core = &engine.core;
     let before = engine.snapshot();
     // Pause the drop between removing the name and removing the picture.
-    let parts = core.write_all_partitions();
+    let parts = core.lock_writers();
     let mut shared = core.write_shared();
     assert!(shared.remove_keyspace("items", &core.gates.dir_version));
     let after = std::thread::scope(|scope| {

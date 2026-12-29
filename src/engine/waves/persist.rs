@@ -82,8 +82,7 @@ impl Pool {
         stripes: Vec<(u32, catalog::Runs)>,
         mut waiting: Files,
     ) -> Option<()> {
-        let parts = core.write_all_partitions();
-        core.show_actives(&parts);
+        let _writers = core.lock_writers();
         let shared = core.read_shared();
         let mut state = self.lock();
         let now = Instant::now();

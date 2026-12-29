@@ -19,7 +19,7 @@ pub struct Options {
     /// (the default) is unlimited. Less room can cause earlier rotations and
     /// longer writer waits. See [Memory](crate#memory).
     pub memory_limit: Option<usize>,
-    /// Target charge across partitions for memtable rotation
+    /// Target charge for memtable rotation
     /// (default 64 MiB, range `85..=usize::MAX / 2`). Each record must
     /// fit with its key, value, 1–5 byte keyspace prefix and 80 bytes of
     /// overhead, even on replacement. A [`MAX_VALUE_LEN`] value therefore
@@ -53,10 +53,6 @@ pub struct Options {
     /// A repeated request can admit a block if there is room.
     /// The default and limits match [`Self::record_cache_size`].
     pub block_cache_size: usize,
-    /// Which bytes of a key pick its memtable partition, in every keyspace
-    /// (default [`PartitionKey::WholeKey`]). See [`PartitionKey`] for
-    /// routing rules and `docs/guide.md` for workload guidance.
-    pub partition_key: PartitionKey,
     // Deterministic scheduling and small run fixtures, absent from the public build.
     #[cfg(test)]
     pub(crate) target_run_len: usize,
@@ -64,8 +60,6 @@ pub struct Options {
     pub(crate) last_seq: u64,
     #[cfg(test)]
     pub(crate) bulk_ingest_min: Option<usize>,
-    #[cfg(test)]
-    pub(crate) partitions: Option<usize>,
 }
 
 impl Default for Options {
@@ -79,35 +73,15 @@ impl Default for Options {
             block_size: TARGET_BLOCK_COMPRESSED,
             record_cache_size: 0,
             block_cache_size: 0,
-            partition_key: PartitionKey::WholeKey,
+
             #[cfg(test)]
             target_run_len: TARGET_RUN_LEN,
             #[cfg(test)]
             last_seq: 0,
             #[cfg(test)]
             bulk_ingest_min: None,
-            #[cfg(test)]
-            partitions: None,
         }
     }
-}
-
-/// Upper bound on automatic memtable partitions.
-pub(super) const MAX_PARTITIONS: usize = 32;
-/// `memtable_size` per partition: each active partition may hold a partly
-/// filled 1 MiB chunk, so chunk slack stays within half the memtable.
-const MEMTABLE_BYTES_PER_PARTITION: usize = 2 * crate::chunk::CHUNK_BYTES;
-/// `memory_limit` per partition: chunk slack stays within an eighth of it.
-const LIMIT_BYTES_PER_PARTITION: usize = 8 * crate::chunk::CHUNK_BYTES;
-
-/// One partition per CPU, up to [`MAX_PARTITIONS`], and no more than the
-/// memtable and the memory limit each leave room for; at least one.
-fn partitions_for(cpus: usize, memtable_size: usize, memory_limit: Option<usize>) -> usize {
-    let limit = memory_limit.map_or(MAX_PARTITIONS, |l| l / LIMIT_BYTES_PER_PARTITION);
-    cpus.clamp(1, MAX_PARTITIONS)
-        .min(memtable_size / MEMTABLE_BYTES_PER_PARTITION)
-        .min(limit)
-        .max(1)
 }
 
 /// The largest share of `memory_limit` the record cache, and separately the
@@ -120,21 +94,6 @@ const CACHE_SHARE: usize = 16;
 pub(super) const MIN_MEMORY_LIMIT: usize = 2 * crate::chunk::CHUNK_BYTES;
 
 impl Options {
-    /// Fixed memtable partition count chosen at open.
-    pub(super) fn partition_count(&self) -> usize {
-        #[cfg(test)]
-        if let Some(count) = self.partitions {
-            return count.max(1);
-        }
-        #[cfg(test)]
-        if let Ok(raw) = std::env::var("TESSERA_TEST_PARTITIONS")
-            && let Ok(count) = raw.parse::<usize>()
-        {
-            return count.max(1);
-        }
-        let cpus = std::thread::available_parallelism().map_or(1, |cpus| cpus.get());
-        partitions_for(cpus, self.memtable_size, self.memory_limit)
-    }
     /// The record cache's capacity, or `None` for no cache.
     pub(super) fn record_cache_bytes(&self) -> Option<usize> {
         self.cache_bytes(self.record_cache_size)
@@ -193,15 +152,6 @@ impl Options {
                 0,
                 usize::MAX / 2,
                 "the cache's charges must not overflow the memory usage",
-            )?;
-        }
-        if let PartitionKey::Segments { count, .. } = self.partition_key {
-            check(
-                "Options::partition_key segment count",
-                count,
-                1,
-                usize::MAX,
-                "a routing prefix needs at least one segment",
             )?;
         }
         Ok(())
@@ -276,35 +226,5 @@ mod tests {
         let error = space.put(b"k", &vec![0; MIN_MEMORY_LIMIT]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::MemoryLimit);
         assert_eq!(space.get(b"k").unwrap().as_deref(), Some(&b"small"[..]));
-    }
-
-    #[test]
-    fn partitions_follow_cpus_memtable_and_limit() {
-        // CPUs alone, capped.
-        assert_eq!(partitions_for(0, 64 * MIB, None), 1);
-        assert_eq!(partitions_for(1, 64 * MIB, None), 1);
-        assert_eq!(partitions_for(6, 64 * MIB, None), 6);
-        assert_eq!(partitions_for(96, 64 * MIB, None), 32);
-        // One per 2 MiB of memtable, at least one.
-        assert_eq!(partitions_for(32, 16 * MIB, None), 8);
-        assert_eq!(partitions_for(32, 4 * MIB, None), 2);
-        assert_eq!(partitions_for(32, 2 * MIB, None), 1);
-        assert_eq!(partitions_for(32, 4 << 10, None), 1);
-        // One per 8 MiB of limit, stepping by one, at least one.
-        assert_eq!(partitions_for(32, 64 * MIB, Some(2 * MIB)), 1);
-        assert_eq!(partitions_for(32, 64 * MIB, Some(16 * MIB)), 2);
-        assert_eq!(partitions_for(32, 64 * MIB, Some(24 * MIB)), 3);
-        assert_eq!(partitions_for(32, 64 * MIB, Some(128 * MIB)), 16);
-        assert_eq!(partitions_for(32, 64 * MIB, Some(1 << 40)), 32);
-        // Background threads play no part.
-        let options = Options {
-            background_threads: 1,
-            memtable_size: 64 * MIB,
-            ..Options::default()
-        };
-        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-        if std::env::var_os("TESSERA_TEST_PARTITIONS").is_none() {
-            assert_eq!(options.partition_count(), cpus.clamp(1, 32));
-        }
     }
 }

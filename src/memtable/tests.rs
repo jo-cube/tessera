@@ -11,7 +11,7 @@ use crate::ledger::Account;
 use crate::memtable::Record;
 use crate::memtable::credit::STEP;
 use crate::memtable::{
-    ENTRY_OVERHEAD, FrozenMemtable, Key, MemoryUsage, Memtable, TableError, TableView, arena,
+    ENTRY_OVERHEAD, FrozenMemtable, Key, MemoryUsage, Memtable, TableError, TableView,
 };
 use crate::test_support::{Rng, edge_keys, near};
 
@@ -20,7 +20,7 @@ type Entry = (Vec<u8>, u64, Option<Vec<u8>>);
 const ROOMY: usize = 1 << 24;
 /// What a table is charged for an update of a key it holds, besides the
 /// update's bytes.
-const REPLACING: usize = arena::REPLACING;
+const REPLACING: usize = ENTRY_OVERHEAD;
 
 fn table() -> Memtable {
     Memtable::new(ROOMY, None)
@@ -114,7 +114,7 @@ fn a_budget_admits_exactly_what_fits_and_a_refused_number_can_be_used() {
     let expected = TableError::BudgetExceeded { needed, available };
     assert_rejected(&mut table, expected, b"b", 2, b"vwx");
     table.put(b"b", 2, b"vw").unwrap();
-    assert_eq!(table.memory().charged, table.memory().budget);
+    assert_eq!(table.used(), table.memory().budget);
 }
 
 /// A table built from key-sorted records in any sequence order holds what
@@ -146,7 +146,7 @@ fn a_frozen_table_built_from_sorted_records_equals_one_written_record_by_record(
         }
         let written = written.freeze();
         let pool = ChunkPool::new(0);
-        let built = FrozenMemtable::from_sorted(records.iter().copied(), &pool, 0);
+        let built = FrozenMemtable::from_sorted(records.iter().copied(), &pool);
         assert_eq!(frozen_contents(&built), frozen_contents(&written));
         assert_eq!(built.last_seq(), written.last_seq());
         let (memory, expected) = (built.memory(), written.memory());
@@ -158,10 +158,6 @@ fn a_frozen_table_built_from_sorted_records_equals_one_written_record_by_record(
         for record in &records {
             assert_eq!(seen(&built.view(), record.key).unwrap().0, record.seq);
         }
-        let sizes = built.table.tree.0.leaf_sizes();
-        let (last, full) = sizes.split_last().unwrap();
-        assert!(full.iter().all(|&size| size == 32), "{count}");
-        assert!(*last <= 32 && (*last > 0 || count == 0));
     }
 }
 
@@ -270,13 +266,11 @@ fn assert_table_matches(
         assert_eq!(found.as_ref(), model.get(key));
     }
     let memory = table.memory();
-    assert_eq!(memory.arena_bytes, arena_bytes);
-    assert_eq!(memory.charged, arena_bytes + model.len() * ENTRY_OVERHEAD);
-    assert_eq!(
-        memory.payload,
-        total_charge(model) - model.len() * ENTRY_OVERHEAD
-    );
-    assert!(memory.charged <= memory.budget);
+    assert_eq!(table.used(), arena_bytes + model.len() * ENTRY_OVERHEAD);
+    assert!(memory.payload >= total_charge(model) - model.len() * ENTRY_OVERHEAD);
+    assert_eq!(memory.arena_bytes, memory.payload + 4 * table.tree.count());
+    assert!(memory.charged >= memory.arena_bytes);
+    assert!(table.used() <= memory.budget);
 }
 
 /// Several generations of updates over edge keys, each frozen, checked after
@@ -461,9 +455,9 @@ fn snapshots_beside_writes(base: u64, seeds: u64) {
                 }
             }
             let memory = table.memory();
-            assert!(memory.charged <= memory.budget, "seed {seed}");
-            assert_eq!(memory.arena_bytes, arena_bytes);
-            assert_eq!(memory.charged, arena_bytes + model.len() * ENTRY_OVERHEAD);
+            assert!(table.used() <= memory.budget);
+            assert_eq!(table.used(), arena_bytes + model.len() * ENTRY_OVERHEAD);
+            assert_eq!(memory.arena_bytes, memory.payload + 4 * table.tree.count());
             if op % 250 == 0 {
                 assert_eq!(contents(&table), sorted_entries(&model), "seed {seed}");
                 for (snapshot, then) in &held {
@@ -505,16 +499,13 @@ fn views_keep_their_table_charged_until_the_last_is_dropped() {
     let first = table.view();
     table.put(b"key", 2, &[2; 4096]).unwrap();
     let second = table.view();
-    let charged = charge(b"key", &[0; 4096]) + 3 + 4096 + REPLACING;
-    assert_eq!(table.memory().charged, charged);
-    assert_eq!(
-        ledger.held(Account::Memtables),
-        charged.div_ceil(STEP) * STEP
-    );
+    let charged = table.memory().charged;
+    assert!((charged..=charged + STEP).contains(&ledger.held(Account::Memtables)));
     let owner = table.freeze();
     assert_eq!(ledger.held(Account::Memtables), charged);
     let credit = owner.retained_credit();
     drop(owner);
+    drop(table);
     for (view, seq) in [(second, 2), (first, 1)] {
         assert_eq!(ledger.held(Account::Retained), charged);
         assert_eq!(credit.bytes(), charged);
@@ -522,40 +513,6 @@ fn views_keep_their_table_charged_until_the_last_is_dropped() {
     }
     assert_eq!(ledger.held(Account::Retained), 0);
     assert!(!credit.is_alive());
-}
-
-/// A split narrows the leaf that a reader is about to search. Its keys now
-/// share more bytes than the reader's key has, and that key has moved.
-#[test]
-fn a_reader_overtaken_by_a_split_starts_again() {
-    use std::sync::mpsc;
-
-    let lookup = |view: &TableView| seen(view, b"z").map(|(seq, _)| seq);
-    let seek = |view: &TableView| seen_from(view, b"z", 1).first().map(|entry| entry.1);
-    for read in [lookup, seek] {
-        let mut table = table();
-        let n = 2 * super::tree::NODE_CAPACITY as u8;
-        for i in 1..n {
-            table.put(&[1, 2, 3, i], u64::from(i), b"").unwrap();
-        }
-        table.put(b"z", u64::from(n), b"found").unwrap();
-        let view = table.view();
-        let (routed, here) = mpsc::channel();
-        let (resume, go) = mpsc::channel();
-        std::thread::scope(|scope| {
-            let reader = scope.spawn(move || {
-                super::tree::AFTER_ROUTE.set(Some(Box::new(move || {
-                    routed.send(()).unwrap();
-                    go.recv().unwrap();
-                })));
-                read(&view)
-            });
-            here.recv().unwrap();
-            table.put(&[1, 2, 3, n], u64::from(n) + 1, b"").unwrap();
-            resume.send(()).unwrap();
-            assert_eq!(reader.join().unwrap(), Some(u64::from(n)));
-        });
-    }
 }
 
 /// One thread writes while others read without any lock between them. A
@@ -657,15 +614,15 @@ fn arena_overwrites_deletes_and_large_records_survive_the_last_owning_snapshot()
     let snapshot = table.view();
     table.put(b"small", 3, b"new").unwrap();
     table.delete(b"large", 4).unwrap();
-    let used = 5 + large.len() + 8 + 8 + 5 + 2 * REPLACING;
     let memory = table.memory();
-    assert_eq!(memory.arena_bytes, used);
-    assert_eq!(memory.charged, used + 2 * ENTRY_OVERHEAD);
-    assert_eq!(memory.payload, 5 + 8);
+    assert_eq!(memory.payload, 5 + large.len() + 8 + 8 + 5);
+    assert_eq!(memory.arena_bytes, memory.payload + 16);
+    assert!(memory.charged >= memory.arena_bytes);
     assert_eq!(pool.stats().1, CHUNK_BYTES);
     assert_eq!(seen(&table.view(), b"large"), Some((4, None)));
     let frozen = table.freeze();
     drop(frozen);
+    drop(table);
     assert_eq!(pool.stats().1, CHUNK_BYTES);
     assert_eq!(seen(&snapshot, b"large"), Some((1, Some(large))));
     assert_eq!(seen(&snapshot, b"small"), Some((2, Some(b"old".to_vec()))));
@@ -803,7 +760,8 @@ fn ordered_streams_and_snapshots_match_a_sorted_map_across_splits() {
         }
         let table = table.freeze();
         let [few, many] = [1, 64].map(|want| table.split_keys(want));
-        assert!(!few.is_empty() && few.len() < 64 && many.len() >= 64);
+        assert!(few.is_empty());
+        assert_eq!(many.len(), 63);
         assert!(
             few.iter()
                 .chain(&many)

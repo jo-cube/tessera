@@ -68,7 +68,7 @@ these ignored tests. They run on demand, outside the correctness campaigns.
 ## Repeat gate and CI tiers
 
 For concurrency changes, repeat affected tests 20 times alone and under CPU
-load: `scripts/validate.sh repeat 20 write_queue:: waves::tests::quiet_ waves::tests::low_rate_trickle --load` (omit
+load: `scripts/validate.sh repeat 20 memtable::shared:: waves::tests::quiet_ waves::tests::low_rate_trickle --load` (omit
 `--load` for the solo run). Filters are OR-combined substrings of library test
 names; each iteration spawns a fresh process with 2 test threads and stops on
 the first failure. `--load` schedules CPU ballast
@@ -83,8 +83,8 @@ driver on Linux and the synthetic driver on macOS arm64, both without
 RocksDB. Release verification uses the same jobs at the resolved commit.
 
 Monday's `stress` workflow seeds `long` with the run number. It repeats
-the write queue, wide batches, quiet and trickle flushes, bounded concurrency
-model and partition tests 20 times alone and 20 times with `--load`.
+the shared table, batches, quiet and trickle flushes, bounded concurrency
+model and table tests 20 times alone and 20 times with `--load`.
 
 ## Container validation
 
@@ -105,7 +105,7 @@ scripts/validate.sh quick        # cached fmt, Clippy and default tests
 scripts/validate.sh              # clean check (also scripts/validate.sh check)
 scripts/validate.sh full         # check, package, release build and limits
 scripts/validate.sh msrv         # `just msrv`
-scripts/validate.sh repeat 20 write_queue:: waves::tests::quiet_ waves::tests::low_rate_trickle --load
+scripts/validate.sh repeat 20 memtable::shared:: waves::tests::quiet_ waves::tests::low_rate_trickle --load
 scripts/validate.sh coverage DIR # line coverage of the default tests
 scripts/validate.sh exec 60 CMD  # run any command under the same limits
 ```
@@ -147,7 +147,7 @@ Start at the suite for the layer you changed.
 | Packed runs | `src/run/tests/model.rs` |
 | Catalog and waiting files | `src/engine/catalog/tests/pictures.rs` |
 | Planner | `src/engine/planner/tests.rs` |
-| Write queue | `src/engine/write_queue/tests.rs` |
+| Shared table | `src/memtable/shared/tests.rs`, `src/engine/table_tests.rs` |
 | Memory limit | `tests/memory.rs` |
 | Damaged checkpoints | `src/engine/checkpoint/robustness.rs` |
 | A whole store, with crashes and panics | `tests/model.rs` |

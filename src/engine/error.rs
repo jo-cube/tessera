@@ -39,7 +39,7 @@ pub enum ErrorKind {
     Corruption,
     /// The engine was closed.
     Stopped,
-    /// A worker failed, a write-queue applier panicked, or a write or
+    /// A worker failed, or a write or
     /// checkpoint was refused because an earlier panic stopped background
     /// work.
     Background,
@@ -228,7 +228,7 @@ impl From<UpdateError> for Error {
             UpdateError::MemoryLimit { .. } => ErrorKind::MemoryLimit,
             UpdateError::KeyspaceDropped => ErrorKind::KeyspaceDropped,
             UpdateError::Stopped => ErrorKind::Stopped,
-            UpdateError::Worker | UpdateError::ApplierPanicked => ErrorKind::Background,
+            UpdateError::Worker => ErrorKind::Background,
         };
         Self::new(kind, error.to_string())
     }

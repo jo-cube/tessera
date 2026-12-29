@@ -46,10 +46,7 @@ fn recovery_reads_files_in_parallel_and_reports_them_in_order() {
 #[test]
 fn a_complete_stripe_cannot_hide_the_beginning_of_its_file() {
     let dir = Scratch::new("missing-stripe-key");
-    let options = Options {
-        partitions: Some(1),
-        ..Options::default()
-    };
+    let options = Options::default();
     let e = Engine::in_memory(options).unwrap();
     for key in [b"a", b"b", b"c"] {
         e.ks().put(key, b"value").unwrap();

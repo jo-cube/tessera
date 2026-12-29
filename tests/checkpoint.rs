@@ -214,7 +214,6 @@ fn bottom_runs_have_no_filters_before_and_after_a_recovery() {
 fn a_run_spanning_many_chunks_recovers_whole() {
     let options = Options {
         compression: Compression::Uncompressed,
-        partitions: Some(1),
         ..Options::default()
     };
     let scratch = Scratch::new("many-chunks");

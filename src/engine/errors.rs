@@ -70,8 +70,6 @@ pub(crate) enum UpdateError {
     KeyspaceDropped,
     /// The engine closed while the write waited to execute.
     Stopped,
-    /// The write-queue applier panicked before completing this request.
-    ApplierPanicked,
     /// The worker reported a stale publication or panicked again.
     Worker,
     /// Background work failed during writer admission.
@@ -91,7 +89,6 @@ impl fmt::Display for UpdateError {
             Self::KeyspaceDropped => f.write_str("the keyspace was dropped"),
             Self::Stopped => f.write_str("the engine was closed"),
             Self::Worker => f.write_str("a background worker failed"),
-            Self::ApplierPanicked => f.write_str("a write-queue applier panicked"),
             Self::Compaction(error) => write!(f, "catalog maintenance failed: {error}"),
         }
     }

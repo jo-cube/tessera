@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Barrier, mpsc};
 use std::time::{Duration, Instant};
 use tessera::diagnostics::{self, EngineDiagnostics, ReaderDiagnostics};
-use tessera::{Engine, Options, PartitionKey};
+use tessera::{Engine, Options};
 
 const GET_SAMPLE_CAP: usize = 100_000;
 const SCAN_SAMPLE_CAP: usize = 20_000;
@@ -398,16 +398,7 @@ pub fn run() {
                 .get()
         });
     metric("pace_mb_s", pace.unwrap_or(0));
-    let rule = match args[6].as_str() {
-        "whole" => PartitionKey::WholeKey,
-        r if r.starts_with("prefix:") => PartitionKey::Prefix(r[7..].parse().unwrap()),
-        r if r.starts_with("until:") => PartitionKey::Segments {
-            delim: r[6..].parse().unwrap(),
-            count: 1,
-        },
-        _ => panic!("unknown partition rule"),
-    };
-    let specs = &args[7..];
+    let specs = &args[6..];
     let prepare_cpu = cpu_seconds();
     let (queues, oracle) = load(&data, specs.len(), threads, scale, check);
     metric("prepare_cpu_s", cpu_seconds() - prepare_cpu);
@@ -423,7 +414,6 @@ pub fn run() {
     let base_cpu = cpu_seconds();
     let mut options = Options::default();
     options.memory_limit = (limit > 0).then_some(limit);
-    options.partition_key = rule;
     if let Ok(bytes) = std::env::var("TESSERA_BENCH_REPLAY_BLOCK_BYTES") {
         options.block_size = bytes.parse().expect("integer block target");
     }
@@ -587,7 +577,6 @@ pub fn run() {
             ),
             ("flush_wait_ns", after.flush_wait_ns - before.flush_wait_ns),
             ("read_locks", after.read_locks - before.read_locks),
-            ("write_locks", after.write_locks - before.write_locks),
             (
                 "read_lock_wait_ns",
                 after.read_lock_wait_ns - before.read_lock_wait_ns,

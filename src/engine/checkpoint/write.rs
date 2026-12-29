@@ -69,17 +69,11 @@ struct ImageKeyspace {
     runs: catalog::Runs,
 }
 
-/// A table of a checkpoint image and the last sequence number in it.
-struct ImageTable {
-    table: TableView,
-    last: Option<u64>,
-}
-
-/// One unflushed cohort of a checkpoint image: its frozen tables, or
-/// views of the active tables.
+/// A frozen or active table at the checkpoint ceiling.
 struct ImageCohort {
     id: u128,
-    tables: Vec<ImageTable>,
+    table: TableView,
+    last: Option<u64>,
 }
 
 struct Image {
@@ -109,9 +103,9 @@ impl Core {
     /// section that writers, flush publication and ingestion cannot enter.
     /// Refused once a panic has left the schedule half changed.
     fn checkpoint_image(&self) -> Result<Image> {
-        let parts = self.write_all_partitions();
+        let parts = self.lock_writers();
         let shared = self.read_shared();
-        // Freezing needs every partition lock and publication needs the
+        // Freezing needs every writer stripe and publication needs the
         // shared write lock, so the visible cohorts, the active tables and
         // the runs are one cut.
         let mut cohorts: Vec<ImageCohort> = self
@@ -120,26 +114,18 @@ impl Core {
             .iter()
             .map(|cohort| ImageCohort {
                 id: cohort.id,
-                tables: (cohort.tables())
-                    .map(|table| ImageTable {
-                        table: table.view(),
-                        last: table.last_seq(),
-                    })
-                    .collect(),
+
+                table: cohort.table.view(),
+                last: cohort.table.last_seq(),
             })
             .collect();
-        let active: Vec<_> = parts
-            .iter()
-            .filter(|part| !part.active.is_empty())
-            .map(|part| ImageTable {
-                table: part.active.view(),
-                last: part.active.last_seq(),
-            })
-            .collect();
+        let active = &parts[0].active;
         if !active.is_empty() {
             cohorts.push(ImageCohort {
                 id: self.cohorts.active_id(),
-                tables: active,
+
+                table: active.view(),
+                last: active.last_seq(),
             });
         }
         let waves = self.waves.checkpoint().ok_or_else(|| {
@@ -437,7 +423,7 @@ impl<'a> Commit<'a> {
                 self.manifest.tables.push(entry.clone());
             }
             // A frozen cohort's files may already hold all its records.
-            if (cohort.tables.iter()).all(|table| table.last.is_none_or(|last| last <= from)) {
+            if cohort.last.is_none_or(|last| last <= from) {
                 continue;
             }
             let listed = |record: &Record<'_>| {
@@ -445,19 +431,18 @@ impl<'a> Commit<'a> {
                     && KeyPrefix::split(record.key).is_some_and(|(id, _)| live.contains(&id))
             };
             let start = Key::plain(&[]);
-            let written_since = cohort.tables.iter().any(|image| {
-                let found = image.table.find_from(start, |r| listed(&r).then_some(()));
-                found.is_some()
-            });
-            if !written_since {
+            if cohort
+                .table
+                .find_from(start, |r| listed(&r).then_some(()))
+                .is_none()
+            {
                 continue;
             }
             let records = |write: &mut dyn FnMut(Record<'_>) -> io::Result<()>| {
-                let failed = cohort.tables.iter().find_map(|image| {
-                    (image.table)
-                        .find_from(start, |r| if listed(&r) { write(r).err() } else { None })
-                });
-                failed.map_or(Ok(()), Err)
+                cohort
+                    .table
+                    .find_from(start, |r| if listed(&r) { write(r).err() } else { None })
+                    .map_or(Ok(()), Err)
             };
             let id = new_run_id();
             let path = FileId::Data(id).path(self.dir);

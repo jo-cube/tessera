@@ -612,7 +612,7 @@ fn reads_take_neither_the_scheduler_lock_nor_the_state_lock() {
         if table {
             ks.put(b"table", b"2").unwrap();
         }
-        let partitions = e.core.write_all_partitions();
+        let writers = e.core.lock_writers();
         let shared = e.core.write_shared();
         let scheduler = e.core.waves.as_ref().state.lock().unwrap();
         let (done, read) = std::sync::mpsc::channel();
@@ -636,7 +636,7 @@ fn reads_take_neither_the_scheduler_lock_nor_the_state_lock() {
             let seen = read.recv_timeout(crate::test_support::HANG_GUARD);
             drop(scheduler);
             drop(shared);
-            drop(partitions);
+            drop(writers);
             assert_eq!(seen, Ok((true, 1 + usize::from(table))));
         });
     }
@@ -1114,24 +1114,17 @@ fn check_quiet_fold(memory_limit: Option<usize>) {
 
 #[test]
 fn quiet_active_tail_flushes_and_settles_after_silence() {
-    for partitions in [None, Some(8)] {
+    {
         let options = Options {
             memtable_size: 32 << 10,
             background_threads: 2,
-            partition_key: if partitions.is_some() {
-                PartitionKey::WholeKey
-            } else {
-                PartitionKey::Prefix(0)
-            },
-            partitions,
             ..Options::default()
         };
         let mut core = Core::new(&options);
         core.waves.as_mut().tail_period = Duration::from_millis(25);
         let e = Engine::start(core, &options, None, None).unwrap();
         let ks = e.keyspace("quiet").unwrap();
-        // Cross 1/8 of the 32 KiB budget with single-key puts across all
-        // partitions without filling the table.
+        // Cross 1/8 of the 32 KiB budget with single-key puts without filling the table.
         for i in 0..80u32 {
             ks.put(&i.to_be_bytes(), &[b'q'; 100]).unwrap();
         }
@@ -1474,7 +1467,6 @@ fn limited_engine(limit: usize) -> Engine {
     let options = Options {
         memory_limit: Some(limit),
         compression: Compression::Uncompressed,
-        partitions: Some(2),
         background_threads: 2,
         ..Options::default()
     };

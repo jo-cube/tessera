@@ -1,7 +1,7 @@
 # Guide
 
 - [Make consistent reads and writes](#operations-and-consistency), including
-  [scans](#keyspaces-and-partitioning) and [sharing handles](#threads-and-handles).
+  [scans](#keyspaces-and-scans) and [sharing handles](#threads-and-handles).
 - [Size the store](performance.md#sizing-a-store), choose [options](options.md)
   and [caches](#caches), or diagnose [a refused write](#memory-and-admission).
 - [Save and recover state](#durability-checkpoints-and-recovery), [upgrade an
@@ -27,12 +27,10 @@ checkpoints after all writers finish. To checkpoint during updates, see
 [stream offsets](#stream-processing-state-with-exact-resume).
 
 ```rust
-use tessera::{Engine, KeyspaceOptions, Options, PartitionKey, PrefixFilter, WriteBatch};
+use tessera::{Engine, KeyspaceOptions, Options, PrefixFilter, WriteBatch};
 
 fn main() -> tessera::Result<()> {
-    let mut opts = Options::default();
-    opts.partition_key = PartitionKey::Segments { delim: b'/', count: 1 };
-    let engine = Engine::in_memory(opts)?;
+    let engine = Engine::in_memory(Options::default())?;
     let rows = engine.keyspace("rows")?;
     let index = engine.keyspace_with(
         "by_customer",
@@ -110,17 +108,16 @@ Sum the [record charges](#limits) for the batch. At or above
 runs. Ordering across keyspaces uses internal ID prefixes, so sorting by
 name is insufficient. Above `memtable_size` even an unsorted batch goes
 directly to runs. Each record still has to fit. The engine builds outside
-partition locks, but publication can [wait for earlier work](#waits).
+writer stripes, but publication can [wait for earlier work](#waits).
 Allow space for the new files alongside their inputs.
 
 ### Retrying independent operations
 
 Use `write_each` only when a checkpoint may include a subset of the
-operations. A single-partition batch or one charged at least
-`memtable_size / 2` (rounded down) takes the atomic path, even when unsorted. Smaller batches spanning
-partitions can stop partway through. Keep the original events in batch
-order. A failure can leave a **non-contiguous** set of zero-based positions
-to retry. Retry only if intervening updates cannot be overwritten incorrectly.
+operations. The engine groups them in order up to the
+[rotation target](options.md#memtable_size), with a larger individual
+record in its own group. If admission fails, the zero-based retry
+positions start with the first failed group. Retry only if intervening updates cannot be overwritten incorrectly.
 
 ```rust
 use tessera::{Engine, ErrorKind, Options, WriteBatch, MAX_KEY_LEN};
@@ -156,8 +153,7 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
 - **Independent writes.** `Engine::write_each` checks all keys, values,
   records and keyspaces before writing. It can apply the batch in atomic
   parts, preserving order on each key. Other writes can run between parts.
-  Reads, snapshots and checkpoints can see a later operation without an
-  earlier one on another key. Success covers every operation. On the first
+  Reads, snapshots and checkpoints can see a prefix of the batch. Success covers every operation. On the first
   failure it stops and `Error::unapplied_indices` lists all unapplied positions.
 - **Latest reads.** `Keyspace::get` returns an owned copy. Each `Reader::get`
   or `Reader::multi_get` sees one consistent state. Separate calls may see
@@ -174,7 +170,7 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
   the first step, since that is where setup errors appear. The reader can
   retain the pins until its next call or drop. Reuse it for short scans.
 
-### Keyspaces and partitioning
+### Keyspaces and scans
 
 Use `keyspace(name)` to create or open, `existing_keyspace(name)` to
 look up without creating and `keyspaces()` to list live names in byte
@@ -191,14 +187,9 @@ current [keyspace options](options.md#keyspace-options) through any handle.
 If you need the settings and records to match, pause changes to the
 keyspace while taking the snapshot and reading its options.
 
-Two independent choices affect a short scan.
-
-1. [Partition routing](options.md#partition_key) selects the memtables.
-   For `<item>/<location>/<date>`, routing by one slash-delimited segment
-   keeps an item's keys together across keyspaces. This can concentrate
-   writes to a busy item on one partition.
-2. A [prefix filter](options.md#keyspaceoptionsprefix_filter) can rule out
-   files. For queries on `42/7/` use `Segments { delim: b'/', count: 2 }`.
+Recent keys share one ordered table. For flushed keys, a
+[prefix filter](options.md#keyspaceoptionsprefix_filter) can rule out
+files. For queries on `42/7/` use `Segments { delim: b'/', count: 2 }`.
    For queries on both `42/` and `42/7/` try `SegmentsUpTo` with the same
    settings. The trailing slash matters. `42/7` completes only one segment.
    A bounded range uses the common prefix of its two bounds.
@@ -285,7 +276,7 @@ on your workload.
 
 ### Waits
 
-Writers can wait for a partition, a batch leader, room in the queue of
+Writers can wait for a writer stripe, room in the queue of
 frozen tables, an overlapping bulk write or memory relief. A bulk write
 may have to drain earlier frozen tables, overlapping active keys and
 pending extensions of packed files. Readers can use the published inputs

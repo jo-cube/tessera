@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use tessera::{Engine, Keyspace, Options, PartitionKey, WriteBatch};
+use tessera::{Engine, Keyspace, Options, WriteBatch};
 
 const PARTITIONS: u32 = 4;
 const LOG_LEN: u64 = 2_173;
@@ -186,11 +186,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir(&dir)?;
     // A poll can span several partitions and windows. Each slice uses
     // the same stream prefix (such as `p0/`) for state, counters and offset.
-    let mut options = Options::default();
-    options.partition_key = PartitionKey::Segments {
-        delim: b'/',
-        count: 1,
-    };
+    let options = Options::default();
 
     // Poll up to a checkpoint barrier, then lose a large poll and two uncheckpointed closes.
     let engine = Engine::open(&dir, options)?;

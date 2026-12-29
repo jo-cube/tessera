@@ -12,8 +12,8 @@ use std::thread;
 use super::{BackgroundError, Compression};
 use crate::engine::checkpoint::tests::paused_when_pinned;
 use crate::engine::{
-    Engine, Error, ErrorKind, Keyspace, KeyspaceOptions, Options, PartitionKey, PrefixFilter,
-    Reader, Snapshot, WriteBatch,
+    Engine, Error, ErrorKind, Keyspace, KeyspaceOptions, Options, PrefixFilter, Reader, Snapshot,
+    WriteBatch,
 };
 use crate::memtable::ENTRY_OVERHEAD;
 use crate::test_support::{HANG_GUARD, Rng, Scratch, campaign_seed, edge_keys, near, wait_until};
@@ -60,21 +60,7 @@ fn pick<T: Copy>(rng: &mut Rng, among: &[T]) -> T {
     among[rng.below(among.len())]
 }
 
-/// Up to the second slash, for a rule that no other option expresses.
-fn two_segments(key: &[u8]) -> Option<usize> {
-    let mut slashes = key.iter().enumerate().filter(|&(_, &byte)| byte == b'/');
-    slashes.nth(1).map(|(at, _)| at)
-}
-
 fn draw_options(rng: &mut Rng) -> Options {
-    let slash = |count| PartitionKey::Segments { delim: b'/', count };
-    let keys = [
-        PartitionKey::WholeKey,
-        PartitionKey::Prefix(4),
-        slash(1),
-        slash(2),
-        PartitionKey::Custom(two_segments),
-    ];
     Options {
         memory_limit: pick(rng, &[None, None, Some(64 << 20)]),
         memtable_size: pick(rng, &[1_500, 8 << 10, 32 << 10, 256 << 10]),
@@ -90,8 +76,7 @@ fn draw_options(rng: &mut Rng) -> Options {
         block_size: pick(rng, &[1, 128, 1 << 10, 4 << 10]),
         record_cache_size: pick(rng, &[0, 4 << 10, 64 << 10]),
         block_cache_size: pick(rng, &[0, 64 << 10, 256 << 10]),
-        partition_key: pick(rng, &keys),
-        partitions: Some(pick(rng, &[1, 2, 4, 8])),
+
         target_run_len: pick(rng, &[512, 8 << 10, 1 << 20]),
         bulk_ingest_min: pick(rng, &[None, Some(512)]),
         ..Options::default()

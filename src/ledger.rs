@@ -1,15 +1,11 @@
 //! The ledger tracks memory by account. Dropping a [`Charge`] releases its
 //! bytes. Sampling the totals during a transfer may count both sides.
-//! The allowance for queued copies is separate from these totals.
 //!
-//! Pool slack uses partitioned counters. Memtable credit follows a table
+//! Pool slack uses striped counters. Memtable credit follows a table
 //! through rotation until its last owner drops it.
 
 use std::fmt;
-use std::sync::atomic::{
-    AtomicUsize,
-    Ordering::{Relaxed, SeqCst},
-};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
 #[cfg(test)]
 thread_local! { static THREAD_WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -48,23 +44,11 @@ impl Account {
 #[derive(Default, Debug)]
 struct Held(AtomicUsize);
 
-/// Input lent to a queue. A helper can hold a copy past the caller's return.
-/// This counter publishes no data. The queues synchronize the copies.
-pub(crate) struct QueueCopy(Option<(Arc<Ledger>, usize)>);
-
-impl Drop for QueueCopy {
-    fn drop(&mut self) {
-        if let Some((ledger, bytes)) = &self.0 {
-            ledger.queued.0.fetch_sub(*bytes, Relaxed);
-        }
-    }
-}
-
 /// Charged bytes per account and writer admission thresholds.
 #[derive(Default, Debug)]
 pub(crate) struct Ledger {
     held: [Held; Account::COUNT],
-    queued: Held,
+
     /// Shares counters, not the pool itself, so chunks can outlive the pool
     /// without a cycle or losing their final-drop accounting.
     pool_slots: OnceLock<Arc<[crate::chunk::UsageSlot]>>,
@@ -98,25 +82,6 @@ impl Ledger {
 
     pub(crate) fn track_pool(&self, slots: Arc<[crate::chunk::UsageSlot]>) {
         self.pool_slots.set(slots).expect("one pool per ledger");
-    }
-
-    /// Bound the input copied for all waiting callers together. A caller
-    /// that cannot copy still writes directly from its own buffers.
-    pub(crate) fn reserve_copy(
-        self: &Arc<Self>,
-        limit: Option<usize>,
-        bytes: usize,
-    ) -> Option<QueueCopy> {
-        let Some(limit) = limit else {
-            return Some(QueueCopy(None));
-        };
-        self.queued
-            .0
-            .fetch_update(Relaxed, Relaxed, |n| {
-                n.checked_add(bytes).filter(|&total| total <= limit / 64)
-            })
-            .ok()?;
-        Some(QueueCopy(Some((Arc::clone(self), bytes))))
     }
 
     // The PoolSlack cell holds an upper bound, the entire checked-out
@@ -235,7 +200,7 @@ impl Ledger {
     }
 
     /// If counting checked-out chunks in full still leaves room, skip
-    /// reading every partition's append counter. Only a result at or
+    /// reading every stripe's append counter. Only a result at or
     /// above the ceiling needs the exact slack.
     pub(crate) fn admission_used(&self, ceiling: usize) -> usize {
         let mut totals = self.sample(|held| held.0.load(SeqCst));

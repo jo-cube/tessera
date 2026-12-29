@@ -20,18 +20,11 @@ static ENGINE_IDS: AtomicU64 = AtomicU64::new(1);
 
 /// Number of cache-line-isolated open-state stripes so concurrent operations do
 /// not bounce a single `RwLock<bool>` cache line across CPU clusters.
-pub(super) const OPEN_STRIPES: usize = 16;
-
-static NEXT_OPEN_STRIPE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-thread_local! {
-    static THREAD_OPEN_STRIPE: usize =
-        NEXT_OPEN_STRIPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % OPEN_STRIPES;
-}
+pub(super) const OPEN_STRIPES: usize = STRIPES;
 
 /// The calling thread's stripe, fixed for its lifetime.
 pub(super) fn open_stripe() -> usize {
-    THREAD_OPEN_STRIPE.with(|&stripe| stripe)
+    STRIPE.with(|&stripe| stripe)
 }
 
 /// 128-byte aligned to avoid false sharing on both 64-byte and 128-byte cache
@@ -50,7 +43,7 @@ pub(super) struct Shared {
     lock: Mutex<Option<DirectoryLock>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     /// Writes, keyspace operations and checkpoints hold one stripe until
-    /// they finish, including time spent outside the partition locks.
+    /// they finish, including time spent outside the writer stripes.
     /// Close takes them all exclusively before draining latest readers.
     open: Box<[OpenStripe; OPEN_STRIPES]>,
     /// Latest readers check this under their own gates. Close sets it
@@ -106,13 +99,6 @@ impl Shared {
     /// Reports whether [`Engine::close`] has already committed the closed state.
     pub(super) fn is_closed(&self) -> bool {
         self.closed.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Route before admission: a custom rule can wait for close, which
-    /// needs every stripe. Enter afterwards to observe a racing close.
-    pub(super) fn enter_key(&self, key: &[u8]) -> Result<(usize, RwLockReadGuard<'_, bool>)> {
-        let partition = self.core.partition_of(key);
-        Ok((partition, self.enter()?))
     }
 
     /// Admits an operation while the engine is open, until the guard drops.
@@ -417,7 +403,7 @@ impl Engine {
     /// win. An empty batch changes nothing.
     ///
     /// A large batch of strictly ascending keys, or any batch charged over
-    /// [`Options::memtable_size`], is built into runs outside partition locks,
+    /// [`Options::memtable_size`], is built into runs outside writer stripes,
     /// though publication can wait for earlier writes and block overlapping keys.
     ///
     /// # Errors
@@ -428,7 +414,7 @@ impl Engine {
     /// [`ErrorKind::UnknownKeyspace`] for a keyspace of the batch;
     /// [`ErrorKind::Corruption`] if a worker reports damaged runs during
     /// admission. [`ErrorKind::Background`] indicates a worker failure such
-    /// as a repeated panic, or a panic in the writer applying this group.
+    /// as a repeated panic or a panic during publication.
     /// Returns [`ErrorKind::Stopped`] after [`Engine::close`].
     ///
     /// # Panics
@@ -440,15 +426,12 @@ impl Engine {
         Ok(())
     }
 
-    /// Applies independent operations in parts. Each part is atomic.
-    /// Operations on one key apply in batch order. Other writes may run
-    /// between parts. A read, [`Snapshot`] or checkpoint can see a later
-    /// operation without an earlier one on another key. Use [`Engine::write`]
-    /// when operations must become visible together.
+    /// Applies independent operations in order, in groups that fit the
+    /// active table. Readers and other writers can observe each group.
+    /// Use [`Engine::write`] when operations must become visible together.
     ///
     /// Success means all operations applied. An empty batch changes nothing.
-    /// On failure the applied operations need not form a prefix. Retrying
-    /// the whole batch could overwrite intervening writes.
+    /// On failure retrying the whole batch could overwrite intervening writes.
     ///
     /// # Errors
     /// As [`Engine::write`]. The call stops at the first part that fails;
@@ -477,15 +460,12 @@ impl Engine {
     /// ```
     pub fn write_each(&self, batch: &WriteBatch) -> Result<()> {
         let all = |error: Error| error.with_unapplied((0..batch.len()).collect());
-        if batch.multi_partition {
-            let _open = self.shared.enter().map_err(all)?;
-            batch.check_engine(self.shared.id).map_err(all)?;
-            if let Some(result) = self.core.write_each(batch) {
-                return result
-                    .map_err(|(error, unapplied)| Error::from(error).with_unapplied(unapplied));
-            }
-        }
-        self.write(batch).map_err(all)
+        let _open = self.shared.enter().map_err(all)?;
+        batch.check_engine(self.shared.id).map_err(all)?;
+        let mut done = 0;
+        self.core
+            .write_each(batch, &mut done)
+            .map_err(|error| Error::from(error).with_unapplied((done..batch.len()).collect()))
     }
 
     /// A reader of the latest state: each call sees the state of its moment.
@@ -761,11 +741,6 @@ impl Keyspace {
         self.id
     }
 
-    /// The engine's partition rule.
-    pub(super) fn partition_key(&self) -> PartitionKey {
-        self.shared.core.partition_key
-    }
-
     /// The keyspace's current prefix filter rule.
     pub(super) fn prefix_filter(&self) -> PrefixFilter {
         PrefixFilter::from_tag(
@@ -773,14 +748,6 @@ impl Keyspace {
                 .load(std::sync::atomic::Ordering::Acquire),
         )
         .expect("valid keyspace prefix filter tag")
-    }
-
-    pub(super) fn partition_of(&self, key: &[u8]) -> usize {
-        self.shared.core.partition_of(key)
-    }
-
-    pub(super) fn scan_partition(&self, prefix: Option<&[u8]>) -> Option<usize> {
-        self.shared.core.scan_partition(prefix)
     }
 
     pub(super) fn engine_id(&self) -> u64 {
@@ -830,10 +797,10 @@ impl Keyspace {
     }
 
     fn update(&self, key: &[u8], value: Value<'_>) -> Result<()> {
-        let (partition, _open) = self.shared.enter_key(key)?;
+        let _open = self.shared.enter()?;
         self.shared
             .core
-            .update(partition, self.id, &self.live, key, value)
+            .update(self.id, &self.live, key, value)
             .map_err(|error| self.named(error))?;
         Ok(())
     }
@@ -942,7 +909,6 @@ const _: () = {
     const fn bounds<T: Send + Sync>() {}
     bounds::<Engine>();
     bounds::<Keyspace>();
-    bounds::<PartitionKey>();
     bounds::<WriteBatch>();
     bounds::<Stats>();
 };

@@ -8,7 +8,7 @@
 //!
 //! One worked example names each rule:
 //! - concurrent writers stay within the writer ceiling by a credit step per
-//!   partition: `resources::admitted_charge_respects_ceiling_reserve_and_credit_step_bound`;
+//!   stripe: `resources::admitted_charge_respects_ceiling_reserve_and_credit_step_bound`;
 //! - below the ceiling writers never wait: `resources::writer_below_ceiling_never_waits_on_memory`;
 //! - at the ceiling a writer waits for publication cleanup and can recover
 //!   unused credit without flushing a small table. See
@@ -78,15 +78,15 @@ impl Generator {
 }
 
 /// The documented bound, computed from the terms of "Memory and admission":
-/// `L` plus, per partition, one credit step or one larger record, and one
-/// 1 MiB chunk per partition and per build when the free reserve is empty.
+/// `L` plus, per stripe, one credit step or one larger record, and one
+/// 1 MiB chunk per stripe and per build when the free reserve is empty.
 /// Build charge above the background share `B` is checked apart, against
 /// the build terms.
 struct Bound {
     limit: usize,
     background_share: usize,
     writer_ceiling: usize,
-    partitions: usize,
+    stripes: usize,
     builders: usize,
     memtable_size: usize,
     raw_cap: usize,
@@ -100,7 +100,7 @@ impl Bound {
             limit: options.memory_limit.unwrap(),
             background_share: ledger.workspace_bound(),
             writer_ceiling,
-            partitions: engine.core.partitions.len(),
+            stripes: engine.core.writers.len(),
             builders: options.background_threads,
             memtable_size: options.memtable_size,
             raw_cap: crate::run::raw_block_cap(options.block_size),
@@ -112,8 +112,8 @@ impl Bound {
     /// written so far.
     fn within_shares(&self, largest_record: usize) -> usize {
         self.limit
-            + self.partitions * STEP.max(largest_record)
-            + (self.partitions + self.builders + 1) * CHUNK_BYTES
+            + self.stripes * STEP.max(largest_record)
+            + (self.stripes + self.builders + 1) * CHUNK_BYTES
     }
 
     /// Build charge above `B`: a flush's output up to its cohort, a
@@ -162,7 +162,6 @@ fn options(limit: usize) -> Options {
         background_threads: 2,
         record_cache_size: 256 << 10,
         block_cache_size: 256 << 10,
-        partitions: Some(2),
         target_run_len: 512 << 10,
         bulk_ingest_min: Some(48 << 10),
         ..Options::default()
@@ -688,11 +687,10 @@ fn memory_model_keeps_the_bound_after_every_step() {
 #[ignore = "long memory model campaign"]
 fn long_memory_model_seeds_3_through_8() {
     let models = (3..9).map(|seed| {
-        // Alternate between pressure and several partitions. The smaller
+        // Alternate between two levels of pressure. The smaller
         // arena pages can keep all six seeds below the larger limit.
         let tight = seed % 2 == 0;
         let options = Options {
-            partitions: Some(4),
             background_threads: 3,
             ..options(if tight { 8 << 20 } else { 24 << 20 })
         };
@@ -707,24 +705,28 @@ fn long_memory_model_seeds_3_through_8() {
 fn a_small_tail_returns_unused_credit_before_refusal() {
     let engine = Engine::in_memory(Options {
         memory_limit: Some(32 << 20),
-        partitions: Some(1),
         ..Options::default()
     })
     .unwrap();
     let ks = engine.keyspace("rows").unwrap();
     let ledger = engine.core.chunks.ledger();
     let ceiling = ledger.writer_limits().0;
-    assert_eq!(ks.put_seq(b"a", &[7; 61 << 10]), Ok(1));
-    let active = engine.engine_stats().active.charged;
-    assert!(active < STEP);
-    assert_eq!(ledger.held(Account::Memtables), STEP);
+    assert_eq!(ks.put_seq(b"first", b""), Ok(1));
+    assert_eq!(ks.put_seq(b"a", &[7; 61 << 10]), Ok(2));
+    let start = engine.engine_stats().active;
+    let active = start.charged;
+    assert!(start.arena_bytes < STEP);
+    assert_eq!(
+        ledger.held(Account::Memtables),
+        active - start.arena_bytes + STEP
+    );
     let _held = ledger.charge(Account::Retained, ceiling + 1 - ledger.used());
 
-    assert_eq!(ks.put_seq(b"b", &[8; 4096]), Ok(2));
+    assert_eq!(ks.put_seq(b"b", &[8; 4096]), Ok(3));
     let stats = engine.engine_stats();
     assert_eq!(stats.flushes, 0);
-    assert!(stats.active.charged > STEP);
-    assert!((stats.active.charged..=active + STEP).contains(&stats.memtable_bytes));
+    assert!(stats.active.arena_bytes > STEP);
+    assert!((stats.active.charged..stats.active.charged + STEP).contains(&stats.memtable_bytes));
     assert!(stats.used <= ceiling + STEP);
     assert_eq!(ks.get(b"a").unwrap(), Some(vec![7; 61 << 10]));
     assert_eq!(ks.get(b"b").unwrap(), Some(vec![8; 4096]));

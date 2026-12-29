@@ -20,11 +20,6 @@ pub fn shared_writes() -> SharedWrites {
     super::shared_writes::this_thread()
 }
 
-/// OS unparks this thread has issued while leading wide-batch groups.
-pub fn wide_leader_wakes() -> u64 {
-    super::batch::wide::leader_wakes_this_thread()
-}
-
 /// Engine operations for tools and tests.
 pub trait EngineDiagnostics {
     /// Detailed statistics, totalled over keyspaces.
@@ -409,26 +404,6 @@ pub struct Maintenance {
     pub merge_thread_busy_ns: u64,
     /// Writer nanoseconds waiting on memory-limit admission or reclamation.
     pub memory_wait_ns: u64,
-    /// Reader acquisitions that entered the writer-priority gate.
-    pub gate_waits: u64,
-    /// Exclusive partition-lock acquisitions.
-    pub write_locks: u64,
-    /// Nanoseconds exclusive acquisitions spent from entry until they held
-    /// the partition lock, the writer-priority gate included. Timing costs two
-    /// clock reads per acquisition in diagnostics builds.
-    pub write_lock_wait_ns: u64,
-    /// Shared partition-lock acquisitions.
-    pub read_locks: u64,
-    /// Nanoseconds shared acquisitions spent waiting for the partition lock, the
-    /// writer-priority gate included. A lock that was free at once adds
-    /// nothing and reads no clock.
-    pub read_lock_wait_ns: u64,
-    /// Write groups executed through a partition's write queue.
-    pub write_groups: u64,
-    /// Write requests applied through a partition's write queue.
-    pub grouped_writes: u64,
-    /// Combined group-size counts: sizes 1..=8, then 9..=16 and 17+.
-    pub write_group_sizes: [u64; super::write_queue::GROUP_SIZE_BUCKETS],
     /// Dictionary training attempts that compared a candidate.
     pub dictionary_trainings: u64,
     /// Of those, attempts that adopted the candidate.
@@ -451,14 +426,6 @@ pub fn maintenance(engine: &Engine) -> Maintenance {
         merge_busy_ns: p.merge_busy_ns.load(Relaxed),
         merge_thread_busy_ns: p.merge_thread_busy_ns.load(Relaxed),
         memory_wait_ns: p.memory_wait_ns.load(Relaxed),
-        gate_waits: p.gate_waits.load(Relaxed),
-        write_locks: p.write_locks.load(Relaxed),
-        write_lock_wait_ns: p.write_lock_wait_ns.load(Relaxed),
-        read_locks: p.read_locks(),
-        read_lock_wait_ns: p.read_lock_wait_ns.load(Relaxed),
-        write_groups: p.write_groups.load(Relaxed),
-        grouped_writes: p.grouped_writes.load(Relaxed),
-        write_group_sizes: std::array::from_fn(|i| p.write_group_sizes[i].load(Relaxed)),
         dictionary_trainings: p.dictionary_trainings.load(Relaxed),
         dictionary_adoptions: p.dictionary_adoptions.load(Relaxed),
         record_cache_hits: hits,
@@ -590,7 +557,6 @@ mod streaming_tests {
             (counters.filter_probes, counters.filter_false_positives),
             (0, 0)
         );
-        assert!(maintenance(&engine).write_locks >= 2_000);
     }
 }
 

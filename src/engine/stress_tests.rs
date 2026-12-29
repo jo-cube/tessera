@@ -21,7 +21,8 @@ struct Commit {
 #[derive(Default)]
 struct History {
     commits: BTreeMap<u64, Commit>,
-    complete: u64,
+    started: [usize; 3],
+    returned: [usize; 3],
 }
 
 #[derive(Default)]
@@ -37,21 +38,19 @@ impl Oracle {
         let mut history = self.history.lock().unwrap();
         assert!(history.commits.len() < bound);
         assert!(history.commits.insert(ceiling, commit).is_none());
-        loop {
-            let next = history
-                .commits
-                .range((
-                    std::ops::Bound::Excluded(history.complete),
-                    std::ops::Bound::Unbounded,
-                ))
-                .next();
-            let Some((&end, commit)) = next else {
-                break;
-            };
-            if end - commit.width != history.complete {
-                break;
-            }
-            history.complete = end;
+        let start = ceiling - history.commits[&ceiling].width;
+        if let Some((&prev, _)) = history.commits.range(..ceiling).next_back() {
+            assert!(prev <= start)
+        }
+        if let Some((&end, next)) = history
+            .commits
+            .range((
+                std::ops::Bound::Excluded(ceiling),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()
+        {
+            assert!(ceiling <= end - next.width);
         }
         self.changed.notify_all();
     }
@@ -59,7 +58,15 @@ impl Oracle {
     fn at(&self, ceiling: u64) -> Model {
         let mut history = self.history.lock().unwrap();
         let deadline = Instant::now() + HANG_GUARD;
-        while history.complete < ceiling {
+        // Losing offers leave holes. Wait for calls that could already
+        // have published at this cut to record their winning intervals.
+        let started = history.started;
+        while history
+            .returned
+            .iter()
+            .zip(started)
+            .any(|(&done, begun)| done < begun)
+        {
             let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(
                 !remaining.is_zero(),
@@ -68,7 +75,10 @@ impl Oracle {
             history = self.changed.wait_timeout(history, remaining).unwrap().0;
         }
         assert!(
-            ceiling == 0 || history.commits.contains_key(&ceiling),
+            history
+                .commits
+                .iter()
+                .all(|(&end, c)| end <= ceiling || end - c.width >= ceiling),
             "snapshot split a batch at {ceiling}"
         );
         let mut model = Model::new();
@@ -185,6 +195,7 @@ fn workload(iterations: usize, long: bool) {
                             batch.delete(&ks, key);
                         }
                     }
+                    oracle.history.lock().unwrap().started[writer] += 1;
                     let result = match kind {
                         0 => ks.put_seq(&operations[0].0, operations[0].1.as_ref().unwrap()),
                         1 => ks.delete_seq(&operations[0].0),
@@ -206,6 +217,8 @@ fn workload(iterations: usize, long: bool) {
                         }
                         Err(error) => panic!("writer {writer}, iteration {iteration}: {error}"),
                     }
+                    oracle.history.lock().unwrap().returned[writer] += 1;
+                    oracle.changed.notify_all();
                     if iteration % 8 == 0 {
                         std::thread::yield_now();
                     }
@@ -367,7 +380,7 @@ struct Hooks {
     snapshots: Mutex<Vec<Snapshot>>,
     /// One write is probed at a time, so that gate waits are its own.
     probing: Mutex<()>,
-    /// Set once a write waits at the gate: a later write in its partition
+    /// Set once a write waits at the gate: a later write in its stripe
     /// would queue behind it until the ingest publishes.
     held: std::sync::atomic::AtomicBool,
     builds: AtomicUsize,
@@ -404,7 +417,7 @@ impl Hooks {
 
     fn gate_closed(&self) -> bool {
         let core = &self.engine.core;
-        (0..core.partitions.len()).any(|p| !core.write_partition_at(p).ingest_gates.is_empty())
+        core.ingesting.load(Ordering::Acquire)
     }
 
     /// Runs the plan for `stage` once, holding no lock of its own meanwhile.
@@ -445,7 +458,7 @@ impl Hooks {
                 // Neither the flusher nor an ingest holding off rotations
                 // can wait for room it makes itself.
                 Act::Rotate => {
-                    // Test room and rotate under the same partition locks.
+                    // Test room and rotate under the same writer stripes.
                     core.freeze_if(|_| true);
                 }
                 Act::Snapshot => self.snapshots.lock().unwrap().push(engine.snapshot()),
@@ -545,7 +558,6 @@ fn plan(rng: &mut Rng, stage: Stage, batch: &[usize], tag: &str) -> Vec<Act> {
 fn ingestion(seed: u64, rounds: usize) {
     let mut rng = Rng(seed);
     let engine = Engine::in_memory(Options {
-        partitions: Some(2),
         background_threads: 2,
         ..Options::default()
     })

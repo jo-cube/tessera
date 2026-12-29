@@ -884,25 +884,10 @@ fn errors_convert_to_io_errors_of_the_closest_kind() {
     check(engine.checkpoint().unwrap_err(), io::ErrorKind::Other);
 }
 
-/// A custom rule names each key's partition key by its length: keys of one
-/// tenant share a partition and scan together, keys the rule does not fit
-/// hash whole, and a reopen under another rule reads everything.
 #[test]
-fn a_custom_partition_key_routes_each_tenant_to_one_partition() {
-    /// The tenant before the first `/` of keys that start with `t`.
-    fn tenant(key: &[u8]) -> Option<usize> {
-        if key.first() != Some(&b't') {
-            return None;
-        }
-        key.iter().position(|&byte| byte == b'/')
-    }
-    let scratch = Scratch::new("custom-partition-key");
-    let options = Options {
-        partitions: Some(4),
-        partition_key: crate::PartitionKey::Custom(tenant),
-        ..Options::default()
-    };
-    let engine = Engine::open(&scratch.0, options).unwrap();
+fn tenant_prefix_scans_survive_flush_and_reopen() {
+    let scratch = Scratch::new("tenants");
+    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     let ks = engine.keyspace("data").unwrap();
     let mut model = Model::new();
     for tenant in 0..8 {
@@ -918,32 +903,16 @@ fn a_custom_partition_key_routes_each_tenant_to_one_partition() {
     }
     for tenant in 0..8 {
         let prefix = format!("t{tenant}/");
-        let partitions: std::collections::BTreeSet<usize> = model
-            .keys()
-            .filter(|key| key.starts_with(prefix.as_bytes()))
-            .map(|key| ks.partition_of(key))
-            .collect();
-        assert_eq!(partitions.len(), 1, "{prefix}");
         let found = collect(engine.reader().prefix(&ks, prefix.as_bytes()));
         assert_eq!(found, oracle_prefix(&model, prefix.as_bytes()));
     }
-    let tenants: std::collections::BTreeSet<usize> = (0..8)
-        .map(|tenant| ks.partition_of(format!("t{tenant}/").as_bytes()))
-        .collect();
-    assert!(tenants.len() > 1, "every tenant in one partition");
     engine.flush().unwrap();
     assert_eq!(collect(engine.reader().range(&ks, ..)), model);
     engine.checkpoint().unwrap();
     engine.close().unwrap();
 
-    let engine = Engine::open(
-        &scratch.0,
-        Options {
-            partitions: Some(2),
-            ..Options::default()
-        },
-    )
-    .unwrap();
+    drop(ks);
+    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     let ks = engine.keyspace("data").unwrap();
     assert_eq!(collect(engine.reader().range(&ks, ..)), model);
     assert_eq!(

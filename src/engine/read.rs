@@ -15,9 +15,9 @@ mod tests;
 
 /// The state of all keyspaces held by a [`Snapshot`].
 pub(super) struct View {
-    /// Newest first within each partition.
+    /// Newest first across all generations.
     pub(super) tables: Vec<TableView>,
-    pub(super) part_ranges: Box<[ops::Range<usize>]>,
+
     pub(super) live_ids: Arc<[u32]>,
     pub(super) pictures: BTreeMap<u32, Arc<catalog::Picture>>,
     #[cfg(test)]
@@ -38,10 +38,6 @@ enum Visible {
 impl View {
     pub(super) fn picture(&self, id: u32) -> Option<&catalog::Picture> {
         self.pictures.get(&id).map(Arc::as_ref)
-    }
-
-    pub(super) fn tables_for(&self, partition: usize) -> &[TableView] {
-        &self.tables[self.part_ranges[partition].clone()]
     }
 
     fn visible(&self, keyspace: u32) -> Visible {
@@ -163,7 +159,7 @@ impl Core {
     fn get<'w>(
         &self,
         shared: &handle::Shared,
-        partition: usize,
+
         space: &Keyspace,
         key: &[u8],
         buffers: &'w mut Buffers,
@@ -176,9 +172,9 @@ impl Core {
             ..
         } = buffers;
         let cache = self.reader_cache(cache_slot);
-        let (_open, pins) = cache.pin(shared, space, partition..partition + 1, None)?;
+        let (_open, pins) = cache.pin(shared, space, None)?;
         let result = point_read(
-            pins.tables(Some(partition)),
+            pins.tables(),
             || pins.picture(keyspace),
             KeyPrefix::new(keyspace),
             key,
@@ -255,14 +251,14 @@ impl ReaderCache {
         &self,
         shared: &handle::Shared,
         space: &Keyspace,
-        slots: ops::Range<usize>,
+
         previous: Option<pins::Pins>,
     ) -> Result<(MutexGuard<'_, ()>, pins::Pins)> {
         let guard = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
         if shared.is_closed() {
             return Err(Error::stopped());
         }
-        let pins = pins::Pins::take(&shared.core, self, previous, space.id(), slots);
+        let pins = pins::Pins::take(&shared.core, self, previous, space.id());
         if !space.live().load(Ordering::Acquire) {
             return Err(Error::keyspace_dropped(space.name()));
         }
@@ -656,16 +652,14 @@ impl<'a> Reader<'a> {
         match self.source {
             Source::Latest(shared) => {
                 own_latest(shared, keyspace)?;
-                let partition = shared.core.partition_of(key);
-                shared
-                    .core
-                    .get(shared, partition, keyspace, key, &mut self.buffers)
+
+                shared.core.get(shared, keyspace, key, &mut self.buffers)
             }
             Source::Snapshot(snapshot) => {
                 own(snapshot.engine, keyspace)?;
                 match snapshot.view.visible(keyspace.id()) {
                     Visible::Live => Ok(point_read(
-                        snapshot.view.tables_for(keyspace.partition_of(key)),
+                        &snapshot.view.tables,
                         || snapshot.view.picture(keyspace.id()),
                         KeyPrefix::new(keyspace.id()),
                         key,
@@ -720,12 +714,7 @@ impl<'a> Reader<'a> {
                 match snapshot.view.visible(keyspace.id()) {
                     Visible::Live => {
                         let resolved = ResolvedKeys::new(keys, spare_keys);
-                        multi.lookup_view(
-                            &resolved.keys,
-                            &snapshot.view,
-                            keyspace.partition_key(),
-                            keyspace.id(),
-                        )?;
+                        multi.lookup_view(&resolved.keys, &snapshot.view, keyspace.id())?;
                     }
                     Visible::Later => multi.prepare_empty(keys.len()),
                     Visible::Dropped => return Err(Error::keyspace_dropped(keyspace.name())),
@@ -796,29 +785,23 @@ impl<'a> Reader<'a> {
             ..
         } = buffers;
         let (limit, shared) = bounds.copy_into(KeyPrefix::new(keyspace.id()), lower, upper);
-        let single_part = keyspace.scan_partition(shared);
+
         let view = match *source {
             Source::Latest(shared) => {
                 let previous = pins.take();
                 own_latest(shared, keyspace).and_then(|()| {
                     let core = &shared.core;
-                    let slots = single_part.map_or(0..core.partitions.len(), |p| p..p + 1);
+
                     let cache = core.reader_cache(dir_cache);
-                    let (_open, taken) = cache.pin(shared, keyspace, slots, previous)?;
+                    let (_open, taken) = cache.pin(shared, keyspace, previous)?;
                     let pins = pins.insert(taken);
-                    Ok(Some((
-                        pins.tables(single_part),
-                        pins.picture(keyspace.id()),
-                    )))
+                    Ok(Some((pins.tables(), pins.picture(keyspace.id()))))
                 })
             }
             Source::Snapshot(snapshot) => own(snapshot.engine, keyspace).and_then(|()| {
                 match snapshot.view.visible(keyspace.id()) {
                     Visible::Live => {
-                        let tables = match single_part {
-                            Some(p) => snapshot.view.tables_for(p),
-                            None => &snapshot.view.tables[..],
-                        };
+                        let tables = &snapshot.view.tables[..];
                         Ok(Some((tables, snapshot.view.picture(keyspace.id()))))
                     }
                     Visible::Later => Ok(None),
@@ -920,11 +903,10 @@ pub(super) fn get_latest(
     keyspace: &Keyspace,
     key: &[u8],
 ) -> Result<Option<Vec<u8>>> {
-    let partition = shared.core.partition_of(key);
     shared.core.reader_pool.with_buffers(|buffers| {
         shared
             .core
-            .get(shared, partition, keyspace, key, buffers)
+            .get(shared, keyspace, key, buffers)
             .map(|found| found.map(<[u8]>::to_vec))
     })
 }

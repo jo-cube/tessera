@@ -67,7 +67,7 @@ struct IndexedKey {
 }
 
 /// A batch's prefixed keys, sorted and unique, in the ingest's key scratch.
-/// Its gate shares them with the partitions it holds.
+/// The gate borrows the same keys for overlap checks.
 pub(super) struct BatchKeys {
     stored: Vec<u8>,
     indexed: Vec<IndexedKey>,
@@ -140,43 +140,44 @@ struct Ingested {
 /// proceed; held writers wait in [`Core::wait_for_ingest_gate_since`].
 struct IngestGate<'a> {
     core: &'a Core,
-    touched: &'a [usize],
+
     keys: &'a Arc<BatchKeys>,
     held: bool,
 }
 
 impl IngestGate<'_> {
-    fn close(&mut self, guards: &mut [PartWriteGuard<'_>]) {
-        for part in guards {
-            part.ingest_gates.push(Arc::clone(self.keys));
-        }
+    fn close(&mut self) {
+        self.core
+            .overlaps
+            .lock()
+            .expect(LOCK)
+            .push(self.keys.clone());
+        self.core.ingesting.store(true, Ordering::Release);
         self.held = true;
     }
-
-    /// Opens the gate under the caller's locks of the touched partitions.
-    /// Returns whether writers may be waiting, to wake once they are released.
-    fn open(&mut self, guards: &mut [PartWriteGuard<'_>]) -> bool {
+    fn open(&mut self) -> bool {
         if !self.held {
             return false;
         }
-        for part in guards {
-            part.ingest_gates
-                .retain(|keys| !Arc::ptr_eq(keys, self.keys));
-        }
+        let mut gates = self.core.overlaps.lock().expect(LOCK);
+        gates.retain(|keys| !Arc::ptr_eq(keys, self.keys));
+        self.core
+            .ingesting
+            .store(!gates.is_empty(), Ordering::Release);
         self.held = false;
         true
     }
 }
 
 impl Drop for IngestGate<'_> {
-    /// An ingest that fails or unwinds first releases its partition locks,
+    /// An ingest that fails or unwinds first releases its writer stripes,
     /// which are declared after the gate.
     fn drop(&mut self) {
         if !self.held {
             return;
         }
-        let mut guards = self.core.write_partitions(self.touched);
-        if self.open(&mut guards) {
+        let guards = self.core.lock_writers();
+        if self.open() {
             drop(guards);
             self.core.ingest_gate.notify();
         }
@@ -184,7 +185,7 @@ impl Drop for IngestGate<'_> {
 }
 
 impl Core {
-    /// Between private build steps, wait without partition locks. Bulk
+    /// Between private build steps, wait without writer stripes. Bulk
     /// workspace may fill the writer share exactly but may not spend the
     /// delete reserve. Convert that inclusive bound to a strict ceiling.
     fn ingest_room(&self, extra: usize) -> Result<(), UpdateError> {
@@ -256,25 +257,25 @@ impl Core {
     fn drain_ingest<'a>(
         &'a self,
         gate: &mut IngestGate<'_>,
-        mut guards: Vec<PartWriteGuard<'a>>,
+        mut guards: Vec<WriterGuard<'a>>,
         accepted_epoch: u64,
-    ) -> Result<Vec<PartWriteGuard<'a>>, UpdateError> {
-        let touched = gate.touched;
+    ) -> Result<Vec<WriterGuard<'a>>, UpdateError> {
         let batch_keys = gate.keys;
         let keys = || batch_keys.keys();
         let lo = keys().next().expect("a nonempty batch");
         let hi = keys().last().expect("a nonempty batch");
         // Freeze the accepted active cohort before waiting without its locks.
         // A later rotation leaves only exact overlap checks to do below.
-        let may_overlap = guards.iter().any(|part| {
-            let first = |record: Record<'_>| Some(record.key <= hi);
-            part.active.latest().find_from(Key::plain(lo), first) == Some(true)
-        });
+        let may_overlap = guards[0]
+            .active
+            .view()
+            .find_from(Key::plain(lo), |record| Some(record.key <= hi))
+            == Some(true);
         let mut drained = false;
         let mut drain = None;
         if may_overlap && self.cohorts.current_epoch() == accepted_epoch {
             drop(guards);
-            let mut all = self.write_all_partitions();
+            let mut all = self.lock_writers();
             let frozen_epoch = (self.cohorts.current_epoch() == accepted_epoch
                 && self.cohorts.has_room())
             .then(|| self.freeze_cohort(&mut all, false))
@@ -286,7 +287,7 @@ impl Core {
                 #[cfg(test)]
                 self.hooks.after_ingest_drain.run(());
             }
-            guards = self.write_partitions(touched);
+            guards = self.lock_writers();
         }
         // Allow one drain while writers can still replace batch keys.
         // If a copy remains, close the key gate and freeze it once.
@@ -296,9 +297,7 @@ impl Core {
         loop {
             self.check_writing()?;
             let visible = self.cohorts.visible();
-            let active = guards
-                .iter()
-                .any(|part| overlaps(&part.active.latest(), lo, keys()));
+            let active = overlaps(&guards[0].active.view(), lo, keys());
             let frozen_epoch =
                     // Even disjoint keys can already be encoded as a stripe extension.
                     visible.last().map(|cohort| cohort.epoch);
@@ -310,7 +309,7 @@ impl Core {
                 drain.get_or_insert_with(|| self.cohorts.drain());
             }
             if (drained || drain.is_some()) && !gate.held {
-                gate.close(&mut guards);
+                gate.close();
             }
             let seen = self.cohorts.current_epoch();
             drop(guards);
@@ -326,7 +325,7 @@ impl Core {
             drained = true;
             #[cfg(test)]
             self.hooks.after_ingest_drain.run(());
-            guards = self.write_partitions(touched);
+            guards = self.lock_writers();
         }
         Ok(guards)
     }
@@ -393,25 +392,22 @@ impl Core {
             })
             .collect();
         self.wait_for_cohort(accepted_epoch)?;
-        let touched = batch.partitions();
-        let (mut gate, mut guards) = loop {
+
+        let (mut gate, guards) = loop {
             let mut gate = None;
-            let mut guards = self.write_partitions(&touched);
+            let mut guards = self.lock_writers();
             batch.check_live()?;
-            if !direct
-                || self.cohorts.has_frozen()
-                || guards.iter().any(|part| !part.active.is_empty())
-            {
+            if !direct || self.cohorts.has_frozen() || !guards[0].active.is_empty() {
                 if batch_keys.is_none() {
                     drop(guards);
                     self.ingest_room(key_workspace)?;
                     charge.resize(key_workspace);
                     batch_keys = Some(BatchKeys::stage(batch, true, size.key_bytes));
-                    guards = self.write_partitions(&touched);
+                    guards = self.lock_writers();
                 }
                 let drain = gate.insert(IngestGate {
                     core: self,
-                    touched: &touched,
+
                     keys: batch_keys.as_ref().unwrap(),
                     held: false,
                 });
@@ -432,17 +428,12 @@ impl Core {
             self.ingest_room(0)?;
         };
         let shared = self.write_shared();
-        let (seq, retired) = self.waves.ingest(self, &shared, batches, |seq| {
-            for part in &mut guards {
-                part.last_seq = seq;
-            }
-            self.commit_parts(&touched, &guards);
-        })?;
+        let (seq, retired) = self.waves.ingest(self, &shared, batches)?;
         #[cfg(feature = "diagnostics")]
         self.chunks.work(0, 0, raw, bytes);
         self.chunks.ingested(batch.payload_bytes());
-        // The gate's partitions release the key scratch before its charge.
-        let gated = gate.as_mut().is_some_and(|gate| gate.open(&mut guards));
+        // The gate releases the key scratch before its charge.
+        let gated = gate.as_mut().is_some_and(|gate| gate.open());
         drop(gate);
         drop(batch_keys);
         drop(charge);
@@ -460,7 +451,7 @@ impl Core {
     }
 
     /// Waits until an ingest opens its gate or a keyspace is dropped after
-    /// `seen`, the gate generation observed while holding the partition lock,
+    /// `seen`, the gate generation observed while holding the writer stripe,
     /// or returns `Stopped` on shutdown.
     pub(super) fn wait_for_ingest_gate_since(&self, seen: u64) -> Result<(), UpdateError> {
         self.ingest_gate.wait_since(seen, &self.closing, || {
@@ -550,7 +541,6 @@ mod tests {
     fn ingestion_recovers_unused_credit_after_draining_an_overlap() {
         let engine = Engine::in_memory(Options {
             memory_limit: Some(32 << 20),
-            partitions: Some(1),
             ..Options::default()
         })
         .unwrap();
@@ -560,7 +550,7 @@ mod tests {
         batch.put(&ks, b"a", b"new");
 
         // The build and key scratch already fit. A disjoint write leaves
-        // pressure at the last check, with the partition locked.
+        // pressure at the last check, with the writer stripeed.
         let after = engine.clone();
         let (send, held) = std::sync::mpsc::channel();
         engine.core.hooks.after_ingest_drain.set(move |()| {

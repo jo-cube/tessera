@@ -163,17 +163,16 @@ fn decode_records<'a>(bytes: &'a [u8], entry: &TableEntry) -> Option<Vec<Record<
     input.0.is_empty().then_some(records)
 }
 
-/// A recovered cohort: its ID, its tables, frozen, by partition, and each
+/// A recovered cohort: its ID, its frozen table, and each
 /// keyspace's accepted bytes.
 pub(super) struct RecoveredCohort {
     pub(super) id: u128,
-    pub(super) tables: Vec<Option<Arc<FrozenMemtable>>>,
+    pub(super) table: FrozenMemtable,
     pub(super) accepted: BTreeMap<u32, usize>,
 }
 
 /// Rebuilds each cohort the table files `manifest` lists in `dir` under
-/// its ID, oldest first, as one frozen table per partition routed by
-/// `partition_key`; a cohort with no records of live keyspaces is left out.
+/// its ID, oldest first. Skip a cohort with no records of live keyspaces.
 /// Each file's records must all follow those of the files before it;
 /// records of keyspaces `manifest` does not list but whose IDs it has handed
 /// out belong to dropped keyspaces and are skipped.
@@ -183,7 +182,6 @@ pub(super) fn recover_tables(
     options: &Options,
     pool: &ChunkPool,
 ) -> Result<Vec<RecoveredCohort>> {
-    let (partitions, partition_key) = (options.partition_count(), options.partition_key);
     let path = |entry: &TableEntry| FileId::Data(entry.id).path(dir);
     let mut cohorts = Vec::new();
     // Published files keep no sequence numbers. Those of the tables are above
@@ -196,7 +194,7 @@ pub(super) fn recover_tables(
     // A manifest lists each cohort's files together.
     for entries in manifest.tables.chunk_by(|a, b| a.cohort == b.cohort) {
         if options.memory_limit.is_some() {
-            // File buffers coexist with partition vectors, sorting scratch
+            // File buffers coexist with the record vector, sorting scratch
             // and the new frozen tables. Check before reading any of them.
             let per_record = 3 * size_of::<Record<'_>>() + crate::memtable::ENTRY_OVERHEAD;
             let peak = entries.iter().fold(0usize, |total, t| {
@@ -209,7 +207,7 @@ pub(super) fn recover_tables(
         let files = (entries.iter())
             .map(|entry| read_exactly(&path(entry), entry.len))
             .collect::<Result<Vec<_>>>()?;
-        let mut parts = vec![Vec::new(); partitions];
+        let mut combined = Vec::new();
         let mut accepted = BTreeMap::new();
         for (entry, bytes) in entries.iter().zip(&files) {
             let damaged = |damage| corrupt(&path(entry), damage);
@@ -222,14 +220,14 @@ pub(super) fn recover_tables(
             }
             last = last.max(high);
             for record in records {
-                let (keyspace, key) = KeyPrefix::split(record.key)
+                let (keyspace, _) = KeyPrefix::split(record.key)
                     .filter(|(id, key)| *id < manifest.next_keyspace && key.len() <= MAX_KEY_LEN)
                     .ok_or_else(|| damaged(Damage::TABLE))?;
                 let live = (manifest.keyspaces).binary_search_by_key(&keyspace, |space| space.id);
                 if live.is_err() {
                     continue;
                 }
-                parts[partition_key.partition_of(key, partitions)].push(record);
+                combined.push(record);
                 let value_len = match record.value {
                     Value::Bytes(bytes) => bytes.len(),
                     Value::Tombstone => 0,
@@ -241,20 +239,16 @@ pub(super) fn recover_tables(
         if accepted.is_empty() {
             continue;
         }
-        let tables = (parts.into_iter().enumerate())
-            .map(|(slot, mut records)| {
-                // Each file holds each partition's records in key order, so
-                // the sort mostly merges; the newest version of a key comes
-                // first.
-                records.sort_by(|a, b| a.key.cmp(b.key).then(b.seq.cmp(&a.seq)));
-                records.dedup_by(|later, kept| later.key == kept.key);
-                (!records.is_empty())
-                    .then(|| Arc::new(FrozenMemtable::from_sorted(records, pool, slot)))
-            })
-            .collect();
+        combined.sort_by(|a, b| a.key.cmp(b.key).then(b.seq.cmp(&a.seq)));
+        combined.dedup_by(|later, kept| later.key == kept.key);
+        let total = accepted.values().copied().sum::<usize>();
+        if total > u32::MAX as usize {
+            return Err(corrupt(&path(&entries[0]), Damage::TABLE));
+        }
+        let table = FrozenMemtable::from_sorted(combined, pool);
         cohorts.push(RecoveredCohort {
             id: entries[0].cohort,
-            tables,
+            table,
             accepted,
         });
     }

@@ -27,8 +27,8 @@ pub(crate) fn free_reserve(memory_limit: Option<usize>) -> usize {
     bytes / CHUNK_BYTES * CHUNK_BYTES
 }
 
-/// Per-partition usage counters, cache-line isolated so writers in different
-/// partitions do not share a write cache line on every record.
+/// Per-stripe usage counters, cache-line isolated so writers in different
+/// stripes do not share a write cache line on every record.
 #[repr(align(128))]
 #[derive(Default, Debug)]
 pub(crate) struct UsageSlot {
@@ -54,7 +54,7 @@ struct Pool {
     free: Mutex<Vec<Box<[u8]>>>,
     limit: usize,
     arena_bytes: AtomicUsize,
-    /// Partitioned slack and ingestion counters, summed on read.
+    /// Striped slack and ingestion counters, summed on read.
     slots: Arc<[UsageSlot]>,
     counters: Counters,
     /// The memory ledger of the engine this pool belongs to.
@@ -220,9 +220,9 @@ impl ChunkPool {
             .map(|slot| slot.each_ref().map(|n| n.load(Ordering::Relaxed)))
     }
     /// Set before the first write. A sparse table can otherwise
-    /// leave one full chunk per partition pinned by every snapshot.
-    pub(crate) fn limit_arena(&self, limit: usize, partitions: usize) {
-        let size = (limit / (256 * partitions)).clamp(32 << 10, CHUNK_BYTES);
+    /// leave one full chunk per stripe pinned by every snapshot.
+    pub(crate) fn limit_arena(&self, limit: usize, stripes: usize) {
+        let size = (limit / (256 * stripes)).clamp(32 << 10, CHUNK_BYTES);
         self.0.arena_bytes.store(size, Ordering::Relaxed);
     }
 
@@ -265,7 +265,7 @@ impl ChunkPool {
     }
 
     /// Free bytes, checked-out bytes and the free cap. The ledger already
-    /// samples slack for engine statistics, so skip the partition walk.
+    /// samples slack for engine statistics, so skip the stripe walk.
     pub(crate) fn stats(&self) -> (usize, usize, usize) {
         let free = self.0.free.lock().unwrap_or_else(|e| e.into_inner()).len();
         (
@@ -281,7 +281,7 @@ pub(crate) struct Chunk {
     pool: Weak<Pool>,
     used: usize,
     slot: usize,
-    /// Keeps the partition counters alive through final drop, even without
+    /// Keeps the stripe counters alive through final drop, even without
     /// the pool. Exact allocations are charged by their holder instead.
     ledger: Option<Arc<Ledger>>,
 }

@@ -22,10 +22,10 @@ fn open_current(dir: &Path, options: &Options) -> Result<Option<Recovered>> {
     };
     let pool = ChunkPool::with_slots(
         free_reserve(options.memory_limit),
-        options.partition_count() + 1,
+        crate::memtable::shared::arena::STRIPES + 1,
     );
     if let Some(limit) = options.memory_limit {
-        pool.limit_arena(limit, options.partition_count());
+        pool.limit_arena(limit, crate::memtable::shared::arena::STRIPES);
     }
     let generation = Generation {
         dir,
@@ -280,18 +280,7 @@ impl Generation<'_> {
         let core = Core::with_pool(self.options, self.pool.clone());
         let mut stripes = Vec::with_capacity(manifest.keyspaces.len());
         {
-            core.writes.last_seq.store(ceiling, Ordering::Release);
-            let mut parts = core.write_all_partitions();
-            for (slot, part) in parts.iter_mut().enumerate() {
-                part.last_seq = ceiling;
-                core.partitions[slot].commits.start_at(ceiling);
-                part.active = crate::memtable::Memtable::in_pool_slot(
-                    self.options.memtable_size,
-                    Some(ceiling),
-                    &core.chunks,
-                    slot,
-                );
-            }
+            core.clock.issued.store(ceiling, Ordering::Release);
             let mut state = core.write_shared();
             state.next_keyspace = manifest.next_keyspace;
             for (entry, runs) in manifest.keyspaces.iter().zip(contents.runs) {
@@ -308,12 +297,8 @@ impl Generation<'_> {
             // The unflushed cohorts return frozen, under their IDs, for the
             // flush worker to publish once it starts.
             for cohort in contents.tables {
-                assert_eq!(cohort.tables.len(), parts.len(), "one table per partition");
-                (core.cohorts).restore(
-                    cohort.id,
-                    cohort.tables.into_boxed_slice(),
-                    cohort.accepted,
-                );
+                core.cohorts
+                    .restore(cohort.id, cohort.table, cohort.accepted);
             }
         }
         core.waves

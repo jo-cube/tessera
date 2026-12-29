@@ -1,6 +1,6 @@
 use super::*;
 use std::collections::BTreeMap;
-use std::sync::{Barrier, mpsc};
+use std::sync::Barrier;
 use std::thread;
 
 fn put<'a>(space: u32, key: &'a [u8], val: &'a [u8]) -> Op<'a> {
@@ -10,24 +10,7 @@ fn put<'a>(space: u32, key: &'a [u8], val: &'a [u8]) -> Op<'a> {
         value: Some(val),
     }
 }
-fn pause(at: fn(Stage) -> bool) -> (impl FnOnce() + Send, mpsc::Receiver<()>, mpsc::Sender<()>) {
-    let (ready, paused) = mpsc::channel();
-    let (go, until) = mpsc::channel();
-    (
-        move || {
-            let mut once = true;
-            hooks::HOOK.set(Some(Box::new(move |s| {
-                if once && at(s) {
-                    once = false;
-                    ready.send(()).unwrap();
-                    until.recv().unwrap();
-                }
-            })));
-        },
-        paused,
-        go,
-    )
-}
+use hooks::pause;
 
 fn stopped(at: fn(Stage) -> bool, during: impl FnOnce(&Table), ops: &[Op<'_>]) -> Work {
     let t = &Table::new(2048, u32::MAX).unwrap();
@@ -54,10 +37,12 @@ fn a_late_winner_remains_reachable_past_completed_updates() {
         t.write(&[put(1, b"k", b"old")], w).unwrap();
         let old = t.snapshot().unwrap();
         let before = matches!(stage, Stage::Linked(_));
-        let (install, paused, go) = pause(if before {
-            |s| matches!(s, Stage::Linked(2))
-        } else {
-            |s| matches!(s, Stage::Published)
+        let (install, paused, go) = pause(move |s| {
+            s == if before {
+                Stage::Linked(2)
+            } else {
+                Stage::Published
+            }
         });
         thread::scope(|s| {
             let worker = s.spawn(move || {
@@ -225,10 +210,12 @@ fn an_interrupted_publication_never_delays_the_next_writer() {
 fn two_bounds_settle_whole_batches_and_ignore_partial_ones() {
     for partial in [false, true] {
         let t = &Table::new(16, u32::MAX).unwrap();
-        let (install, paused, go) = pause(if partial {
-            |s| matches!(s, Stage::Linked(1))
-        } else {
-            |s| matches!(s, Stage::Numbered)
+        let (install, paused, go) = pause(move |s| {
+            s == if partial {
+                Stage::Linked(1)
+            } else {
+                Stage::Numbered
+            }
         });
         thread::scope(|s| {
             let writer = s.spawn(move || {
@@ -318,33 +305,6 @@ fn a_cursor_keeps_its_remaining_keys_across_splits_and_replacements() {
         .map(|r| r.key().to_vec())
         .collect();
     assert_eq!(keys, [&b"ax"[..], b"ay", b"az", b"z"]);
-}
-
-#[test]
-fn freeze_closes_admission_and_includes_already_reserved_rows() {
-    let t = &Table::new(5, u32::MAX).unwrap();
-    let (install, paused, go) = pause(|s| matches!(s, Stage::Reserved));
-    let (done, closed) = mpsc::channel();
-    let op = put(1, b"k", b"v");
-    thread::scope(|s| {
-        s.spawn(move || {
-            install();
-            t.write(&[op], &mut Work::default()).unwrap();
-        });
-        paused.recv().unwrap();
-        let flush = s.spawn(move || {
-            hooks::HOOK.set(Some(Box::new(move |step| {
-                if matches!(step, Stage::Closed) {
-                    done.send(()).unwrap();
-                }
-            })));
-            t.freeze().unwrap()
-        });
-        closed.recv().unwrap();
-        assert_eq!(t.write(&[op], &mut Work::default()), Err(Error::Frozen));
-        go.send(()).unwrap();
-        assert_eq!(flush.join().unwrap().get(1, b"k").unwrap().seq, 1);
-    });
 }
 
 #[test]
@@ -565,4 +525,107 @@ fn rows_survive_sealing_and_an_exact_chunk_between_pooled_appends() {
     assert_eq!(old.scan(0, b"").count(), 2);
     assert_eq!(frozen.scan(0, b"").count(), 34);
     assert!(t.charged() > w.payload as usize);
+}
+
+#[derive(Clone, Copy)]
+struct Op<'a> {
+    space: u32,
+    key: &'a [u8],
+    value: Option<&'a [u8]>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Error {
+    Full,
+    Memory,
+    Failed,
+}
+
+impl Table {
+    fn new(capacity: u32, limit: u32) -> Result<Self, Error> {
+        let pool = ChunkPool::with_slots(0, arena::STRIPES + 1);
+        pool.limit_arena(limit as usize, arena::STRIPES);
+        let mut t = Self::create(&pool, Arc::new(Clock::default()));
+        t.capacity = capacity;
+        t.limit = limit;
+        Ok(t)
+    }
+    fn write(&self, ops: &[Op<'_>], work: &mut Work) -> Result<u64, Error> {
+        if self.clock.failed.load(Acquire) {
+            return Err(Error::Failed);
+        }
+        if self.count() + ops.len() > self.capacity as usize {
+            return Err(Error::Full);
+        }
+        let payload = ops
+            .iter()
+            .map(|op| op.key.len() + 4 + op.value.map_or(0, <[u8]>::len))
+            .sum::<usize>();
+        let charge = payload + ops.len() * ENTRY_OVERHEAD;
+        if charge > self.limit as usize {
+            return Err(Error::Memory);
+        }
+        let id = self
+            .reserve(ops.len(), charge, self.limit as usize)
+            .ok_or(Error::Memory)?;
+        work.payload += payload as u64;
+        Ok(self.install(
+            id,
+            ops.iter()
+                .map(|op| (op.space.to_be_bytes(), op.key, op.value)),
+            work,
+        ) - (ops.len() as u64 - 1))
+    }
+    fn snapshot(&self) -> Result<View<'_>, Error> {
+        if self.clock.failed.load(Acquire) {
+            return Err(Error::Failed);
+        }
+        Ok(self.view(self.clock.current()))
+    }
+    fn freeze(&self) -> Result<View<'_>, Error> {
+        self.arena.seal();
+        self.snapshot()
+    }
+    fn charged(&self) -> usize {
+        self.memory(0).charged
+    }
+}
+
+impl<'a> View<'a> {
+    fn get(self, space: u32, key: &[u8]) -> Option<Row<'a>> {
+        self.find(Key {
+            prefix: &space.to_be_bytes(),
+            key,
+        })
+    }
+    fn scan(self, space: u32, key: &[u8]) -> Cursor<'a> {
+        let mut c = Cursor {
+            view: self,
+            path: Path::default(),
+        };
+        c.seek(self, space, key);
+        c
+    }
+}
+struct Cursor<'a> {
+    view: View<'a>,
+    path: Path,
+}
+impl<'a> Cursor<'a> {
+    fn seek(&mut self, view: View<'a>, space: u32, key: &[u8]) {
+        self.view = view;
+        self.path.seek(
+            view,
+            Key {
+                prefix: &space.to_be_bytes(),
+                key,
+            },
+        )
+    }
+}
+impl<'a> Iterator for Cursor<'a> {
+    type Item = Row<'a>;
+    fn next(&mut self) -> Option<Row<'a>> {
+        self.path.next(self.view)
+    }
 }

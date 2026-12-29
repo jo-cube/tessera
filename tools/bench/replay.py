@@ -55,9 +55,9 @@ def identify(path):
     return dict(file=path.name, sha256=digest.hexdigest(), raw_bytes=raw_bytes, header=header)
 
 
-def run(binary, path, identity, out, label, threads, limit, scale, rule, oracle, timeout, engine="tessera"):
+def run(binary, path, identity, out, label, threads, limit, scale, oracle, timeout, engine="tessera"):
     header = identity["header"]
-    command = [str(binary), str(identity["raw_bytes"]), str(threads), str(limit), str(scale), str(int(oracle)), rule,
+    command = [str(binary), str(identity["raw_bytes"]), str(threads), str(limit), str(scale), str(int(oracle)),
                *header["keyspaces"]]
     env = dict(os.environ)
     if os.environ.get("TESSERA_BENCH_REPLAY_READS") and "TESSERA_BENCH_REPLAY_SCAN_SPEC" not in os.environ:
@@ -96,7 +96,7 @@ def run(binary, path, identity, out, label, threads, limit, scale, rule, oracle,
         status = "refused"
     if oracle and engine == "tessera" and status == "ok" and metrics.get("oracle_pass") != 1:
         status = "oracle_missing"
-    result = dict(label=label, threads=threads, memory_limit=limit, rule=rule,
+    result = dict(label=label, threads=threads, memory_limit=limit,
                   scale=scale, oracle=oracle, start=began, end=time.time(),
                   status=status, metrics=metrics)
     (out / f"{label}.json").write_text(json.dumps(result, indent=2) + "\n")
@@ -109,9 +109,7 @@ def main():
     parser.add_argument("--oplog", action="append", type=Path, default=[])
     parser.add_argument("--threads", default="1")
     parser.add_argument("--memory", default="off")
-    parser.add_argument("--partition", default="plain")
     parser.add_argument("--reps", type=int, default=1)
-    parser.add_argument("--rules", type=Path, help="JSON: workload -> whole/prefix:N/until:BYTE")
     parser.add_argument("--oracle", action="store_true")
     parser.add_argument("--timeout", type=float, default=1800)
     # Accept the regular harness selection flags only when selecting this case.
@@ -127,23 +125,21 @@ def main():
         parser.error("set TESSERA_BENCH_OPLOG or pass --oplog (repeatable)")
     threads = [int(t) for t in args.threads.split(",")]
     memories = args.memory.split(",")
-    partitions = args.partition.split(",")
-    for values in (threads, memories, partitions, engines):
+    for values in (threads, memories, engines):
         if len(values) != len(set(values)):
             parser.error("duplicate cell parameter")
     scale = int(os.environ.get("TESSERA_BENCH_SCALE", "1"))
     cycles = int(os.environ.get("TESSERA_BENCH_REPLAY_CYCLES", "1"))
     if min(threads) < 1 or min(scale, cycles) < 1 or args.reps < 1 or args.timeout <= 0:
         parser.error("threads, scale, reps and timeout must be positive")
-    if set(memories) - {"off", "tight"} or set(partitions) - {"plain", "partitioned"}:
-        parser.error("memory is off,tight; partition is plain,partitioned")
+    if set(memories) - {"off", "tight"}:
+        parser.error("memory is off,tight")
     root = Path(__file__).resolve().parents[2]
     sha = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
     out = Path(os.environ.get("TESSERA_BENCH_OUT", root / "target" / "bench" / f"replay-{time.time_ns()}"))
     out.mkdir(parents=True, exist_ok=False)
     binary = Path(os.environ["CARGO_TARGET_DIR"]) / "release" / "tessera-replay"
     rocks_binary = Path(os.environ["CARGO_TARGET_DIR"]) / "release" / "tessera-bench"
-    rule_map = json.loads(args.rules.read_text()) if args.rules else {}
     (out / "environment.json").write_text(json.dumps(dict(
         commit=sha, dirty=bool(subprocess.check_output(["git", "-C", str(root), "status", "--porcelain"])),
         cores=os.cpu_count(), threads=threads, scale=scale, cycles=cycles, reps=args.reps,
@@ -168,31 +164,28 @@ def main():
         cells = []
         if "tessera" in engines:
             if "tight" in memories:
-                for partition in partitions:
-                    limit = os.environ.get("TESSERA_BENCH_REPLAY_LIMIT")
-                    if limit is None:
-                        rule = rule_map.get(header["workload"], "whole") if partition == "partitioned" else "prefix:0"
-                        calibration = run(binary, path, identity, target, f"calibrate-{partition}",
-                                          1, 0, scale, rule, args.oracle, args.timeout)
-                        if calibration["status"] != "ok":
-                            raise RuntimeError("unlimited calibration failed")
-                        stored = calibration["metrics"]["drained_stored"]
-                        limit = max(2 << 20, (3 * stored + 1) // 2)
-                    if int(limit) < 2 << 20:
-                        raise ValueError("replay limit must be at least 2 MiB")
-                    limits[partition] = int(limit)
-            cells.extend(itertools.product(["tessera"], partitions, threads, memories))
+                limit = os.environ.get("TESSERA_BENCH_REPLAY_LIMIT")
+                if limit is None:
+                    calibration = run(binary, path, identity, target, "calibrate",
+                                      1, 0, scale, args.oracle, args.timeout)
+                    if calibration["status"] != "ok":
+                        raise RuntimeError("unlimited calibration failed")
+                    stored = calibration["metrics"]["drained_stored"]
+                    limit = max(2 << 20, (3 * stored + 1) // 2)
+                if int(limit) < 2 << 20:
+                    raise ValueError("replay limit must be at least 2 MiB")
+                limits["tight"] = int(limit)
+            cells.extend(itertools.product(["tessera"], threads, memories))
         (target / "limits.json").write_text(json.dumps(limits, indent=2) + "\n")
         if "rocksdb" in engines:
-            cells.append(("rocksdb", "plain", 1, "off"))
+            cells.append(("rocksdb", 1, "off"))
         for rep in range(args.reps):
-            for engine, partition, thread, memory in (cells if rep % 2 == 0 else reversed(cells)):
+            for engine, thread, memory in (cells if rep % 2 == 0 else reversed(cells)):
                 rocks = engine == "rocksdb"
-                rule = rule_map.get(header["workload"], "whole") if partition == "partitioned" else "prefix:0"
-                name = "rocksdb" if rocks else f"{partition}-t{thread}-{memory}"
+                name = "rocksdb" if rocks else f"t{thread}-{memory}"
                 result = run(rocks_binary if rocks else binary, path, identity, target,
-                             f"r{rep + 1}-{name}", thread, limits.get(partition, 0) if memory == "tight" else 0,
-                             scale, rule, args.oracle and not rocks, args.timeout, engine)
+                             f"r{rep + 1}-{name}", thread, limits.get(memory, 0),
+                             scale, args.oracle and not rocks, args.timeout, engine)
                 failures += result["status"] != "ok"
                 with (out / "results.csv").open("a", newline="") as f:
                     writer = csv.writer(f)
@@ -201,7 +194,7 @@ def main():
                     rename = dict(stored="stored_bytes", rust_heap="heap_bytes", sampled_peak_rust_heap="peak_heap_bytes")
                     for metric, value in result["metrics"].items():
                         writer.writerow([f"{header['workload']}.{header['variant']}.{identity['sha256'][:16]}",
-                                         engine, f"replay_{partition}_t{thread}_{memory}",
+                                         engine, f"replay_t{thread}_{memory}",
                                          rename.get(metric, metric), value])
     print(f"Results: {out}; {failures} incomplete cells", flush=True)
     return bool(failures)
