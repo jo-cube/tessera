@@ -888,8 +888,7 @@ fn filtered(name: &str, rule: crate::PrefixFilter, keys: impl Iterator<Item = St
     Saved::new(name, engine)
 }
 
-/// A filter that would hide a key from reads is found when a store opens,
-/// although its sums match: the filters are compared with the keys.
+/// The full walk in tests compares filters with keys even when sums match.
 #[test]
 fn filters_that_disagree_with_their_run_or_rule_are_refused() {
     let set = |bytes: &mut Vec<u8>, at: usize, value: u64| {
@@ -998,6 +997,10 @@ fn opening_names_each_changed_or_misplaced_checkpoint_file() {
         drop(space);
         engine.close().unwrap();
         let (path, manifest) = committed(dir);
+        let selected = manifest.marker(dir);
+        fs::write(&selected, [1]).unwrap();
+        refused(dir, &selected);
+        fs::write(selected, []).unwrap();
         // Exchange two whole frames, including their individual CRCs.
         let entry = &manifest.runs[0];
         let path_run = FileId::Data(entry.id).path(dir);

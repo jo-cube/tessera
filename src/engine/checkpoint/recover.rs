@@ -87,8 +87,7 @@ impl Generation<'_> {
         room(&self.pool, self.options, extra)
     }
 
-    /// Workers for reading files. Each holds a file and its decoded form at a
-    /// time, which a memory limit allows only once.
+    /// With a memory limit, admit one file buffer at a time.
     fn threads(&self) -> usize {
         let cpus = std::thread::available_parallelism().map_or(1, usize::from);
         validation_threads(self.options, cpus)
@@ -354,10 +353,20 @@ pub(super) fn committed_manifest(
         return Ok(None);
     };
     let selected = marker(dir, generation, identity);
-    if !selected.try_exists().map_err(read_error(&selected))? {
+    let selection = fs::metadata(&selected).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            corrupt(
+                &dir.join(CURRENT),
+                Damage::Inconsistent("CURRENT does not match the selected generation"),
+            )
+        } else {
+            read_error(&selected)(error)
+        }
+    })?;
+    if !selection.is_file() || selection.len() != 0 {
         return Err(corrupt(
-            &dir.join(CURRENT),
-            Damage::Inconsistent("CURRENT does not match the selected generation"),
+            &selected,
+            Damage::Inconsistent("expected an empty selection marker"),
         ));
     }
     let (path, manifest) = read_manifest(dir, generation, limit)?;
