@@ -919,16 +919,13 @@ impl Pool {
             if s.training == Trainer::Alone {
                 return None;
             }
-            // If a full pool could crowd out a first trial, let claimed
-            // pieces finish and give the trainer one turn on its own.
+            // Share the pool if the trial fits beside current claims,
+            // one flush slot and the writer margin.
             // Never wait for memory that only a writer or reader can free.
             if s.training == Trainer::Idle
                 && let Some(&id) = s.train_check.first()
                 && free >= dictionaries::FIRST_ROOM
-                && free - dictionaries::FIRST_ROOM
-                    < b.slot
-                        .saturating_mul(core.background_threads)
-                        .saturating_add(b.writer_margin)
+                && left < dictionaries::FIRST_ROOM + b.slot + b.writer_margin
                 && let Some(space) = s.spaces.get(&id)
                 && dictionaries::starting(&space.context)
                 && dictionaries::due(

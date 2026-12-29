@@ -283,29 +283,33 @@ fn a_checkpoint_saves_a_dictionary_that_only_waiting_files_use() {
 }
 
 #[test]
-fn a_dropped_keyspace_discards_training_without_delaying_its_drop() {
-    use std::sync::mpsc::sync_channel;
-    let engine = Engine::in_memory(Options::default()).unwrap();
+fn spare_workers_can_flush_during_training_and_drop_discards_the_result() {
+    // One trial and a flush fit together, but a full pool would not fit.
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(128 << 20),
+        background_threads: 16,
+        ..Options::default()
+    })
+    .unwrap();
     let space = engine.keyspace("doomed").unwrap();
     let context = context_of(&engine, &space);
-    let (entered, ready) = sync_channel(0);
-    let (release, resume) = sync_channel(0);
-    let resume = Mutex::new(resume);
-    engine.core.hooks.before_dictionary.set(move |()| {
-        entered.send(()).unwrap();
-        resume.lock().unwrap().recv().unwrap();
-    });
-    std::thread::scope(|scope| {
-        fill(&engine, &space, 3, false);
-        let task = scope.spawn(|| finish_training(&engine));
-        ready.recv().unwrap();
-        engine.drop_keyspace("doomed").unwrap();
-        let recreated = engine.keyspace("doomed").unwrap();
-        recreated.put(b"key", b"new keyspace").unwrap();
-        release.send(()).unwrap();
-        task.join().unwrap();
-        assert!(context_of(&engine, &recreated).active().is_none());
-    });
+    let trainer = engine.core.hooks.before_dictionary.stop();
+    fill(&engine, &space, 3, false);
+    trainer.reached();
+    let other = engine.keyspace("other").unwrap();
+    for key in [b"a", b"b"] {
+        other.put(key, b"value").unwrap();
+        engine.flush().unwrap();
+    }
+    assert_eq!(engine.engine_stats().flushes, 2);
+    let trainings = &engine.core.resources.dictionary_trainings;
+    assert_eq!(trainings.load(Ordering::Relaxed), 0);
+    engine.drop_keyspace("doomed").unwrap();
+    let recreated = engine.keyspace("doomed").unwrap();
+    recreated.put(b"key", b"new keyspace").unwrap();
+    trainer.release();
+    finish_training(&engine);
+    assert!(context_of(&engine, &recreated).active().is_none());
     assert!(context.active().is_none());
 }
 
