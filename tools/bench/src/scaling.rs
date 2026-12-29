@@ -289,7 +289,6 @@ fn emit_merge_work(out: &Out, case: &str, store: &Store) {
 /// Every writer count visits exactly the same keys. The final batch on
 /// each thread includes the tail, even when the count is not a multiple.
 pub fn writer_scale(data: &Data, out: &Out) {
-    use tessera::diagnostics::EngineDiagnostics;
     let n = data.recs.len();
     for (call, size) in [
         ("put", 1),
