@@ -88,13 +88,13 @@ impl ReadWorkspace {
         self.decoder.decoded_bytes
     }
 
-    /// Bytes verified by CRC-32 across compressed frames loaded through this workspace.
+    /// Bytes verified by CRC-32 across frames loaded through this workspace.
     #[cfg(feature = "diagnostics")]
     pub fn crc_bytes(&self) -> u64 {
         self.decoder.crc_bytes
     }
 
-    /// Returns a frame's block, decoding and verifying it if it is compressed.
+    /// Returns a frame's block, decoding and verifying it.
     pub(in crate::run) fn load<'r>(
         &'r mut self,
         frame: &Frame<'r>,
@@ -157,7 +157,7 @@ impl Decoder {
         keys_only: bool,
         verified: bool,
     ) -> Result<usize, CorruptRun> {
-        if frame.codec != Codec::None && !verified {
+        if !verified {
             #[cfg(feature = "diagnostics")]
             {
                 self.crc_bytes += frame.checksummed_len() as u64;

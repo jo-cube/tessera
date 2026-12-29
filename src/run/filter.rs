@@ -281,6 +281,7 @@ impl PrefixEntry {
         usize::from(self.level)
     }
 
+    #[cfg(test)]
     pub(crate) fn hash(self) -> u64 {
         self.hash
     }
@@ -446,6 +447,7 @@ impl RunPrefixFilter {
         self.tag
     }
 
+    #[cfg(test)]
     pub(crate) fn levels(&self) -> u64 {
         self.levels
     }
@@ -691,6 +693,7 @@ impl PrefixChanges {
     }
 
     /// Forgets the previous prefixes so the next key is always hashed.
+    #[cfg(test)]
     pub(crate) fn reset(&mut self) {
         match &mut self.state {
             ChangesState::Single { seen, .. } => *seen = false,

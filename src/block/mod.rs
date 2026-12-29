@@ -1,14 +1,14 @@
 //! Compact, immutable, sorted data blocks.
 //!
 //! A block stores one record per key in strictly increasing key order.
-//! [`BlockBuilder`] encodes records supplied in that order. [`RecordWalk`]
-//! validates every record during run recovery.
+//! [`BlockBuilder`] encodes records supplied in that order. The test walk
+//! validates every record in a checkpoint.
 //!
 //! # Reading
 //!
 //! Full validation costs O(block length), so it is separated from access:
 //!
-//! - [`RecordWalk::validate_block_with`] checks recovered blocks.
+//! - `RecordWalk::validate_block_with` checks recovered blocks in tests.
 //! - [`BlockView::open`] costs O(1) and suits bytes already known to be valid,
 //!   such as a validated block decompressed again into a scratch buffer. Its
 //!   reads stay panic free and report what they touch; its documentation
@@ -67,8 +67,10 @@ pub(crate) mod tests;
 
 pub use builder::{BlockBuilder, BuildError};
 #[cfg(test)]
+pub(crate) use reader::RecordWalk;
+#[cfg(test)]
 pub(crate) use reader::opens as block_view_opens;
-pub(crate) use reader::{BlockLayout, Corruption, Head, LocatedValue, RecordWalk, ValueBuffer};
+pub(crate) use reader::{BlockLayout, Corruption, Head, LocatedValue, ValueBuffer};
 pub use reader::{BlockPosition, BlockView, CorruptBlock, Record};
 
 /// Number of records between restart points written by [`BlockBuilder`].

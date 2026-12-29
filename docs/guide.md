@@ -235,7 +235,7 @@ publication. A refused atomic write publishes no part of its batch.
 
 Use [the sizing procedure](performance.md#sizing-a-store) to interpret
 `Engine::stats()`. Recovery also checks memory for the manifest, file
-buffers, decoded blocks and table reconstruction. If `open` returns
+buffers, the largest packed block and table reconstruction. If `open` returns
 `MemoryLimit`, the checkpoint remains in place. Try a larger budget.
 
 ### Planning process memory
@@ -392,14 +392,18 @@ dir/
   LOCK                         advisory exclusive lock while open
   data/<32 hex digits>         packed runs, waiting keys, value pages, tables
   data/<16 hex digits>         immutable trained dictionaries
-  ckpt-<20 digits>/selected-<16 hex digits>   selection marker\n  ckpt-<20 digits>/MANIFEST    keyspaces, files, views, catalog, metadata
+  ckpt-<20 digits>/selected-<16 hex digits>   selection marker
+  ckpt-<20 digits>/MANIFEST    keyspaces, files, views, catalog, metadata
 ```
 
 Copy the whole directory while closed, including `CURRENT` and `data/`.
 A manifest alone cannot restore the store. Opening follows `CURRENT` only,
 checks the manifest and referenced files, and restores unflushed tables
 as frozen groups for workers to flush. A missing referenced file or a
-failed integrity check gives `Corruption`. XXH64 checks files for accidental damage. A message naming another readable manifest says nothing about its
+failed integrity check gives `Corruption`. XXH64 checks files for accidental
+damage. Opening trusts the builder's counts, filters and index. Packed
+blocks and waiting value pages keep a separate CRC-32 checked on access.
+A message naming another readable manifest says nothing about its
 data files or, if `CURRENT` could not be read, whether it ever committed.
 There is no automatic fallback. Preserve the directory and restore a
 verified backup or rebuild separately. For unsupported versions see

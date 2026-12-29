@@ -908,6 +908,7 @@ impl Words {
 
     /// Count reconstructed bytes without allocating the declared size.
     /// Each spelling consumes at least one output byte.
+    #[cfg(test)]
     pub(crate) fn validate(&self, key: &[u8], s: &[u8]) -> Option<usize> {
         self.decode::<true>(key, s, &mut Vec::new())
     }

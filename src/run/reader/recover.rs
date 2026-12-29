@@ -1,7 +1,14 @@
-//! Footer, filter and full record checks before publishing recovered runs.
+//! Footer and filter decoding, plus full record checks for tests.
 
 use super::*;
 
+#[cfg(test)]
+use crate::{
+    block::RecordWalk,
+    run::{filter::PrefixChanges, storage::Packing},
+};
+
+#[cfg(test)]
 impl Run {
     /// Checks all of `data` and its persisted filters,
     /// and verifies every key against the key filter and every record's prefix
@@ -115,6 +122,7 @@ impl PersistedFilters<'_> {
 
 impl<'a> RunView<'a> {
     /// Checks the footer and the index ends without allocating or decoding.
+    #[cfg(test)]
     pub fn open(bytes: &'a [u8]) -> Result<Self, CorruptRun> {
         Self::open_parts(bytes, None)
     }
@@ -170,6 +178,7 @@ impl<'a> RunView<'a> {
             min_key,
             record_count,
             restart_heads: None,
+            #[cfg(test)]
             largest_block: None,
             settled: None,
             slice: None,
@@ -203,6 +212,7 @@ impl<'a> RunView<'a> {
 /// index checks.
 ///
 /// Requires the matching validated dictionary before decoding any frame.
+#[cfg(test)]
 pub(super) fn validate(
     bytes: &[u8],
     filter: Option<&KeyFilter>,
@@ -239,10 +249,6 @@ pub(super) fn validate(
         sizes.largest_block = sizes.largest_block.max(frame.decoded_len);
         sizes.sample_weight += frame.decoded_len.min(crate::run::SAMPLE_CHUNK) as u64;
         sizes.raw_block_bytes += frame.decoded_len as u64;
-        // Decoding verifies compressed frames.
-        if frame.codec == Codec::None {
-            frame.verify_checksum()?;
-        }
         let decoded = if frame.layout.is_split() {
             // Check the keys-only boundary before decoding the full block.
             // Both decodes read the same checksummed frame.

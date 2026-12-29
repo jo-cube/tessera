@@ -1239,3 +1239,61 @@ fn separators_shorten_keys_without_hiding_boundaries() {
         RunCorruption::InvalidIndex
     );
 }
+
+#[test]
+fn checkpoint_counts_match_the_walk_and_restore_identical_run_bytes() {
+    use crate::chunk::ChunkPool;
+    use crate::run::PersistedFilters;
+    let mut random = crate::test_support::Rng(897);
+    let noise: Vec<u8> = (0..100_000).map(|_| random.next() as u8).collect();
+    let mut mixed = sample_records(1000);
+    mixed[99].1 = None;
+    mixed[401].1 = Some(noise);
+    let sets = [vec![rec(b"", Some(b""))], sample_records(5000), mixed];
+    for codec in CODECS {
+        for set in &sets {
+            for target in [1, 512, 1 << 18] {
+                let run = build(codec, set, target);
+                let mut bytes = Vec::new();
+                run.write_checkpoint(&mut bytes).unwrap();
+                assert!(bytes.len() * 200 <= run.stored_len() * 201);
+                let open = |bytes| {
+                    Run::open_checkpoint(
+                        bytes,
+                        PersistedFilters {
+                            keys: &[],
+                            prefix: &[],
+                            tag: 0,
+                        },
+                        &ChunkPool::new(0),
+                        None,
+                    )
+                };
+                let restored = open(bytes.clone()).unwrap();
+                assert_eq!(restored.as_bytes(), run.as_bytes());
+                assert_eq!(all(&restored), *set);
+                assert_eq!(restored.logical_len(), run.logical_len());
+                assert_eq!(restored.reclaimable(), run.reclaimable());
+                // Toggle the physical tombstone flag without changing a frame.
+                let mut counts = &bytes[run.frame_bytes()..];
+                crate::block::varint::read(&mut counts).unwrap();
+                let at = bytes.len() - counts.len();
+                bytes[at] ^= 1;
+                assert_eq!(open(bytes).unwrap_err().kind, RunCorruption::InvalidIndex);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_raw_or_compressed_block_is_checked_when_loaded() {
+    for codec in CODECS {
+        let run = build(codec, &sample_records(256), 2048).damaged_at(4);
+        let error = walk(run.view()).unwrap_err();
+        assert_eq!(error.kind, RunCorruption::ChecksumMismatch);
+        let error = run
+            .get(b"key00000", &mut LookupWorkspace::default())
+            .unwrap_err();
+        assert_eq!(error.kind, RunCorruption::ChecksumMismatch);
+    }
+}

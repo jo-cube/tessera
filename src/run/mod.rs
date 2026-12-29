@@ -13,10 +13,9 @@
 //! A raw block may still require assembling a value stored in byte planes
 //! or with a shared suffix.
 //!
-//! [`Run::recover_persisted`] checks the index, frames and record order
-//! when opening a checkpoint. A new run from [`RunBuilder::finish`] needs
-//! no such pass. Decoding checks the frame CRC before decompression.
-//! Raw blocks can be read in place without repeating the recovery check.
+//! Checkpoints keep the [index and counts](reader::checkpoint) beside
+//! the encoded frames. Reads verify the frame CRC before decoding or
+//! borrowing a raw block. The test walk also checks record order.
 //! Reads report damage they detect through [`CorruptRun`].
 //!
 //! # Format version 9
@@ -58,7 +57,7 @@
 //! blocks are split.
 //!
 //! The CRC covers both parts even when a lookup decodes just the keys.
-//! Recovery decodes both parts.
+//! Full validation in tests decodes both parts.
 //!
 //! Prepared compression and decompression tables live in the shared dictionary.
 //!
@@ -107,11 +106,13 @@ pub(crate) use group::RunList;
 pub(crate) use merge::Groups;
 pub use merge::{MergeCursor, MergeWorkspace};
 
+pub use reader::Run;
+#[cfg(test)]
+pub use reader::RunView;
 #[cfg(feature = "diagnostics")]
 pub use reader::{
     BlockDecode, LookupBlock, SegmentSample, with_block_observer, with_lookup_observer,
 };
-pub use reader::{Run, RunView};
 
 pub(crate) use dictionary::DICTIONARY_MULTIPLE;
 pub(crate) use dictionary::dictionary_size;
@@ -233,8 +234,10 @@ pub(crate) enum RunCorruption {
     /// A persisted Bloom filter has an invalid length or rules out a stored key.
     InvalidFilter,
     /// A frame holds a block with no records.
+    #[cfg(test)]
     EmptyBlock,
     /// The footer's record count differs from the records stored.
+    #[cfg(test)]
     RecordCountMismatch,
     /// A block is malformed, or is out of order against the previous block.
     Block(Corruption),
@@ -256,7 +259,9 @@ impl fmt::Display for CorruptRun {
             RunCorruption::MissingDictionary => f.write_str("frame needs a missing dictionary"),
             RunCorruption::CorruptPayload => f.write_str("corrupt compressed payload"),
             RunCorruption::InvalidFilter => f.write_str("invalid persisted filter"),
+            #[cfg(test)]
             RunCorruption::EmptyBlock => f.write_str("block has no records"),
+            #[cfg(test)]
             RunCorruption::RecordCountMismatch => f.write_str("record count mismatch"),
             RunCorruption::Block(kind) => write!(f, "invalid block: {kind}"),
         }

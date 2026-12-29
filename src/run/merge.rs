@@ -62,7 +62,7 @@ impl MergeWorkspace {
         self.runs.iter().map(ReadWorkspace::decoded_bytes).sum()
     }
 
-    /// Bytes verified by CRC-32 across compressed blocks loaded through this workspace.
+    /// Bytes verified by CRC-32 across blocks loaded through this workspace.
     #[cfg(feature = "diagnostics")]
     pub fn crc_bytes(&self) -> u64 {
         self.runs.iter().map(ReadWorkspace::crc_bytes).sum()

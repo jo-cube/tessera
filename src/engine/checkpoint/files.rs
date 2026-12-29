@@ -169,10 +169,9 @@ impl<W: Write> Write for Summed<W> {
 /// The length of a run file beyond the run and its filters' words.
 pub(super) const RUN_TRAILER_LEN: usize = 12;
 
-/// The length of `run`'s file.
-pub(super) fn run_file_len(run: &Run) -> u64 {
-    (run.stored_len() + run.filter_bytes() + run.prefix_filter_encoded_bytes() + RUN_TRAILER_LEN)
-        as u64
+/// The bytes after the compact run and before the end of the file.
+pub(super) fn filter_len(run: &Run) -> u64 {
+    (run.filter_bytes() + run.prefix_filter_encoded_bytes() + RUN_TRAILER_LEN) as u64
 }
 
 /// Writes the run, whole-key and prefix filters, then the prefix rule tag
@@ -180,9 +179,7 @@ pub(super) fn run_file_len(run: &Run) -> u64 {
 /// XXH64 of the entire file for the manifest.
 pub(super) fn encode_run(run: &Run, out: impl Write) -> io::Result<Stamp> {
     let mut out = Summed::buffered(out);
-    for bytes in run.chunks() {
-        out.write_all(bytes)?;
-    }
+    run.write_checkpoint(&mut out)?;
     for word in run.filter_words().chain(run.prefix_filter_words()) {
         out.write_all(&word)?;
     }

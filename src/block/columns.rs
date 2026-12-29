@@ -275,6 +275,7 @@ impl Plan {
         None
     }
 
+    #[cfg(test)]
     pub(super) fn validate(&mut self, bytes: &[u8], count: usize) -> Option<()> {
         self.reset();
         let groups = *bytes.first()? as usize;

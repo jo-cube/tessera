@@ -158,6 +158,7 @@ impl Packing {
     pub fn reused(&self, stored: usize) {
         self.pool.reused(stored);
     }
+    #[cfg(test)]
     pub fn frame(&mut self, bytes: &[u8]) {
         self.append_parts(&[bytes]);
     }
@@ -219,10 +220,26 @@ impl Segmented {
     pub fn held_bytes(&self) -> usize {
         size_of_val(&*self.allocations) + size_of_val(&*self.frames)
     }
-    /// File order: frames, then the index/footer.
+    /// A checked file has one contiguous, nonempty frame region.
+    pub fn recovered(frames: Vec<u8>, tail: Box<[u8]>) -> Self {
+        let frames_len = frames.len();
+        Self {
+            allocations: Box::new([Chunk::exact(frames)]),
+            frames: Box::new([Piece {
+                start: 0,
+                allocation: 0,
+                range: 0..frames_len,
+            }]),
+            tail,
+            frames_len,
+        }
+    }
+    pub fn frame_chunks(&self) -> impl Iterator<Item = &[u8]> {
+        self.frames.iter().map(|piece| self.bytes(piece))
+    }
+    #[cfg(test)]
     pub fn chunks(&self) -> impl Iterator<Item = &[u8]> {
-        let frames = self.frames.iter().map(|piece| self.bytes(piece));
-        frames.chain([&*self.tail])
+        self.frame_chunks().chain([&*self.tail])
     }
 }
 

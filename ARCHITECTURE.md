@@ -532,12 +532,21 @@ and [migration](docs/releases.md#moving-to-a-new-format).
    [commit outcomes](docs/guide.md#durability-checkpoints-and-recovery).
 
 [Recovery](src/engine/checkpoint/recover.rs) checks the manifest version
-before interpreting the rest of the header. It loads dictionaries,
-[validates packed files](src/run/reader/recover.rs) once per backing and
-checks [waiting references](src/run/waiting/persist.rs), including agreement
-where copies of value pages overlap. For word values it checks the fields
-and counts the bytes they would produce without rendering their spellings.
-It reconstructs table cohorts under the new partition rule, sorting by
+before interpreting the rest of the header. It loads dictionaries and
+[rebuilds each packed index](src/run/reader/checkpoint.rs) once per backing.
+The file stores frame and separator lengths with the settled record and
+payload counts for each block. Run totals cover records, payload, largest
+block, sample weight, raw bytes and column expansion. A flag records
+tombstones. Logical input size follows from payload and record count.
+[Waiting files](src/run/waiting/persist.rs) already contain the weights,
+restart index and page directories. Recovery reads them in parallel and
+links key streams to pages in manifest order.
+
+In unit tests each checkpoint also goes through the full record walk.
+It checks keys, filters, word lengths, overlapping page copies and the
+stored counts against the decoded records.
+
+Recovery reconstructs table cohorts under the new partition rule, sorting by
 key then descending sequence and keeping the newest copy per key within
 a cohort. Recovered tables start frozen.
 

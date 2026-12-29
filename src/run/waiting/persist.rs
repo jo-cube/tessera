@@ -4,7 +4,9 @@
 use super::*;
 use crate::chunk::Chunk;
 use crate::persist::{Decoder as Input, Encoder as Output};
-use crate::run::{PersistedFilters, filter::PrefixChanges};
+use crate::run::PersistedFilters;
+#[cfg(test)]
+use crate::run::filter::PrefixChanges;
 use std::sync::OnceLock;
 use values::{Backing, Pages};
 
@@ -44,7 +46,7 @@ impl Object {
             Self::Keys(k) => k.n,
         }
     }
-    /// A small header followed by the immutable payload.
+    /// The immutable payload and its directory. Page data comes first on disk.
     pub fn parts(&self) -> (Vec<u8>, &[u8]) {
         let mut out = Output::default();
         let k = match self {
@@ -145,23 +147,24 @@ impl Files {
         id: u128,
         records: usize,
         sum: u64,
-        bytes: Vec<u8>,
+        mut bytes: Vec<u8>,
     ) -> Option<()> {
         let disk = Disk::restored(id, bytes.len(), sum);
-        let mut input = Input(&bytes);
         if records == 0 {
-            let pooled = match input.word()? {
+            let (data, flag) = bytes.split_last_chunk()?;
+            let pooled = match u64::from_le_bytes(*flag) {
                 0 => false,
                 1 => true,
                 _ => return None,
             };
-            let len = input.0.len();
+            let len = data.len();
+            bytes.truncate(len);
             self.data.insert(
                 id,
                 Arc::new(Backing {
                     disk,
                     pooled,
-                    data: Chunk::exact(input.0),
+                    data: Chunk::exact(bytes),
                     charge: pool
                         .ledger()
                         .charge(Account::Runs, len + size_of::<Backing>()),
@@ -172,6 +175,7 @@ impl Files {
         if records > bytes.len() / 4 {
             return None;
         }
+        let mut input = Input(&bytes);
         let weight = input.word()?;
         let last = input.key()?.into_boxed_slice();
         let heads: Box<[u8]> = input.bytes()?.into();
@@ -300,6 +304,7 @@ impl Files {
     }
 }
 
+#[cfg(test)]
 pub(crate) enum ValidationError {
     Data,
     Memory,
@@ -307,6 +312,7 @@ pub(crate) enum ValidationError {
 
 /// Bytes retained from an original page directory, up to the last
 /// referenced page. A pooled copy may cover only part of the directory.
+#[cfg(test)]
 pub(crate) struct Extent<'a> {
     id: usize,
     skipped: usize,
@@ -315,6 +321,7 @@ pub(crate) struct Extent<'a> {
 
 /// Scans and gathers cache a page by its directory and page number.
 /// Within each directory, compare every overlap to the farthest end so far.
+#[cfg(test)]
 pub(crate) fn consistent(extents: &mut [Extent<'_>]) -> bool {
     extents.sort_unstable_by_key(|e| (e.id, e.skipped));
     let Some(mut previous) = extents.first() else {
@@ -338,6 +345,7 @@ pub(crate) fn consistent(extents: &mut [Extent<'_>]) -> bool {
     true
 }
 
+#[cfg(test)]
 impl Files {
     /// Worker results and the combined list briefly coexist.
     pub(crate) fn validation_space(&self) -> (usize, usize) {
@@ -347,6 +355,7 @@ impl Files {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn validate(
     stream: &Stream,
     available: Option<usize>,
@@ -478,8 +487,9 @@ mod tests {
     fn restore(pool: &ChunkPool, stream: Stream, padding: usize) -> Option<Stream> {
         let mut files = Files::default();
         for source in &stream.sources {
-            let mut data = vec![0; 8 + padding];
+            let mut data = vec![0; padding];
             data.extend_from_slice(source.backing.data.bytes());
+            data.extend_from_slice(&0u64.to_le_bytes());
             files.restore(pool, &HashMap::new(), source.backing.disk.id(), 0, 0, data)?;
         }
         let object = Object::Keys(stream);

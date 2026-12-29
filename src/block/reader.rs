@@ -443,6 +443,7 @@ impl<'a> BlockView<'a> {
             kind,
         )
     }
+    #[cfg(test)]
     fn shared_len(self) -> usize {
         if self.flags & SHARED_SUFFIX == 0 {
             return 0;
@@ -678,6 +679,7 @@ impl DecodedMeta<'_> {
     }
 }
 
+#[cfg(test)]
 /// Full validation state, which can continue across adjacent blocks.
 ///
 /// The first record of a block has `shared == 0`, so walking a second block
@@ -698,6 +700,7 @@ pub(crate) struct RecordWalk {
     scratch: ValueBuffer,
 }
 
+#[cfg(test)]
 impl RecordWalk {
     /// Checks every format invariant of one block, invoking `visit` with each
     /// reconstructed user key in order so callers can check filter membership
@@ -803,8 +806,10 @@ pub(crate) enum Corruption {
     InvalidRestarts,
     InvalidColumns,
     /// A record sorts before its predecessor.
+    #[cfg(test)]
     OutOfOrder,
     /// A record repeats its predecessor's key.
+    #[cfg(test)]
     DuplicateKey,
 }
 
@@ -819,7 +824,9 @@ impl fmt::Display for Corruption {
             Self::InvalidPrefix => "shared prefix exceeds previous key",
             Self::InvalidColumns => "invalid value column",
             Self::InvalidRestarts => "restart directory does not match records",
+            #[cfg(test)]
             Self::OutOfOrder => "record out of order",
+            #[cfg(test)]
             Self::DuplicateKey => "duplicate key",
         })
     }

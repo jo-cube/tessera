@@ -312,10 +312,10 @@ impl<'a> Commit<'a> {
                 let index = match ordinals.entry(*id) {
                     std::collections::hash_map::Entry::Occupied(e) => *e.get(),
                     std::collections::hash_map::Entry::Vacant(e) => {
-                        let known = sum.get().map(|&sum| (run_file_len(run), sum));
+                        let known = sum.get().copied();
                         let (len, checksum) =
                             self.file(FileId::Data(*id), known, |out| encode_run(run, out))?;
-                        let _ = sum.set(checksum);
+                        let _ = sum.set((len, checksum));
                         self.manifest.records += run.len() as u64;
                         let index = self.manifest.runs.len();
                         self.manifest.runs.push(RunEntry {
@@ -324,7 +324,9 @@ impl<'a> Commit<'a> {
                             sum: checksum,
                             keyspace: space.id,
                             dictionary: run.dictionary().map_or(0, |d| d.id),
-                            run_len: run.stored_len() as u32,
+                            run_len: (len - filter_len(run)).try_into().map_err(|_| {
+                                write_error(self.dir)(io::Error::other("run file too long"))
+                            })?,
                         });
                         e.insert(index);
                         index
@@ -350,10 +352,15 @@ impl<'a> Commit<'a> {
             let known = disk.stamp.get().copied();
             let (len, sum) = self.file(FileId::Data(disk.id()), known, |mut out| {
                 let (header, data) = object.parts();
-                out.write_all(&header)?;
-                out.write_all(data)?;
+                let parts = match object {
+                    Object::Pages(_) => [data, header.as_slice()],
+                    Object::Keys(_) => [header.as_slice(), data],
+                };
+                for part in parts {
+                    out.write_all(part)?;
+                }
                 let len = (header.len() + data.len()) as u64;
-                Ok((len, checksum(&[&header, data])))
+                Ok((len, checksum(&parts)))
             })?;
             let _ = disk.stamp.set((len, sum));
             let records = object.records() as u64;
@@ -450,6 +457,8 @@ impl<'a> Commit<'a> {
         self.report.records += self.manifest.records;
         let marker = self.manifest.marker(self.dir);
         File::create(&marker).map_err(write_error(&marker))?;
+        #[cfg(test)]
+        recover::check_written(self.dir, self.manifest.generation)?;
         reached(Step::Manifest).map_err(write_error(&path))?;
         sync_dir(&folder).map_err(write_error(&folder))?;
         sync_dir(self.dir).map_err(write_error(self.dir))

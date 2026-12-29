@@ -8,25 +8,26 @@ use std::sync::Arc;
 
 use crate::block::{
     BlockLayout, BlockPosition, BlockView, Head, LocatedValue, MAX_KEY_LEN, RESTART_INTERVAL,
-    Record, RecordWalk, Value, ValueBuffer, common_prefix_len,
+    Record, Value, ValueBuffer, common_prefix_len,
 };
 
 use super::cache::{BlockCache, CachedBlock, Probe, Residency};
 use super::codec::{Codec, Decompressor, plausible_decoded_len};
 use super::dictionary::SharedDictionary;
 use super::filter::{
-    self as key_filter, KeyFilter, PrefixChanges, PrefixProbe, RunPrefixFilter, allowed_levels_mask,
+    self as key_filter, KeyFilter, PrefixProbe, RunPrefixFilter, allowed_levels_mask,
 };
 use super::frame::{self, Frame};
 use super::index::{IndexKey, head};
 use super::settled::SettledCounts;
-use super::storage::{Packing, Region, Segmented};
+use super::storage::{Region, Segmented};
 use super::{
     CorruptRun, FOOTER_LEN, FORMAT_VERSION, MAGIC, RunCorruption, TABLE_ENTRY_LEN, read_u32,
     read_u64,
 };
 use crate::chunk::ChunkPool;
 
+mod checkpoint;
 mod cursor;
 mod decode;
 #[cfg(feature = "diagnostics")]
@@ -51,11 +52,9 @@ pub(crate) use recover::PersistedFilters;
 /// A valid run in pooled chunks, with an exact buffer for its index and
 /// footer.
 ///
-/// Holding a `Run` is proof of validity: it comes from
-/// [`RunBuilder::finish`](super::RunBuilder::finish) or from a full check by
-/// [`recover_persisted`](Self::recover_persisted). Reads never repeat
-/// that check. They still return errors, because a checksum mismatch in
-/// memory is a detectable event and not a programming error.
+/// A run comes from [`RunBuilder::finish`](super::RunBuilder::finish)
+/// or a checkpoint whose file checksum matched. Reads check the frames
+/// they use and report damage through [`CorruptRun`].
 ///
 /// The catalog keeps this handle for a whole packed file or a slice.
 /// All slices share the same bytes, filter, index and checkpoint identity.
@@ -67,7 +66,7 @@ pub(crate) use recover::PersistedFilters;
 ///   `sample_block` for training. A separator need not be a record key.
 /// - Cut with `bounded` or use `within` for known endpoints. Counts and sizes
 ///   describe the physical file even when the visible interval is smaller.
-/// - Save `chunks`, dictionary and filter data once per backing, plus `slice`
+/// - Save frames, index, dictionary and filters once per backing, plus `slice`
 ///   per handle. After recovery, `restore_slice` checks both endpoints.
 #[derive(Clone, Debug)]
 pub struct Run {
@@ -80,7 +79,7 @@ pub struct Run {
 #[derive(Debug)]
 struct RunBacking {
     /// All catalog views of this physical file share one disk identity.
-    checkpoint: std::sync::OnceLock<(u128, std::sync::OnceLock<u64>)>,
+    checkpoint: std::sync::OnceLock<(u128, std::sync::OnceLock<(u64, u64)>)>,
     cache_id: u64,
     residency: Residency,
     dictionary: Option<Arc<SharedDictionary>>,
@@ -101,7 +100,7 @@ struct RunBacking {
     /// The decoded length of the largest block, recorded when the run was
     /// built or validated.
     largest_block: usize,
-    /// Sum of bounded sample chunks, rebuilt during recovery.
+    /// Sum of bounded sample chunks.
     sample_weight: u64,
     raw_block_bytes: u64,
     column_expansion: u64,
@@ -152,6 +151,7 @@ impl RunLayout {
             min_key: &keys[..self.min_key_len],
             record_count: self.record_count,
             restart_heads: None,
+            #[cfg(test)]
             largest_block: None,
             settled: None,
             slice: None,
@@ -162,7 +162,7 @@ impl RunLayout {
 }
 
 /// What a builder or a validation pass found in a run's blocks.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct BlockSizes {
     pub logical_len: usize,
     pub payload_bytes: usize,
@@ -423,6 +423,7 @@ impl Run {
             filtered: self.backing.filter.is_some(),
             dictionary: self.backing.dictionary.as_deref(),
             restart_heads: Some(&self.backing.restart_heads),
+            #[cfg(test)]
             largest_block: Some(self.backing.largest_block),
             settled: self.backing.settled.as_ref(),
             slice: self.slice.as_ref().map(|r| KeyRange {
@@ -515,13 +516,16 @@ impl Run {
         if min.as_slice() < range.min || max.as_slice() > range.max || min > max {
             return Err(corrupt(0, RunCorruption::InvalidIndex));
         }
-        let mut workspace = ReadWorkspace::new();
-        let mut cursor = self.cursor(&mut workspace);
-        for edge in [&min, &max] {
-            cursor.seek(edge)?;
-            cursor.fill_head()?;
-            if cursor.head_key().is_none_or(|key| key != edge) {
-                return Err(corrupt(0, RunCorruption::InvalidIndex));
+        #[cfg(test)]
+        {
+            let mut workspace = ReadWorkspace::new();
+            let mut cursor = self.cursor(&mut workspace);
+            for edge in [&min, &max] {
+                cursor.seek(edge)?;
+                cursor.fill_head()?;
+                if cursor.head_key().is_none_or(|key| key != edge) {
+                    return Err(corrupt(0, RunCorruption::InvalidIndex));
+                }
             }
         }
         self.slice = Some(Box::new((min, max)));
@@ -536,7 +540,7 @@ impl Run {
     pub(crate) fn checkpoint(
         &self,
         id: impl FnOnce() -> u128,
-    ) -> &(u128, std::sync::OnceLock<u64>) {
+    ) -> &(u128, std::sync::OnceLock<(u64, u64)>) {
         self.backing
             .checkpoint
             .get_or_init(|| (id(), Default::default()))
@@ -580,7 +584,7 @@ impl Run {
         self.backing.data.stored_len()
     }
 
-    /// Regions in checkpoint file order, without materializing a whole run.
+    #[cfg(test)]
     pub(crate) fn chunks(&self) -> impl Iterator<Item = &[u8]> {
         self.backing.data.chunks()
     }
@@ -610,7 +614,7 @@ pub struct KeyRange<'a> {
 
 /// Constant-time access to run bytes whose validity is already established.
 ///
-/// [`open`](Self::open) checks only the footer and the ends of the index.
+/// Opening checks the footer and the ends of the index.
 ///
 /// # Trust contract
 ///
@@ -649,6 +653,7 @@ pub struct RunView<'a> {
     restart_heads: Option<&'a [u64]>,
     // Owned runs attach the largest block length found when they were built
     // or validated.
+    #[cfg(test)]
     largest_block: Option<usize>,
     // Owned runs attach their settled block counts.
     settled: Option<&'a SettledCounts>,

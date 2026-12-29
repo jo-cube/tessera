@@ -968,7 +968,7 @@ pub struct ReaderCounters {
     /// Point-read filter probes that passed the Bloom filter yet found no
     /// matching key in the run.
     pub filter_false_positives: u64,
-    /// Bytes hashed by CRC-32 checks while decoding compressed frames.
+    /// Bytes hashed by CRC-32 checks when loading frames.
     pub crc_bytes: u64,
     /// Owned decoded-block capacity retained, excluding shared block bytes.
     /// Point lookups keep two blocks whatever the number of runs; scans keep

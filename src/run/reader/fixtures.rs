@@ -123,7 +123,7 @@ impl Run {
         run
     }
 
-    /// The bytes a checkpoint stores.
+    /// The frames, fixed-width index and in-memory footer.
     pub fn as_bytes(&self) -> Vec<u8> {
         self.chunks().flatten().copied().collect()
     }

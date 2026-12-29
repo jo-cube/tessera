@@ -177,6 +177,7 @@ impl BlockPosition {
     }
 }
 
+#[cfg(test)]
 impl RecordWalk {
     pub(super) fn validate_series(
         &mut self,

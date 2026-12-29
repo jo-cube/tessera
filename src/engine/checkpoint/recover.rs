@@ -1,9 +1,11 @@
 //! Opening a committed checkpoint: every file of the generation CURRENT names
-//! is read, checked against the manifest and decoded before the engine
+//! is read and checked against the manifest before the engine
 //! exists. Nothing on disk changes, and there is no fallback.
 
 use super::*;
-use crate::run::waiting::persist::{Files, ValidationError, consistent, validate};
+use crate::run::waiting::persist::Files;
+#[cfg(test)]
+use crate::run::waiting::persist::{ValidationError, consistent, validate};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// A recovered engine core and the checkpoint's metadata.
@@ -37,6 +39,20 @@ fn open_current(dir: &Path, options: &Options) -> Result<Option<Recovered>> {
     let contents = generation.read()?;
     let core = generation.core(contents)?;
     Ok(Some((core, generation.manifest.metadata)))
+}
+
+/// Walk even checkpoints the test never reopens, before publishing them.
+#[cfg(test)]
+pub(super) fn check_written(dir: &Path, number: u64) -> Result<()> {
+    let (path, manifest) = read_manifest(dir, number, None)?;
+    let generation = Generation {
+        dir,
+        path,
+        manifest,
+        options: &Options::default(),
+        pool: ChunkPool::new(0),
+    };
+    generation.read().map(drop)
 }
 
 type Dictionaries = HashMap<u64, Arc<SharedDictionary>>;
@@ -137,7 +153,7 @@ impl Generation<'_> {
         } = &self.manifest;
         let mut read = read_in_order(runs, self.threads(), |entry| {
             let run = self.read_run(entry, dictionaries.get(&entry.dictionary))?;
-            let _ = run.checkpoint(|| entry.id).1.set(entry.sum);
+            let _ = run.checkpoint(|| entry.id).1.set((entry.len, entry.sum));
             Ok(run)
         });
         let mut whole = Vec::with_capacity(runs.len());
@@ -183,21 +199,11 @@ impl Generation<'_> {
         }
         let filters = filters.to_vec();
         data.truncate(entry.run_len as usize);
-        if self.options.memory_limit.is_some() {
-            // A tiny compressed file can contain a very large single record.
-            // Checking frame headers also checks the dictionary ID.
-            let largest = crate::run::RunView::open(&data)
-                .and_then(|mut view| {
-                    view.dictionary = dictionary.map(Arc::as_ref);
-                    view.largest_block_len()
-                })
-                .map_err(|error| damaged(Damage::Run(error)))?;
-            self.room(data.capacity() + 2 * filters.len() + largest)?;
-        }
         let (keys, prefix) = filters.split_at(key_filter_len);
         let filters = crate::run::PersistedFilters { keys, prefix, tag };
-        let run = Run::recover_persisted(data, filters, &self.pool, dictionary.cloned())
+        let run = Run::open_checkpoint(data, filters, &self.pool, dictionary.cloned())
             .map_err(|error| damaged(Damage::Run(error)))?;
+        self.room(run.largest_block())?;
         // The schedule is checked by the bounds of its files.
         if run.key_range().is_none() {
             return Err(damaged(Damage::ORDER));
@@ -205,15 +211,21 @@ impl Generation<'_> {
         Ok(run)
     }
 
-    /// The value pages and key files. Each file is read in turn, since a key
-    /// file refers to pages. Every key and value is then checked in parallel.
+    /// Read and sum independent files in parallel, then link the streams
+    /// in manifest order. Under a limit, admit just one buffer at a time.
     fn waiting(&self, dictionaries: &Dictionaries) -> Result<Files> {
         let entries = &self.manifest.waiting;
         let path = |entry: &WaitingEntry| FileId::Data(entry.id).path(self.dir);
         let mut waiting = Files::default();
+        let read = |entry: &WaitingEntry| read_file(&path(entry), (entry.len, entry.sum));
+        let threads = self.threads();
+        let mut reads = (threads > 1).then(|| read_in_order(entries, threads, read));
         for entry in entries {
             self.room((entry.len as usize).saturating_mul(2))?;
-            let bytes = read_file(&path(entry), (entry.len, entry.sum))?;
+            let bytes = match &mut reads {
+                Some(files) => files.next().expect("reading stops only at a failure")?,
+                None => read(entry)?,
+            };
             let records = entry.records as usize;
             waiting
                 .restore(
@@ -226,6 +238,15 @@ impl Generation<'_> {
                 )
                 .ok_or_else(|| corrupt(&path(entry), Damage::ORDER))?;
         }
+        #[cfg(test)]
+        self.check_waiting(&waiting)?;
+        Ok(waiting)
+    }
+
+    #[cfg(test)]
+    fn check_waiting(&self, waiting: &Files) -> Result<()> {
+        let entries = &self.manifest.waiting;
+        let path = |entry: &WaitingEntry| FileId::Data(entry.id).path(self.dir);
         let (sources, scratch) = waiting.validation_space();
         self.room(scratch)?;
         let available = self.options.memory_limit.map(|limit| {
@@ -247,8 +268,7 @@ impl Generation<'_> {
         if !consistent(&mut extents) {
             return Err(self.damaged(Damage::ORDER));
         }
-        drop(extents);
-        Ok(waiting)
+        Ok(())
     }
 
     /// The engine with these contents, before any worker starts.

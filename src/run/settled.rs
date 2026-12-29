@@ -1,6 +1,6 @@
 //! A block is settled when every record has a value.
 //! A fold can copy it into the bottom stripe without decoding. Counts
-//! beside the run keep the output totals exact and stay out of the format.
+//! beside the run keep the output totals exact and are saved at checkpoint.
 
 /// Records and uncompressed key-plus-value bytes per block, 0 records for a
 /// block that is not settled. Each column uses the narrower width that fits

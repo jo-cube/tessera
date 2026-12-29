@@ -31,6 +31,7 @@ impl<'a> RunView<'a> {
     /// reader of this run must hold for one block. A view of a [`Run`] reads
     /// the length recorded when the run was built or validated; a view of
     /// borrowed bytes checks every frame header without decoding.
+    #[cfg(test)]
     pub fn largest_block_len(self) -> Result<usize, CorruptRun> {
         if let Some(largest) = self.largest_block {
             return Ok(largest);
