@@ -58,6 +58,57 @@ fn exact_spelling_and_reusable_buffers() {
 }
 
 #[test]
+fn final_text_and_number_stop_at_the_value_and_dictionary_boundaries() {
+    let prefix = b"repeated text that pays for any inline spelling";
+    let mut out = Vec::new();
+    for len in 0..=COPY * 2 + 1 {
+        let gap = vec![b'x'; len];
+        for digits in 0..=20 {
+            if len == 0 && digits == 0 {
+                continue;
+            }
+            let kind = if digits == 0 { END } else { INT };
+            let mut list = Vec::new();
+            literal(
+                &mut list,
+                Word {
+                    kind: END,
+                    gap: prefix,
+                },
+            );
+            let last = list.len();
+            literal(&mut list, Word { kind, gap: &gap });
+            let expected = [prefix.as_slice(), &gap, &vec![b'1'; digits]].concat();
+            // Exercise a short final source, a source with room, and inline text.
+            for (code, padded) in [(3, false), (0, false), (3, true)] {
+                if padded {
+                    literal(
+                        &mut list,
+                        Word {
+                            kind: END,
+                            gap: &[b'z'; COPY],
+                        },
+                    );
+                }
+                let words = Words::open(&list).unwrap();
+                let mut bytes = Vec::new();
+                put(&mut bytes, expected.len() as u64);
+                bytes.extend_from_slice(&[2, code]);
+                if code == 0 {
+                    bytes.extend_from_slice(&list[last..]);
+                }
+                if digits > 0 {
+                    put(&mut bytes, "1".repeat(digits).parse().unwrap());
+                }
+                assert_eq!(words.validate(b"", &bytes), Some(expected.len()));
+                words.unpack(b"", &bytes, &mut out);
+                assert_eq!(out, expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn lengths_ids_spelling_and_repetitions_are_bounded() {
     let words = Words::open(&[INT, 1, b',']).unwrap();
     for bad in [
@@ -104,25 +155,30 @@ fn lengths_ids_spelling_and_repetitions_are_bounded() {
 
 #[test]
 fn checked_lengths_match_rendered_digits_at_every_scale() {
-    let mut out = Vec::new();
+    let mut out = Output {
+        buf: &mut [0; 24 + COPY],
+        at: 0,
+    };
     for scale in 0..=u64::MAX.ilog10() {
         let kind = if scale == 0 { INT } else { DATE + scale as u8 };
         for power in 0..=u64::MAX.ilog10() {
             let unit = 10u64.pow(power);
             for n in [unit - 1, unit, unit + 1, u64::MAX] {
                 let field = Field {
-                    word: Word { kind, gap: b"n=" },
+                    spelling: Spelling {
+                        kind,
+                        rest: b"n=",
+                        len: 2,
+                    },
                     mode: 0,
                     n,
                     stride: 0,
                     end: 0,
                 };
-                out.clear();
+                out.at = 0;
                 field.write::<false>(b"", &mut out, &mut 0).unwrap();
-                let mut left = out.len();
-                field
-                    .write::<true>(b"", &mut Vec::new(), &mut left)
-                    .unwrap();
+                let mut left = out.at;
+                field.write::<true>(b"", &mut out, &mut left).unwrap();
                 assert_eq!(left, 0, "scale {scale}, n {n}");
             }
         }

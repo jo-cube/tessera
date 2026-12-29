@@ -213,8 +213,48 @@ fn date(n: u64) -> [u8; 10] {
     let [h, i] = pair(d as u64);
     [a, b, c, e, b'-', f, g, b'-', h, i]
 }
+// One 128-bit copy for short spellings. The next field overwrites any
+// extra bytes, and unpack discards the spare space after the last field.
+const COPY: usize = 16;
+
+struct Output<'a> {
+    buf: &'a mut [u8],
+    at: usize,
+}
+
+impl Output<'_> {
+    #[inline(always)]
+    fn copy(&mut self, src: &[u8], len: usize) {
+        let dst = &mut self.buf[self.at..];
+        if len <= COPY
+            && let Some(chunk) = src.first_chunk::<COPY>()
+        {
+            dst[..COPY].copy_from_slice(chunk);
+        } else {
+            dst[..len].copy_from_slice(&src[..len]);
+        }
+        self.at += len;
+    }
+
+    #[inline(always)]
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.buf[self.at..self.at + bytes.len()].copy_from_slice(bytes);
+        self.at += bytes.len();
+    }
+
+    fn push(&mut self, byte: u8) {
+        self.buf[self.at] = byte;
+        self.at += 1;
+    }
+
+    fn repeat(&mut self, start: usize, len: usize) {
+        self.buf.copy_within(start..start + len, self.at);
+        self.at += len;
+    }
+}
+
 #[inline(always)]
-fn integer(out: &mut Vec<u8>, mut x: u64) {
+fn integer(out: &mut Output<'_>, mut x: u64) {
     if x < 10 {
         out.push(b'0' + x as u8);
         return;
@@ -223,8 +263,8 @@ fn integer(out: &mut Vec<u8>, mut x: u64) {
         out.extend_from_slice(&pair(x));
         return;
     }
-    let mut a = [0; 20];
-    let mut p = a.len();
+    let mut a = [0; 20 + COPY];
+    let mut p = 20;
     while x >= 100 {
         p -= 2;
         a[p..p + 2].copy_from_slice(&pair(x % 100));
@@ -237,10 +277,10 @@ fn integer(out: &mut Vec<u8>, mut x: u64) {
         p -= 1;
         a[p] = b'0' + x as u8
     }
-    out.extend_from_slice(&a[p..]);
+    out.copy(&a[p..], 20 - p);
 }
 #[inline(always)]
-fn hundredths(out: &mut Vec<u8>, n: u64) {
+fn hundredths(out: &mut Output<'_>, n: u64) {
     let [a, b] = pair(n % 100);
     if n < 1000 {
         out.extend_from_slice(&[b'0' + (n / 100) as u8, b'.', a])
@@ -253,7 +293,7 @@ fn hundredths(out: &mut Vec<u8>, n: u64) {
     }
 }
 #[inline]
-fn decimal(out: &mut Vec<u8>, n: u64, w: u8) {
+fn decimal(out: &mut Output<'_>, n: u64, w: u8) {
     if w == 2 {
         hundredths(out, n);
         return;
@@ -322,13 +362,37 @@ fn number(s: &mut &[u8]) -> Option<usize> {
     usize::try_from(read(s).ok()?).ok()
 }
 
-fn parse<'a>(s: &mut &'a [u8]) -> Option<Word<'a>> {
-    let kind = s.split_off_first()?;
+/// Keep the rest of the input available for a fixed-width copy, even
+/// when the text itself is shorter. Only the prefix belongs to the word.
+#[derive(Clone, Copy)]
+struct Spelling<'a> {
+    rest: &'a [u8],
+    len: u32,
+    kind: u8,
+}
+
+impl<'a> Spelling<'a> {
+    fn word(self) -> Word<'a> {
+        Word {
+            gap: &self.rest[..self.len as usize],
+            kind: self.kind,
+        }
+    }
+}
+
+#[inline]
+fn parse<'a>(s: &mut &'a [u8]) -> Option<Spelling<'a>> {
+    let kind = *s.split_off_first()?;
     let size = number(s)?;
-    let gap = s.split_off(..size)?;
-    match *kind {
-        END if gap.is_empty() => None,
-        0..=21 | 34..=73 => Some(Word { kind: *kind, gap }),
+    let rest = *s;
+    s.split_off(..size)?;
+    match kind {
+        END if size == 0 => None,
+        0..=21 | 34..=73 => Some(Spelling {
+            kind,
+            rest,
+            len: size.try_into().ok()?,
+        }),
         _ => None,
     }
 }
@@ -337,7 +401,7 @@ fn parse<'a>(s: &mut &'a [u8]) -> Option<Word<'a>> {
 /// rebuilt from those bytes, also when learning a new dictionary.
 pub(crate) struct Words {
     pub(crate) bytes: Box<[u8]>,
-    spans: Box<[(u32, u32)]>,
+    spans: Box<[u64]>,
     slots: Box<[u16]>,
 }
 
@@ -399,13 +463,14 @@ impl Words {
         let mut s = bytes;
         let mut spans = vec![];
         while !s.is_empty() {
-            let start = bytes.len() - s.len();
             let word = parse(&mut s)?;
-            let end = bytes.len() - s.len();
+            let offset = bytes.len() - word.rest.len();
             if spans.len() >= u16::MAX as usize - 1 {
                 return None;
             }
-            spans.push((start as u32, (end - word.gap.len()) as u32));
+            // One load gives the text offset, length and spelling kind.
+            const { assert!(MAX_DICTIONARY < 1 << 24) };
+            spans.push((offset as u64) << 32 | u64::from(word.len) << 8 | u64::from(word.kind));
         }
         let mut words = Self {
             bytes: bytes.into(),
@@ -428,16 +493,17 @@ impl Words {
     }
 
     #[inline]
-    fn word(&self, i: usize) -> Word<'_> {
-        let (start, gap) = self.spans[i];
-        let end = self
-            .spans
-            .get(i + 1)
-            .map_or(self.bytes.len(), |v| v.0 as usize);
-        Word {
-            kind: self.bytes[start as usize],
-            gap: &self.bytes[gap as usize..end],
+    fn spelling(&self, i: usize) -> Spelling<'_> {
+        let span = self.spans[i];
+        Spelling {
+            rest: &self.bytes[(span >> 32) as usize..],
+            len: (span as u32) >> 8,
+            kind: span as u8,
         }
+    }
+
+    fn word(&self, i: usize) -> Word<'_> {
+        self.spelling(i).word()
     }
 
     fn slot(&self, w: Word, h: usize) -> usize {
@@ -690,7 +756,7 @@ fn group(out: &mut Vec<u8>, v: &[u8], a: &[Part], width: usize) {
 
 #[derive(Clone, Copy)]
 struct Field<'a> {
-    word: Word<'a>,
+    spelling: Spelling<'a>,
     mode: u8,
     n: u64,
     stride: u64,
@@ -702,15 +768,15 @@ impl Field<'_> {
     fn write<const CHECK: bool>(
         &self,
         key: &[u8],
-        out: &mut Vec<u8>,
+        out: &mut Output<'_>,
         left: &mut usize,
     ) -> Option<()> {
         let n = self.n;
-        let k = self.word.kind;
-        let gap = self.word.gap;
+        let k = self.spelling.kind;
+        let len = self.spelling.len as usize;
         if CHECK {
             let digits = |x: u64| x.checked_ilog10().unwrap_or(0) as usize + 1;
-            let len = match k {
+            let suffix = match k {
                 END => 0,
                 INT => digits(n),
                 DATE => {
@@ -739,10 +805,10 @@ impl Field<'_> {
                     digits(n).max(scale + 1) + 1 - trim
                 }
             };
-            *left = left.checked_sub(gap.len())?.checked_sub(len)?;
+            *left = left.checked_sub(len)?.checked_sub(suffix)?;
             return Some(());
         }
-        out.extend_from_slice(gap);
+        out.copy(self.spelling.rest, len);
         match k {
             END => (),
             INT => integer(out, n),
@@ -764,16 +830,16 @@ impl Field<'_> {
 /// Emit runs of small decimals together. For fixed-width progressions
 /// copy the first row and change just the varying digits.
 fn repeat(
-    out: &mut Vec<u8>,
+    out: &mut Output<'_>,
     fields: &mut [Field],
     s: &mut &[u8],
     start: usize,
     count: usize,
 ) -> Option<bool> {
-    let bytes = out.len() - start;
+    let bytes = out.at - start;
     if let [f] = fields
-        && let [sep] = f.word.gap
-        && f.word.kind == DATE + 2
+        && let [sep] = f.spelling.word().gap
+        && f.spelling.kind == DATE + 2
         && f.mode == 3
     {
         for _ in 0..count {
@@ -798,10 +864,10 @@ fn repeat(
         if f.mode != 1 {
             return false;
         }
-        if f.word.kind == DATE {
+        if f.spelling.kind == DATE {
             return true;
         }
-        if f.word.kind != INT {
+        if f.spelling.kind != INT {
             return false;
         }
         let end = f.n as i128 + (f.stride as i64 as i128) * count as i128;
@@ -809,24 +875,24 @@ fn repeat(
             && f.n.checked_ilog10() == (end as u64).checked_ilog10()
     }) {
         for _ in 0..count {
-            let p = out.len();
-            out.extend_from_within(start..start + bytes);
+            let p = out.at;
+            out.repeat(start, bytes);
             for f in fields.iter_mut().filter(|f| f.mode != 0) {
                 f.n = f.n.wrapping_add(f.stride);
                 let mut j = p + f.end;
-                if f.word.kind == DATE {
-                    out[j - 10..j].copy_from_slice(&date(f.n))
+                if f.spelling.kind == DATE {
+                    out.buf[j - 10..j].copy_from_slice(&date(f.n))
                 } else {
                     let mut n = f.n;
                     while n >= 100 {
-                        out[j - 2..j].copy_from_slice(&pair(n % 100));
+                        out.buf[j - 2..j].copy_from_slice(&pair(n % 100));
                         j -= 2;
                         n /= 100
                     }
                     if n < 10 {
-                        out[j - 1] = b'0' + n as u8
+                        out.buf[j - 1] = b'0' + n as u8
                     } else {
-                        out[j - 2..j].copy_from_slice(&pair(n))
+                        out.buf[j - 2..j].copy_from_slice(&pair(n))
                     }
                 }
             }
@@ -882,14 +948,15 @@ impl Words {
                     .field::<false>(&mut s, id as usize, group)
                     .expect("checked field");
                 if id == 0 {
-                    let code = self.slots[self.slot(f.word, hash(f.word))];
+                    let word = f.spelling.word();
+                    let code = self.slots[self.slot(word, hash(word))];
                     if code != 0 {
                         // Replace only the zero, kind, gap length and gap.
                         // A code is at most three bytes, no longer than
                         // even the shortest inline spelling.
                         out.extend_from_slice(&pending[..pending.len() - before.len() - 1]);
                         put(out, u64::from(code));
-                        let n = f.word.gap.len();
+                        let n = word.gap.len();
                         pending = &before[1 + len(n as u64) + n..];
                     }
                 }
@@ -914,7 +981,8 @@ impl Words {
     }
 
     pub(crate) fn unpack(&self, key: &[u8], s: &[u8], out: &mut Vec<u8>) {
-        self.decode::<false>(key, s, out).expect("checked value");
+        let size = self.decode::<false>(key, s, out).expect("checked value");
+        out.truncate(size);
     }
 
     fn decode<'a, const CHECK: bool>(
@@ -923,7 +991,6 @@ impl Words {
         mut s: &'a [u8],
         out: &mut Vec<u8>,
     ) -> Option<usize> {
-        out.clear();
         if s.is_empty() {
             return Some(0);
         }
@@ -932,6 +999,7 @@ impl Words {
             if CHECK {
                 return (s.len() <= MAX_VALUE_LEN).then_some(s.len());
             }
+            out.clear();
             out.extend_from_slice(s);
             return Some(s.len());
         }
@@ -940,13 +1008,16 @@ impl Words {
                 return None;
             }
         } else {
-            out.reserve_exact(size);
+            out.reserve_exact((size + COPY).saturating_sub(out.len()));
+            out.resize(size + COPY, 0);
         }
+        let out = &mut Output { buf: out, at: 0 };
         let mut left = size;
         let mut fields = [Field {
-            word: Word {
+            spelling: Spelling {
                 kind: END,
-                gap: &[],
+                rest: &[],
+                len: 0,
             },
             mode: 0,
             n: 0,
@@ -966,7 +1037,7 @@ impl Words {
                 return None;
             }
             let row = fields.get_mut(..width)?;
-            let start = out.len();
+            let start = out.at;
             let before = left;
             let mut constant = true;
             for f in row.iter_mut() {
@@ -975,17 +1046,17 @@ impl Words {
                 constant &= f.mode == 0;
                 f.write::<CHECK>(key, out, &mut left)?;
                 if !CHECK {
-                    f.end = out.len() - start;
+                    f.end = out.at - start;
                 }
             }
             if constant {
                 if CHECK {
                     left = left.checked_sub((before - left).checked_mul(count - 1)?)?;
                 } else {
-                    let mut remaining = (out.len() - start) * (count - 1);
+                    let mut remaining = (out.at - start) * (count - 1);
                     while remaining > 0 {
-                        let n = remaining.min(out.len() - start);
-                        out.extend_from_within(start..start + n);
+                        let n = remaining.min(out.at - start);
+                        out.repeat(start, n);
                         remaining -= n;
                     }
                 }
@@ -1005,10 +1076,10 @@ impl Words {
                 }
             }
         }
-        (!CHECK || left == 0).then_some(size)
+        (if CHECK { left == 0 } else { out.at == size }).then_some(size)
     }
 
-    #[inline]
+    #[inline(always)]
     fn field<'a, const CHECK: bool>(
         &'a self,
         s: &mut &'a [u8],
@@ -1018,11 +1089,11 @@ impl Words {
         let word = match id {
             0 => parse(s)?,
             1 => return None,
-            _ if id - 2 < self.spans.len() => self.word(id - 2),
+            _ if id - 2 < self.spans.len() => self.spelling(id - 2),
             _ => return None,
         };
         let mut f = Field {
-            word,
+            spelling: word,
             mode: 0,
             n: 0,
             stride: 0,
