@@ -5,8 +5,8 @@ use std::sync::Barrier;
 use std::thread;
 
 use crate::engine::{
-    Compression, ENTRY_OVERHEAD, Engine, EngineStats, ErrorKind, Keyspace, MAX_KEY_LEN, Options,
-    Snapshot,
+    Clock, Compression, ENTRY_OVERHEAD, Engine, EngineStats, ErrorKind, Keyspace, MAX_KEY_LEN,
+    Options, Snapshot,
 };
 
 type Live = (Vec<u8>, Vec<u8>);
@@ -72,11 +72,11 @@ fn a_rejected_write_uses_no_sequence_number_and_changes_nothing() {
 #[test]
 fn the_last_sequence_number_is_used_once() {
     let engine = Engine::in_memory(Options {
-        last_seq: u64::MAX - 1,
+        last_seq: Clock::MAX - 1,
         ..Options::default()
     })
     .unwrap();
-    assert_eq!(engine.ks().put_seq(b"a", b"v"), Ok(u64::MAX));
+    assert_eq!(engine.ks().put_seq(b"a", b"v"), Ok(Clock::MAX));
     assert_eq!(value_of(&engine, b"a"), Some(b"v".to_vec()));
     engine.flush().unwrap();
     assert_eq!(value_of(&engine, b"a"), Some(b"v".to_vec()));
@@ -86,7 +86,7 @@ fn the_last_sequence_number_is_used_once() {
 #[should_panic(expected = "sequence numbers are exhausted")]
 fn a_write_after_the_largest_sequence_number_panics() {
     let engine = Engine::in_memory(Options {
-        last_seq: u64::MAX,
+        last_seq: Clock::MAX,
         ..Options::default()
     })
     .unwrap();

@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 
 use super::keyspaces::{KeyspaceState, MAX_KEYSPACES};
-use super::{Core, Error, ErrorKind, MAX_METADATA_LEN, Options, Result, catalog};
+use super::{Clock, Core, Error, ErrorKind, MAX_METADATA_LEN, Options, Result, catalog};
 
 mod checksum;
 mod errors;

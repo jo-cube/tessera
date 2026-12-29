@@ -1,5 +1,5 @@
 use crate::engine::{
-    Engine, ErrorKind, Keyspace, Options, Reader, Snapshot, UpdateError, WriteBatch,
+    Clock, Engine, ErrorKind, Keyspace, Options, Reader, Snapshot, UpdateError, WriteBatch,
 };
 
 /// `keys` through one multi-get, as owned values.
@@ -48,7 +48,7 @@ fn batches_are_ordered_atomic_and_reusable() {
 #[should_panic(expected = "sequence numbers are exhausted")]
 fn a_batch_after_the_last_sequence_number_panics() {
     let engine = Engine::in_memory(Options {
-        last_seq: u64::MAX - 1,
+        last_seq: Clock::MAX - 1,
         ..Options::default()
     })
     .unwrap();

@@ -4,33 +4,40 @@ use std::sync::Barrier;
 use std::thread;
 
 #[test]
-fn a_group_can_span_the_middle_of_the_clock() {
+fn a_group_past_the_end_leaves_the_clock_exhausted() {
     let clock = Clock::default();
-    clock.restore(Clock::HALF - 2);
-    assert_eq!(clock.draw(1), Some(Clock::HALF - 1));
-    assert_eq!(clock.draw(3), Some(Clock::HALF + 2));
-    assert_eq!(clock.draw(1), Some(Clock::HALF + 3));
-    assert_eq!(clock.current(), Clock::HALF + 3);
+    clock.restore(Clock::MAX - 1);
+    assert_eq!(clock.draw(2), None);
+    assert_eq!(clock.current(), Clock::MAX);
+    // Observe a concurrent draw between its addition and its reset.
+    clock.issued.fetch_add(1, AcqRel);
+    assert_eq!(clock.current(), Clock::MAX);
+    assert_eq!(clock.draw(1), None);
 }
 
 #[test]
 fn concurrent_draws_cannot_reuse_an_exhausted_number() {
-    let clock = Clock::default();
-    clock.restore(u64::MAX - 1);
-    assert_eq!(clock.draw(2), None);
-    let ready = Barrier::new(4);
-    thread::scope(|s| {
-        let draws = [(); 4].map(|_| {
-            s.spawn(|| {
-                ready.wait();
-                clock.draw(1)
-            })
+    for len in [1, u32::MAX] {
+        let clock = Clock::default();
+        clock.restore(Clock::MAX - u64::from(len));
+        let ready = Barrier::new(4);
+        thread::scope(|s| {
+            let draws = [(); 4].map(|_| {
+                s.spawn(|| {
+                    ready.wait();
+                    let stamp = clock.draw(len);
+                    assert_eq!(clock.current(), Clock::MAX);
+                    stamp
+                })
+            });
+            let stamps = draws.map(|t| t.join().unwrap());
+            assert_eq!(
+                stamps.into_iter().flatten().collect::<Vec<_>>(),
+                [Clock::MAX]
+            );
         });
-        let stamps = draws.map(|t| t.join().unwrap());
-        assert_eq!(stamps.into_iter().flatten().collect::<Vec<_>>(), [u64::MAX]);
-    });
-    assert_eq!(clock.draw(1), None);
-    assert_eq!(clock.current(), u64::MAX);
+        assert_eq!(clock.draw(1), None);
+    }
 }
 
 fn put<'a>(space: u32, key: &'a [u8], val: &'a [u8]) -> Op<'a> {

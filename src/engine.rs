@@ -693,7 +693,7 @@ fn overlap(mut bounds: Vec<(&[u8], bool)>) -> usize {
 }
 
 const LOCK: &str = "a write section holding the state lock panicked";
-/// At one update per nanosecond, 2^64 sequence numbers last 584 years.
+/// At one update per nanosecond, 2^63 sequence numbers last 292 years.
 const SEQUENCES: &str = "sequence numbers are exhausted";
 
 #[cfg(test)]

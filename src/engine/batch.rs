@@ -352,9 +352,10 @@ impl Core {
                 ceiling = Some(self.admit_sized(kind, charge)?);
                 continue;
             }
-            self.current_seq()
-                .checked_add(ops.len() as u64)
-                .expect(SEQUENCES);
+            assert!(
+                ops.len() as u64 <= Clock::MAX - self.current_seq(),
+                "{SEQUENCES}"
+            );
             let input = ops.clone().map(|(id, key, value)| {
                 (
                     KeyPrefix::new(id),
@@ -405,7 +406,7 @@ mod tests {
     fn a_memtable_batch_can_use_the_last_sequence() {
         {
             let engine = Engine::in_memory(Options {
-                last_seq: u64::MAX - 8,
+                last_seq: Clock::MAX - 8,
                 ..Options::default()
             })
             .unwrap();
@@ -414,7 +415,7 @@ mod tests {
             for i in 0..8 {
                 batch.put(&ks, &[i], &[i]);
             }
-            assert_eq!(engine.write_seq(&batch), Ok(u64::MAX));
+            assert_eq!(engine.write_seq(&batch), Ok(Clock::MAX));
             for i in 0..8 {
                 assert_eq!(ks.get(&[i]).unwrap(), Some(vec![i]));
             }

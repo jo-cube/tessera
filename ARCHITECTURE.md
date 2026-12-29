@@ -59,7 +59,9 @@ the writer marks this row ready and adds the group length to the engine
 clock. It tries to install the resulting number in the empty stamp.
 A reader that finds a ready group without a stamp makes the same offer.
 Only one offer wins. The rest leave gaps. A stalled writer holds up
-neither a reader nor publication by other writers.
+neither a reader nor publication by other writers. The clock stops at
+2^63. Concurrent offers can overshoot internally, but no reader sees a
+higher number and no group can use part of its interval.
 
 A snapshot takes one clock reading. A group still linking cannot get a
 number that low. An earlier offer can still win, so a reader resolves
@@ -545,7 +547,8 @@ In unit tests each checkpoint also goes through the full record walk.
 It checks keys, filters, word lengths, overlapping page copies and the
 stored counts against the decoded records.
 
-Recovery resumes above the saved clock, including unused numbers. It
+Recovery rejects a clock beyond the [last sequence number](#visibility).
+It resumes above the saved clock, including unused numbers, and
 rebuilds each frozen table from its checkpoint files, sorting by
 key then descending sequence and keeping the newest copy per key within
 a cohort. Recovered tables start frozen.

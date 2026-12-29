@@ -645,10 +645,10 @@ impl Pool {
         // The pool can fail between the last admission and taking its
         // lock. Check under the lock before spending a sequence.
         self.check_locked(core, &mut s)?;
-        let Some(_) = core.current_seq().checked_add(1) else {
+        if core.current_seq() == Clock::MAX {
             drop(s);
             panic!("{SEQUENCES}");
-        };
+        }
         let mut retired = Vec::with_capacity(batches.len());
         let mut next = Vec::with_capacity(batches.len());
         let now = Instant::now();

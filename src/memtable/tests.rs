@@ -11,7 +11,7 @@ use crate::ledger::Account;
 use crate::memtable::Record;
 use crate::memtable::credit::STEP;
 use crate::memtable::{
-    ENTRY_OVERHEAD, FrozenMemtable, Key, MemoryUsage, Memtable, TableError, TableView,
+    Clock, ENTRY_OVERHEAD, FrozenMemtable, Key, MemoryUsage, Memtable, TableError, TableView,
 };
 use crate::test_support::{Rng, edge_keys, near};
 
@@ -98,10 +98,10 @@ fn sequence_numbers_rise_across_tables_from_zero_to_the_largest() {
         table = Memtable::new(ROOMY, table.freeze().last_seq());
         refuse(&mut table, 0, 0);
     }
-    table.put(b"a", u64::MAX, b"v").unwrap();
-    assert_eq!(seen(&table.view(), b"a").unwrap().0, u64::MAX);
-    for seq in [u64::MAX, u64::MAX - 1, 0] {
-        refuse(&mut table, seq, u64::MAX);
+    table.put(b"a", Clock::MAX, b"v").unwrap();
+    assert_eq!(seen(&table.view(), b"a").unwrap().0, Clock::MAX);
+    for seq in [Clock::MAX, Clock::MAX - 1, 0] {
+        refuse(&mut table, seq, Clock::MAX);
     }
 }
 

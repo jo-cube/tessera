@@ -651,6 +651,8 @@ fn a_manifest_whose_fields_disagree_is_refused_with_the_reason() {
         bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
     };
 
+    invalid(&|m| m.last_seq = Clock::MAX + 1);
+
     // The keyspaces: their names, IDs and table.
     fields("a run belongs to a keyspace that is not listed", &|m| {
         m.keyspaces.retain(|k| k.name != "c");
@@ -816,14 +818,14 @@ fn a_table_file_with_records_that_cannot_be_is_refused() {
     // A record header that reaches into the trailer.
     for remaining in 1..16 {
         let mut bytes = original[..second].to_vec();
-        bytes[48..56].copy_from_slice(&u64::MAX.to_le_bytes());
+        bytes[48..56].copy_from_slice(&Clock::MAX.to_le_bytes());
         bytes.extend(vec![0; remaining]);
         bytes.extend_from_slice(&1u64.to_le_bytes());
         bytes.extend_from_slice(&0u64.to_le_bytes());
         reseal(&mut bytes);
         let listed = |m: &mut Manifest| {
-            m.last_seq = u64::MAX;
-            m.tables[0].to = u64::MAX;
+            m.last_seq = Clock::MAX;
+            m.tables[0].to = Clock::MAX;
             m.tables[0].records = 1;
         };
         saved.refuses_table(bytes, listed, TABLE);

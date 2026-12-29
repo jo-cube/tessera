@@ -136,57 +136,33 @@ struct Counter(AtomicU64);
 #[derive(Default)]
 pub(crate) struct Clock {
     issued: AtomicU64,
-    tail: AtomicU64,
     failed: AtomicBool,
 }
 impl Clock {
-    // A single draw can overshoot by one per concurrent caller. Keep
-    // the upper half out of this counter so even those draws cannot wrap.
-    const HALF: u64 = 1 << 63;
+    // Leave the upper half for concurrent draws past the end. Each
+    // caller can add at most u32::MAX once before resetting to MAX.
+    pub(crate) const MAX: u64 = 1 << 63;
 
     pub(crate) fn restore(&self, seq: u64) {
-        self.tail.store(seq.max(Self::HALF), Relaxed);
-        self.issued.store(seq.min(Self::HALF), Release);
+        debug_assert!(seq <= Self::MAX);
+        self.issued.store(seq, Release);
     }
 
     pub(crate) fn current(&self) -> u64 {
         assert!(!self.failed.load(Acquire), "a table write panicked");
-        let n = self.issued.load(Acquire);
-        if n < Self::HALF {
-            n
-        } else {
-            self.tail.load(Acquire).max(Self::HALF)
-        }
+        self.issued.load(Acquire).min(Self::MAX)
     }
+
     pub(crate) fn draw(&self, len: u32) -> Option<u64> {
         note(Scope::Global, 1);
         let len = u64::from(len);
-        let start = if len == 1 {
-            let n = self.issued.fetch_add(1, AcqRel);
-            if n < Self::HALF {
-                return Some(n + 1);
-            }
-            self.issued.fetch_sub(1, Relaxed);
-            Self::HALF
-        } else {
-            let n = self
-                .issued
-                .fetch_update(AcqRel, Acquire, |v| {
-                    (v < Self::HALF).then(|| (v + len).min(Self::HALF))
-                })
-                .unwrap_or(Self::HALF);
-            if n + len <= Self::HALF {
-                return Some(n + len);
-            }
-            n
-        };
-        // A batch spanning the midpoint can use its prefix only if it
-        // wins the first tail interval. Otherwise leave a gap as usual.
-        let next = |v: u64| (if v <= Self::HALF { start } else { v }).checked_add(len);
-        self.tail
-            .fetch_update(AcqRel, Acquire, next)
-            .ok()
-            .and_then(next)
+        let end = self.issued.fetch_add(len, AcqRel) + len;
+        if end > Self::MAX {
+            // A reader may already have seen MAX. Never reuse a partial group.
+            self.issued.store(Self::MAX, Release);
+            return None;
+        }
+        Some(end)
     }
 }
 

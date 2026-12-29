@@ -621,7 +621,7 @@ mod tests {
 
     fn last_sequence_engine() -> (Engine, WriteBatch) {
         let engine = Engine::in_memory(Options {
-            last_seq: u64::MAX - 1,
+            last_seq: Clock::MAX - 1,
             ..Options::default()
         })
         .unwrap();
@@ -634,8 +634,8 @@ mod tests {
     #[test]
     fn ingestion_uses_the_last_sequence_once() {
         let (engine, batch) = last_sequence_engine();
-        assert_eq!(engine.ingest_sorted(&batch), Ok(u64::MAX));
-        assert_eq!(engine.ingest_sorted(&WriteBatch::new()), Ok(u64::MAX));
+        assert_eq!(engine.ingest_sorted(&batch), Ok(Clock::MAX));
+        assert_eq!(engine.ingest_sorted(&WriteBatch::new()), Ok(Clock::MAX));
         check_snapshot(
             &engine.snapshot(),
             &engine.ks(),
@@ -657,7 +657,7 @@ mod tests {
         let (engine, batch) = last_sequence_engine();
         let during = engine.clone();
         engine.core.hooks.after_ingest_build.once(move |()| {
-            assert_eq!(during.ks().put_seq(b"b", b"last write"), Ok(u64::MAX));
+            assert_eq!(during.ks().put_seq(b"b", b"last write"), Ok(Clock::MAX));
         });
         let _ = engine.ingest_sorted(&batch);
     }

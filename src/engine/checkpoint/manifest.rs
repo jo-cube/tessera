@@ -214,7 +214,10 @@ impl Header {
         if header.keyspaces as usize > MAX_KEYSPACES {
             return Err(Damage::KEYSPACES);
         }
-        if u64::from(header.metadata) > max_metadata || header.previous >= header.generation {
+        if u64::from(header.metadata) > max_metadata
+            || header.previous >= header.generation
+            || header.last_seq > Clock::MAX
+        {
             return Err(Damage::ORDER);
         }
         let expected = (shortest
