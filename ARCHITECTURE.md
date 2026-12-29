@@ -492,9 +492,9 @@ Dictionary training normally leaves other workers their slots and writers
 `min(L / 8, 64 MiB)`. If a minimum trial fits alone but could lose that
 room to a full pool, the first [training](#dictionary-training) gets a
 turn after running builds finish. Writers can fill the remaining table
-room, then wait for the usual flush or memory relief. If the trial wins
-while the sample is still at its minimum, training keeps this priority
-until there is enough input to sample one byte in sixteen. A rejected
+room, then wait for the usual flush or memory relief. If the trial wins,
+training keeps this priority until a trial sees enough input for a
+sample eight times the maximum dictionary size. A rejected first
 dictionary gets no such priority on later trials.
 
 ## Checkpoints

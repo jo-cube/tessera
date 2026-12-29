@@ -14,6 +14,8 @@ const MIN_SAMPLE: usize = 64 * MIN_DICTIONARY;
 // Leave room for the held-out chunks and many more training bytes
 // than can fit in the dictionary.
 const MAX_SAMPLE: usize = 64 * MAX_DICTIONARY;
+/// A trial can spend at most one eighth of its sample on the dictionary.
+const DICTIONARY_SHARE: usize = 8;
 /// FastCover's frequency tables, contexts and output buffer.
 const TRAINER_WORKSPACE: usize = 16 << 20;
 /// Space per candidate including prepared tables, charged separately.
@@ -350,13 +352,13 @@ fn word_gain(old: Option<&Words>, new: Option<&Words>) -> f64 {
     }
 }
 
-/// Give a keyspace its first trial. If the minimum sample won, let it
-/// grow to the ordinary sampling rate before relying on spare room.
+/// Give a keyspace its first trial. If it wins, keep priority until
+/// the input would support a sample for a full-size dictionary.
 pub(super) fn starting(context: &DictionaryContext) -> bool {
     let state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
-    state
-        .trained
-        .is_none_or(|last| state.active.is_some() && last.held < SAMPLED_SHARE * MIN_SAMPLE as u64)
+    state.trained.is_none_or(|last| {
+        state.active.is_some() && sample_len(last.held) / DICTIONARY_SHARE < MAX_DICTIONARY
+    })
 }
 
 /// What a keyspace holds if its dictionary should be judged again, `still`
@@ -562,7 +564,7 @@ impl Core {
         }
         let plain = (compare || !words).then(|| Sample::training(std::mem::take(&mut train)));
         let target = (holding.stored / crate::run::DICTIONARY_MULTIPLE)
-            .min(limit / 8)
+            .min(limit / DICTIONARY_SHARE)
             .clamp(MIN_DICTIONARY, MAX_DICTIONARY);
         let active = if let Some((train, sizes, _)) = &plain {
             let raw: usize = held.iter().map(|b| b.len()).sum();
