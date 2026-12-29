@@ -77,12 +77,13 @@ struct PackedTraining {
     sizes: Vec<usize>,
     raw: u64,
     limit: usize,
+    goal: usize,
     full: bool,
     source: Option<(u64, bool)>,
 }
 
 impl PackedTraining {
-    fn new(words: Words, limit: usize) -> Self {
+    fn new(words: Words, limit: usize, target: usize) -> Self {
         Self {
             words,
             packer: Packer::default(),
@@ -91,9 +92,17 @@ impl PackedTraining {
             sizes: Vec::new(),
             raw: 0,
             limit,
+            goal: (target * crate::run::DICTIONARY_MULTIPLE).min(limit),
             full: false,
             source: None,
         }
+    }
+
+    // Cover at least a sample of original text and a dictionary's
+    // training multiple of packed text. Spread both across the walk.
+    fn ahead(&self, offset: usize) -> bool {
+        self.raw > offset as u64
+            && self.data.len() as u64 * self.limit as u64 > offset as u64 * self.goal as u64
     }
 
     fn observe(
@@ -204,7 +213,7 @@ impl Sample {
         let ordinal = self.chunks;
         let words = dict.and_then(|d| d.words.as_deref());
         if let Some(train) = &mut self.packed {
-            if !train.full && !ordinal.is_multiple_of(HELD_OUT_EVERY) {
+            if !train.full && !ordinal.is_multiple_of(HELD_OUT_EVERY) && !train.ahead(self.bytes) {
                 train.observe(block, dict)?;
             }
             return Ok(());
@@ -633,7 +642,7 @@ impl Core {
         };
         let compared = compare && !examples.held.is_empty() && !examples.train.is_empty();
         let base = incumbent.as_ref().and_then(|d| d.words.as_deref());
-        let mut candidate = examples.candidate(base, ordinary);
+        let mut candidate = examples.candidate(base, ordinary, target);
         if candidate.is_some() && examples.skipped {
             // Large or already packed blocks can yield many more records
             // than fit as whole examples. Keep the same held-out chunks.
@@ -805,7 +814,12 @@ impl Examples {
         }
     }
 
-    fn candidate(&mut self, base: Option<&Words>, ordinary: f64) -> Option<PackedTraining> {
+    fn candidate(
+        &mut self,
+        base: Option<&Words>,
+        ordinary: f64,
+        target: usize,
+    ) -> Option<PackedTraining> {
         if self.held.is_empty() || self.train.is_empty() {
             return None;
         }
@@ -836,7 +850,7 @@ impl Examples {
             return None;
         }
         let words = Words::grow(base, rows())?;
-        Some(PackedTraining::new(words, self.sample))
+        Some(PackedTraining::new(words, self.sample, target))
     }
 
     fn fit(

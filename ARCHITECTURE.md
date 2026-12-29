@@ -351,7 +351,10 @@ cut in the first waiting file, since spacing the rows can hide sharing.
 If whole examples skipped training rows, the worker walks the same sample
 again after freeing the chunk buffers. It skips the same held-out blocks,
 copies compatible packed values and packs the rest one at a time. Packed
-bytes and their lengths share one sample budget. The word list and scoring
+bytes and their lengths share one sample budget. To spread that budget
+over the walk, it skips blocks while ahead on both original and packed
+bytes. The goals are one sample of original text and sixteen dictionary
+lengths of packed text, subject to the shared limit. The word list and scoring
 still use the bounded whole examples. The worker releases the picture
 before training Zstandard on packed values.
 

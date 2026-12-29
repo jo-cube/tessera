@@ -597,7 +597,7 @@ fn packed_training_counts_encoded_values_and_skips_held_blocks() {
     let packed = Packer::default().pack(&words, b"", &value).to_vec();
     let limit = crate::run::SAMPLE_CHUNK;
     let mut sample = Sample {
-        packed: Some(PackedTraining::new(words, limit)),
+        packed: Some(PackedTraining::new(words, limit, MIN_DICTIONARY)),
         ..Sample::default()
     };
     let mut block = crate::block::BlockBuilder::new();
@@ -843,7 +843,7 @@ fn a_retired_word_list_sets_no_replacement_margin() {
     let full = Words::learn(std::iter::repeat_n((&[][..], gap.as_slice()), 2)).unwrap();
     assert_eq!(full.bytes.len(), MAX_DICTIONARY);
     rows.sample = rows.data.len() + rows.train.len() * size_of::<usize>();
-    let sample = rows.candidate(Some(&full), 1.0).unwrap();
+    let sample = rows.candidate(Some(&full), 1.0, MIN_DICTIONARY).unwrap();
     let new = rows.fit(core, MIN_DICTIONARY, sample).unwrap();
     let old = SharedDictionary::new(1, new.bytes.to_vec(), core.chunks.ledger().clone())
         .unwrap()
@@ -855,4 +855,20 @@ fn a_retired_word_list_sets_no_replacement_margin() {
     assert!((1.0 - CLEAR_CHANGE..1.0 - ADOPTION_GAIN).contains(&price(&new)));
     let (chosen, _) = rows.choose(core, total, Some(new), None, Some(&old));
     assert!(chosen.is_some_and(|d| d.words.is_some() && d.id != old.id));
+}
+
+#[test]
+fn packed_sampling_spreads_both_budgets_across_the_walk() {
+    let words = Words::learn(std::iter::repeat_n((&[][..], b"count".as_slice()), 2)).unwrap();
+    let mut sample = PackedTraining::new(words, MAX_SAMPLE, MAX_DICTIONARY);
+    let midway = MAX_SAMPLE / 2;
+    sample.raw = MAX_SAMPLE as u64;
+    assert!(!sample.ahead(midway));
+    sample
+        .data
+        .resize(MAX_DICTIONARY * crate::run::DICTIONARY_MULTIPLE, 1);
+    assert!(sample.ahead(midway));
+    assert!(!sample.ahead(MAX_SAMPLE));
+    sample.raw = midway as u64;
+    assert!(!sample.ahead(midway));
 }
