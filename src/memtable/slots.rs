@@ -24,6 +24,11 @@ impl<T: Default> Slots<T> {
         (segment as usize, (n - (FIRST << segment)) as usize)
     }
 
+    #[cfg(test)]
+    pub(super) fn allocated(count: usize) -> usize {
+        ((count + FIRST as usize).next_power_of_two() - FIRST as usize) * size_of::<T>()
+    }
+
     /// The slot at `index`, or `None` if its segment was never added.
     #[inline]
     pub(super) fn get(&self, index: u32) -> Option<&T> {

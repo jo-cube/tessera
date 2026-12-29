@@ -54,6 +54,8 @@ use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Value};
 use crate::chunk::ChunkPool;
 
 mod arena;
+#[cfg(test)]
+mod shared;
 mod slots;
 mod tree;
 #[cfg(feature = "diagnostics")]
