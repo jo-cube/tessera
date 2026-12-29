@@ -20,7 +20,7 @@ const TRAINER_WORKSPACE: usize = 16 << 20;
 const CANDIDATE_ROOM: usize = 4 << 20;
 /// Allow for error on each side of a comparison before rewriting a keyspace.
 const ADOPTION_GAIN: f64 = 0.02;
-/// Required saving over ordinary blocks or a qualifying word dictionary.
+/// Required saving when switching to words or changing existing codes.
 const WORD_GAIN: f64 = 0.10;
 /// Reserve a tenth of sampled chunks for comparison, never for training.
 const HELD_OUT_EVERY: usize = 10;
@@ -339,6 +339,13 @@ fn sample_len(held: u64) -> usize {
 fn adoption_limit(plain: f64, current: Option<f64>) -> f64 {
     let baseline = current.map_or(plain, |cost| plain.min(cost / (1.0 + ADOPTION_GAIN)));
     baseline * (1.0 - ADOPTION_GAIN)
+}
+
+fn word_gain(old: Option<&Words>, new: Option<&Words>) -> f64 {
+    match (old, new) {
+        (Some(old), Some(new)) if new.bytes.starts_with(&old.bytes) => ADOPTION_GAIN,
+        _ => WORD_GAIN,
+    }
 }
 
 /// What a keyspace holds if its dictionary should be judged again, `still`
@@ -678,7 +685,9 @@ impl Examples {
         let mut choice = baseline;
         for dict in keep.cloned().into_iter().chain(candidate) {
             let size = self.trial(core, total, Some(&dict));
-            if size <= best * (1.0 - WORD_GAIN) {
+            let words = choice.as_ref().and_then(|d| d.words.as_deref());
+            let gain = word_gain(words, dict.words.as_deref());
+            if size <= best * (1.0 - gain) {
                 best = size;
                 choice = Some(dict);
             }

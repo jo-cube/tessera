@@ -363,8 +363,9 @@ The worker builds runs of held-out records and counts stored bytes,
 including each run's share of its serialized dictionary. Adopting or
 keeping words requires at least 10% less space than the best ordinary
 encoding, including column trials. A new word dictionary must save the
-same fraction over a qualifying incumbent. Word blocks have a
-[smaller target](docs/options.md#block_size).
+same fraction over a qualifying incumbent unless its list starts with the
+entire old list. That preserves all existing codes, so a 2% saving suffices.
+Word blocks have a [smaller target](docs/options.md#block_size).
 
 Each value stands alone. A word supplies the text before a number and
 its spelling rule, or the remaining text. An unknown word travels inline.

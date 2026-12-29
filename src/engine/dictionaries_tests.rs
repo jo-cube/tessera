@@ -820,6 +820,14 @@ fn a_retired_word_list_sets_no_replacement_margin() {
     rows.sample = rows.data.len() + rows.train.len() * size_of::<usize>();
     let sample = rows.candidate(Some(&full), 1.0, MIN_DICTIONARY).unwrap();
     let new = rows.fit(core, MIN_DICTIONARY, sample).unwrap();
+    let words = new.words.as_deref();
+    let extra = std::iter::repeat_n((&[][..], b"extra".as_slice()), 2);
+    let grown = Words::grow(words, extra).unwrap();
+    assert_eq!(word_gain(words, words), ADOPTION_GAIN);
+    assert_eq!(word_gain(words, Some(&grown)), ADOPTION_GAIN);
+    assert_eq!(word_gain(Some(&grown), words), WORD_GAIN);
+    assert_eq!(word_gain(words, Some(&full)), WORD_GAIN);
+    assert_eq!(word_gain(None, words), WORD_GAIN);
     let old = SharedDictionary::new(1, new.bytes.to_vec(), core.chunks.ledger().clone())
         .unwrap()
         .with_words(full);
