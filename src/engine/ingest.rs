@@ -405,7 +405,6 @@ impl Core {
                 }
                 let drain = gate.insert(IngestGate {
                     core: self,
-
                     keys: batch_keys.as_ref().unwrap(),
                     held: false,
                 });
@@ -430,7 +429,7 @@ impl Core {
         #[cfg(feature = "diagnostics")]
         self.chunks.work(0, 0, raw, bytes);
         self.chunks.ingested(batch.payload_bytes());
-        // The gate releases the key scratch before its charge.
+        // Drop the gate's borrow before freeing the keys and their charge.
         let gated = gate.as_mut().is_some_and(|gate| gate.open());
         drop(gate);
         drop(batch_keys);
@@ -547,8 +546,8 @@ mod tests {
         let mut batch = WriteBatch::new();
         batch.put(&ks, b"a", b"new");
 
-        // The build and key scratch already fit. A disjoint write leaves
-        // pressure at the last check, with the writer stripeed.
+        // The build and key scratch already fit. A disjoint write uses
+        // that room before ingestion rechecks it under all writer stripes.
         let after = engine.clone();
         let (send, held) = std::sync::mpsc::channel();
         engine.core.hooks.after_ingest_drain.set(move |()| {

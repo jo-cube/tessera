@@ -230,8 +230,9 @@ fn a_reader_pins_again_only_after_a_freeze_or_publication() {
     assert_eq!(pinned_by(b"later"), first);
 }
 
-/// Writers and readers run freely over tables small enough to be frozen and
-/// published all the time. Each writer overwrites its group of keys in one batch, then notes the batch in one more key.
+/// Small tables freeze and publish frequently as readers and writers run.
+/// Each writer replaces its group of keys in one batch, then records the
+/// batch in one more key.
 #[test]
 fn concurrent_reads_see_whole_batches_in_order_and_every_acknowledged_write() {
     const WRITERS: u64 = 3;
