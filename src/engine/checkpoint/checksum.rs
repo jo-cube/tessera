@@ -1,5 +1,5 @@
 //! Streaming XXH64 with seed zero. All arithmetic is modulo 2^64.
-//! https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md
+//! [XXH64 specification](https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md)
 
 use std::num::Wrapping as W;
 

@@ -67,7 +67,8 @@ pub(crate) use recover::PersistedFilters;
 /// - Cut with `bounded` or use `within` for known endpoints. Counts and sizes
 ///   describe the physical file even when the visible interval is smaller.
 /// - Save frames, index, dictionary and filters once per backing, plus `slice`
-///   per handle. After recovery, `restore_slice` checks both endpoints.
+///   per handle. `restore_slice` checks the bounds against the run range.
+///   Tests also look up each endpoint.
 #[derive(Clone, Debug)]
 pub struct Run {
     backing: Arc<RunBacking>,
@@ -621,7 +622,7 @@ pub struct KeyRange<'a> {
 /// Reads are memory safe, panic free and bounded by the run length and
 /// [`MAX_BLOCK_LEN`](crate::block::MAX_BLOCK_LEN) on every input, and report
 /// any malformed footer, table entry, frame or record they touch as
-/// [`CorruptRun`]. Compressed frames are checksummed before they are decoded.
+/// [`CorruptRun`]. Each loaded frame is checksummed before use.
 ///
 /// Reads cannot see what they do not touch: on invalid bytes, such as an index
 /// key that disagrees with its block or blocks in the wrong order, a read may

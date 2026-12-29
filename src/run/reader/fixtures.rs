@@ -5,7 +5,7 @@ use std::sync::Weak;
 use super::*;
 
 impl Run {
-    /// The run `bytes` hold, checked as recovery checks it, without filters.
+    /// The run `bytes` hold, fully validated without filters.
     pub(crate) fn recover(bytes: impl AsRef<[u8]>) -> Result<Self, CorruptRun> {
         Self::recover_with(bytes, &[], &ChunkPool::new(0), None)
     }
