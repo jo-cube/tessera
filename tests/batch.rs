@@ -305,8 +305,18 @@ mod write_each {
             let writer = scope.spawn(|| engine.write_each(&batch));
             stop.reached();
             assert!(engine.drop_keyspace("doomed").unwrap());
+            let replacement = engine.keyspace("doomed").unwrap();
             stop.release();
-            writer.join().unwrap().unwrap_err()
+            let error = writer.join().unwrap().unwrap_err();
+            assert!(
+                engine
+                    .reader()
+                    .range(&replacement, ..)
+                    .next()
+                    .unwrap()
+                    .is_none()
+            );
+            error
         });
         assert_eq!(error.kind(), ErrorKind::KeyspaceDropped);
         let unapplied = error.unapplied_indices();
@@ -327,6 +337,7 @@ mod write_each {
     #[test]
     fn a_memory_refusal_mid_call_stops_it_with_the_exact_unapplied_positions() {
         let engine = Engine::in_memory(Options {
+            memtable_size: 8 << 10,
             memory_limit: Some(64 << 20),
             ..Options::default()
         })
@@ -338,12 +349,19 @@ mod write_each {
         }
         let ledger = engine.core.chunks.ledger();
         let (ceiling, reserve) = ledger.writer_limits();
-        let _pin = ledger.charge(crate::ledger::Account::Runs, ceiling + reserve);
-        let error = engine.write_each(&batch).unwrap_err();
+        let stop = engine.core.hooks.before_admit.stop_at(2);
+        let error = thread::scope(|scope| {
+            let writer = scope.spawn(|| engine.write_each(&batch));
+            stop.reached();
+            let _pin = ledger.charge(crate::ledger::Account::Runs, ceiling + reserve);
+            stop.release();
+            writer.join().unwrap().unwrap_err()
+        });
         assert_eq!(error.kind(), ErrorKind::MemoryLimit);
 
         let unapplied = error.unapplied_indices();
-        assert!(unapplied.len() == OPS, "{unapplied:?}");
+        assert!(!unapplied.is_empty() && unapplied.len() < OPS);
+        assert!(unapplied.iter().copied().eq((OPS - unapplied.len())..OPS));
         for i in 0..OPS {
             let applied = ks.get(&key(i)).unwrap().is_some();
             assert_eq!(applied, !unapplied.contains(&i), "position {i}");

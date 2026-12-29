@@ -140,7 +140,6 @@ struct Ingested {
 /// proceed; held writers wait in [`Core::wait_for_ingest_gate_since`].
 struct IngestGate<'a> {
     core: &'a Core,
-
     keys: &'a Arc<BatchKeys>,
     held: bool,
 }
@@ -298,9 +297,8 @@ impl Core {
             self.check_writing()?;
             let visible = self.cohorts.visible();
             let active = overlaps(&guards[0].active.view(), lo, keys());
-            let frozen_epoch =
-                    // Even disjoint keys can already be encoded as a stripe extension.
-                    visible.last().map(|cohort| cohort.epoch);
+            // Even disjoint keys can already be encoded as a stripe extension.
+            let frozen_epoch = visible.last().map(|cohort| cohort.epoch);
             drop(visible);
             if frozen_epoch.is_none() && !active {
                 break;

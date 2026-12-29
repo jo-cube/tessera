@@ -24,7 +24,8 @@ pub struct Options {
     /// fit with its key, value, 1–5 byte keyspace prefix and 80 bytes of
     /// overhead, even on replacement. A [`MAX_VALUE_LEN`] value therefore
     /// needs a larger setting. A memory limit lowers the rotation target
-    /// to at most one twenty-fourth of that limit.
+    /// to at most one twenty-fourth of that limit. The table rotates by
+    /// `u32::MAX` charged bytes even with a larger target.
     pub memtable_size: usize,
     /// Workers shared by flushes, key merges, gathers, folds and dictionary
     /// training. At least one, defaulting to half the CPUs rounded down

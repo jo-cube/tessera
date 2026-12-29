@@ -244,14 +244,13 @@ fn point_read<'r, 'p>(
 
 impl ReaderCache {
     /// Register before checking closed. Close either waits for this gate
-    /// or has set the flag already. Callers resolve keys and run custom
-    /// routing before entry. Scans release the gate once they own the pins.
+    /// or has set the flag already. Callers resolve keys before entry.
+    /// Scans release the gate once they own the pins.
     #[inline]
     pub(super) fn pin(
         &self,
         shared: &handle::Shared,
         space: &Keyspace,
-
         previous: Option<pins::Pins>,
     ) -> Result<(MutexGuard<'_, ()>, pins::Pins)> {
         let guard = self.reading.lock().unwrap_or_else(PoisonError::into_inner);

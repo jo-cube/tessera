@@ -596,3 +596,63 @@ fn recovery_preserves_unused_publication_numbers() {
     assert_eq!(k.get(b"second").unwrap().unwrap(), b"2");
     assert_eq!(k.put_seq(b"third", b"3"), Ok(ceiling + 1));
 }
+
+#[test]
+fn rotation_includes_a_group_already_linking() {
+    use crate::memtable::shared::{Stage, hooks::HOOK};
+    let e = Engine::in_memory(Options::default()).unwrap();
+    let k = e.ks();
+    let mut batch = WriteBatch::new();
+    batch.put(&k, b"a", b"first");
+    batch.put(&k, b"b", b"last");
+    let (linked, paused) = mpsc::channel();
+    let (go, resume) = mpsc::channel();
+    let before = std::thread::scope(|scope| {
+        let engine = &e;
+        let writer = scope.spawn(move || {
+            HOOK.set(Some(Box::new(move |step| {
+                if step == Stage::Linked(1) {
+                    linked.send(STRIPE.with(|s| *s)).unwrap();
+                    resume.recv().unwrap();
+                }
+            })));
+            engine.write(&batch)
+        });
+        let stripe = paused.recv_timeout(HANG_GUARD).unwrap();
+        assert!(e.core.writers[stripe].0.try_lock().is_err());
+        let before = e.snapshot();
+        let flush = scope.spawn(|| e.flush().unwrap());
+        go.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        assert_eq!(flush.join().unwrap().tables, 1);
+        before
+    });
+    assert!(before.reader().range(&k, ..).next().unwrap().is_none());
+    assert_eq!(k.get(b"a").unwrap().unwrap(), b"first");
+    assert_eq!(k.get(b"b").unwrap().unwrap(), b"last");
+}
+
+#[test]
+fn an_interrupted_publication_fails_new_cuts_but_preserves_an_existing_snapshot() {
+    use crate::memtable::shared::{Stage, hooks::HOOK};
+    let e = Engine::in_memory(Options::default()).unwrap();
+    let k = e.ks();
+    k.put(b"key", b"saved").unwrap();
+    let before = e.snapshot();
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            HOOK.set(Some(Box::new(|step| {
+                if step == Stage::Linked(2) {
+                    panic!("stopped before publication");
+                }
+            })));
+            k.put(b"key", b"pending")
+        });
+        assert!(writer.join().is_err());
+        assert!(scope.spawn(|| e.snapshot()).join().is_err());
+    });
+    assert_eq!(
+        before.reader().get(&k, b"key").unwrap(),
+        Some(&b"saved"[..])
+    );
+}

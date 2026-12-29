@@ -24,7 +24,7 @@ check, start with one writer and the oracle.
 ```sh
 tools/bench/run.sh --case replay --oplog "$OPLOG" --oracle
 tools/bench/run.sh --case replay --oplog "$OPLOG" --threads 1,4 \
-  --partition plain,partitioned --memory off,tight --reps 3
+  --memory off,tight --reps 3
 ```
 
 On macOS prefix each long command with `caffeinate -i`. Repeat `--oplog`
@@ -77,14 +77,11 @@ and stall measurements exclude them.
 | Setting | Meaning for Tessera |
 | --- | --- |
 | `--threads` | Writer counts, default 1 |
-| `--partition plain` (default) | `Prefix(0)` routes everything to one partition |
-| `--partition partitioned` | Whole keys unless `--rules FILE` maps a workload to `whole`, `prefix:N` or `until:BYTE` (first delimiter, decimal byte) |
 | `--memory off` (default) | No engine memory limit |
-| `--memory tight` | One unlimited writer calibrates each partition rule. Use `max(2 MiB, ceil(1.5 × drained_stored))` or set `TESSERA_BENCH_REPLAY_LIMIT` in bytes to skip calibration |
+| `--memory tight` | One unlimited writer calibrates the limit. Use `max(2 MiB, ceil(1.5 × drained_stored))` or set `TESSERA_BENCH_REPLAY_LIMIT` in bytes to skip calibration |
 | `--reps` | Passes through the matrix, default 1, reversing order each pass |
 | `--timeout` | Seconds per child, default 1800 |
 
-A limit can also change the [partition count](../../docs/options.md#partition-count).
 Use the same explicit limit for comparisons at a fixed budget. Inspect
 `limits.json`, the child CSV's actual options and each cell's JSON status.
 Empty, refused, failed and timed-out cells can leave partial metrics.
