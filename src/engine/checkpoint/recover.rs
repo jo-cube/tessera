@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::run::waiting::persist::Files;
-use std::sync::atomic::Ordering;
 
 /// A recovered engine core and the checkpoint's metadata.
 pub(in crate::engine) type Recovered = (Core, Option<Vec<u8>>);
@@ -280,7 +279,7 @@ impl Generation<'_> {
         let core = Core::with_pool(self.options, self.pool.clone());
         let mut stripes = Vec::with_capacity(manifest.keyspaces.len());
         {
-            core.clock.issued.store(ceiling, Ordering::Release);
+            core.clock.restore(ceiling);
             let mut state = core.write_shared();
             state.next_keyspace = manifest.next_keyspace;
             for (entry, runs) in manifest.keyspaces.iter().zip(contents.runs) {

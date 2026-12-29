@@ -135,20 +135,58 @@ struct Counter(AtomicU64);
 #[repr(align(128))]
 #[derive(Default)]
 pub(crate) struct Clock {
-    pub(crate) issued: AtomicU64,
+    issued: AtomicU64,
+    tail: AtomicU64,
     failed: AtomicBool,
 }
 impl Clock {
+    // A single draw can overshoot by one per concurrent caller. Keep
+    // the upper half out of this counter so even those draws cannot wrap.
+    const HALF: u64 = 1 << 63;
+
+    pub(crate) fn restore(&self, seq: u64) {
+        self.tail.store(seq.max(Self::HALF), Relaxed);
+        self.issued.store(seq.min(Self::HALF), Release);
+    }
+
     pub(crate) fn current(&self) -> u64 {
         assert!(!self.failed.load(Acquire), "a table write panicked");
-        self.issued.load(Acquire)
+        let n = self.issued.load(Acquire);
+        if n < Self::HALF {
+            n
+        } else {
+            self.tail.load(Acquire).max(Self::HALF)
+        }
     }
-    pub(crate) fn draw(&self, len: u64) -> Option<u64> {
+    pub(crate) fn draw(&self, len: u32) -> Option<u64> {
         note(Scope::Global, 1);
-        self.issued
-            .fetch_update(AcqRel, Acquire, |v| v.checked_add(len))
+        let len = u64::from(len);
+        let start = if len == 1 {
+            let n = self.issued.fetch_add(1, AcqRel);
+            if n < Self::HALF {
+                return Some(n + 1);
+            }
+            self.issued.fetch_sub(1, Relaxed);
+            Self::HALF
+        } else {
+            let n = self
+                .issued
+                .fetch_update(AcqRel, Acquire, |v| {
+                    (v < Self::HALF).then(|| (v + len).min(Self::HALF))
+                })
+                .unwrap_or(Self::HALF);
+            if n + len <= Self::HALF {
+                return Some(n + len);
+            }
+            n
+        };
+        // A batch spanning the midpoint can use its prefix only if it
+        // wins the first tail interval. Otherwise leave a gap as usual.
+        let next = |v: u64| (if v <= Self::HALF { start } else { v }).checked_add(len);
+        self.tail
+            .fetch_update(AcqRel, Acquire, next)
             .ok()
-            .map(|n| n + len)
+            .and_then(next)
     }
 }
 
@@ -363,7 +401,7 @@ impl Table {
         let (second, c, hi) = step(b);
         let merge = depth > 0 && depth - second == second - step(c).0;
         let (skip, floor) = if merge {
-            let cut = self.clock.issued.load(Acquire);
+            let cut = self.clock.current();
             let view = View { table: self, cut };
             let bound = |id| {
                 let end = view.end(id, self.slot(id)).0;
@@ -480,7 +518,7 @@ impl Table {
     /// Readers that see ready must settle the group. Their own offer
     /// falls after their cut. If it loses, the winner can precede the cut.
     fn offer(&self, slot: &Slot, len: u32) -> Result<u64, u64> {
-        let Some(end) = self.clock.draw(u64::from(len)) else {
+        let Some(end) = self.clock.draw(len) else {
             let winner = slot.stamp.load(Acquire);
             if winner != 0 {
                 return Err(winner);

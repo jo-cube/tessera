@@ -15,9 +15,7 @@ impl Memtable {
 
     pub(crate) fn in_pool(budget: usize, after: Option<u64>, pool: &ChunkPool) -> Self {
         let clock = Arc::new(Clock::default());
-        clock
-            .issued
-            .store(after.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+        clock.restore(after.unwrap_or(0));
         let mut table = Self::active(budget, pool, &clock);
         table.after = after;
         table
@@ -175,10 +173,7 @@ impl Memtable {
             }
         })?;
         self.tree.restore(id, key, bytes, seq);
-        self.tree
-            .clock
-            .issued
-            .store(seq, std::sync::atomic::Ordering::Release);
+        self.tree.clock.restore(seq);
         Ok(())
     }
 }

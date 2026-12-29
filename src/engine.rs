@@ -368,7 +368,7 @@ impl Core {
             options.memtable_size / BULK_INGEST_DIVISOR,
         );
         let clock = Arc::new(Clock::default());
-        clock.issued.store(last_seq, Ordering::Relaxed);
+        clock.restore(last_seq);
         let table = Arc::new(Memtable::active(options.memtable_size, &chunks, &clock));
         let writers = Box::new(std::array::from_fn(|_| {
             Stripe(Mutex::new(Writer {

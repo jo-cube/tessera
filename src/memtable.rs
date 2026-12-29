@@ -354,9 +354,7 @@ impl FrozenMemtable {
                 .reserve(1, charge, usize::MAX)
                 .expect("validated table fits");
             table.tree.restore(id, Key::plain(r.key), val, r.seq);
-            clock
-                .issued
-                .fetch_max(r.seq, std::sync::atomic::Ordering::Relaxed);
+            clock.restore(clock.current().max(r.seq));
         }
         table.freeze()
     }

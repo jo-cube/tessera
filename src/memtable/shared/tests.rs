@@ -3,6 +3,36 @@ use std::collections::BTreeMap;
 use std::sync::Barrier;
 use std::thread;
 
+#[test]
+fn a_group_can_span_the_middle_of_the_clock() {
+    let clock = Clock::default();
+    clock.restore(Clock::HALF - 2);
+    assert_eq!(clock.draw(1), Some(Clock::HALF - 1));
+    assert_eq!(clock.draw(3), Some(Clock::HALF + 2));
+    assert_eq!(clock.draw(1), Some(Clock::HALF + 3));
+    assert_eq!(clock.current(), Clock::HALF + 3);
+}
+
+#[test]
+fn concurrent_draws_cannot_reuse_an_exhausted_number() {
+    let clock = Clock::default();
+    clock.restore(u64::MAX - 1);
+    assert_eq!(clock.draw(2), None);
+    let ready = Barrier::new(4);
+    thread::scope(|s| {
+        let draws = [(); 4].map(|_| {
+            s.spawn(|| {
+                ready.wait();
+                clock.draw(1)
+            })
+        });
+        let stamps = draws.map(|t| t.join().unwrap());
+        assert_eq!(stamps.into_iter().flatten().collect::<Vec<_>>(), [u64::MAX]);
+    });
+    assert_eq!(clock.draw(1), None);
+    assert_eq!(clock.current(), u64::MAX);
+}
+
 fn put<'a>(space: u32, key: &'a [u8], val: &'a [u8]) -> Op<'a> {
     Op {
         space,
