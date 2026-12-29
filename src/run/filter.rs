@@ -280,11 +280,6 @@ impl PrefixEntry {
     pub(crate) fn level(self) -> usize {
         usize::from(self.level)
     }
-
-    #[cfg(test)]
-    pub(crate) fn hash(self) -> u64 {
-        self.hash
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -445,11 +440,6 @@ impl RunPrefixFilter {
 
     pub(crate) fn tag(&self) -> u64 {
         self.tag
-    }
-
-    #[cfg(test)]
-    pub(crate) fn levels(&self) -> u64 {
-        self.levels
     }
 
     /// Words persisted in a checkpoint run file: for `SegmentsUpTo`, the
@@ -690,18 +680,6 @@ impl PrefixChanges {
             },
         };
         Some(Self { rule, state })
-    }
-
-    /// Forgets the previous prefixes so the next key is always hashed.
-    #[cfg(test)]
-    pub(crate) fn reset(&mut self) {
-        match &mut self.state {
-            ChangesState::Single { seen, .. } => *seen = false,
-            ChangesState::Multi { last, levels, .. } => {
-                last.clear();
-                levels.clear();
-            }
-        }
     }
 
     /// Calls `emit` for every prefix of `key` under this rule that differs

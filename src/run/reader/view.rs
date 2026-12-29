@@ -27,20 +27,6 @@ impl<'a> RunView<'a> {
         self.settled.is_some() && self.slice.is_none()
     }
 
-    /// Returns the decoded length of the largest block, which is the most a
-    /// reader of this run must hold for one block. A view of a [`Run`] reads
-    /// the length recorded when the run was built or validated; a view of
-    /// borrowed bytes checks every frame header without decoding.
-    #[cfg(test)]
-    pub fn largest_block_len(self) -> Result<usize, CorruptRun> {
-        if let Some(largest) = self.largest_block {
-            return Ok(largest);
-        }
-        (0..self.table.len()).try_fold(0, |largest, block| {
-            Ok(largest.max(self.frame(block)?.decoded_len))
-        })
-    }
-
     /// Returns the bytes used by the table and key area.
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub fn index_len(self) -> usize {

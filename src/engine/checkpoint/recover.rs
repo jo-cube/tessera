@@ -4,8 +4,6 @@
 
 use super::*;
 use crate::run::waiting::persist::Files;
-#[cfg(test)]
-use crate::run::waiting::persist::{ValidationError, consistent, validate};
 use std::sync::atomic::Ordering;
 
 /// A recovered engine core and the checkpoint's metadata.
@@ -244,6 +242,7 @@ impl Generation<'_> {
 
     #[cfg(test)]
     fn check_waiting(&self, waiting: &Files) -> Result<()> {
+        use crate::run::waiting::persist::tests::{ValidationError, consistent, validate};
         let entries = &self.manifest.waiting;
         let path = |entry: &WaitingEntry| FileId::Data(entry.id).path(self.dir);
         let (sources, scratch) = waiting.validation_space();

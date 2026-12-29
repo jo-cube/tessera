@@ -1,5 +1,22 @@
 use super::*;
 
+impl RunPrefixFilter {
+    /// Check every kept prefix once as the walk visits keys in order.
+    pub(in crate::run) fn check_prefixes(&self) -> impl FnMut(&[u8]) -> bool + '_ {
+        let rule = PrefixFilter::from_tag(self.tag).expect("checked prefix tag");
+        let mut changes = PrefixChanges::new(rule).expect("nonempty prefix rule");
+        move |key| {
+            let mut present = true;
+            changes.for_each_new(key, |entry| {
+                if self.levels == 0 || self.levels & (1 << entry.level()) != 0 {
+                    present &= self.filter.may_contain(entry.hash);
+                }
+            });
+            present
+        }
+    }
+}
+
 fn filter(keys: &[&[u8]]) -> KeyFilter {
     let mut hashes = KeyHashes::new();
     for key in keys {
@@ -180,7 +197,7 @@ fn a_key_filter_never_hides_a_present_key_built_or_reloaded() {
                 assert_eq!(prefix.is_some(), expected, "{context}");
                 if let Some(prefix) = prefix {
                     assert_eq!(prefix.tag(), rule.tag(), "{context}");
-                    assert_eq!(prefix.levels(), expected_levels, "{context}");
+                    assert_eq!(prefix.levels, expected_levels, "{context}");
                     if bottom && expected_levels != allowed_levels_mask(count) {
                         reach[4] += 1;
                     }
@@ -234,7 +251,7 @@ fn a_key_filter_never_hides_a_present_key_built_or_reloaded() {
                 }
                 if let Some(prefix) = prefix {
                     assert_eq!(prefix.tag(), rule.tag(), "{context}");
-                    assert_eq!(prefix.levels(), 0, "{context}");
+                    assert_eq!(prefix.levels, 0, "{context}");
                     let filter = prefix.filter();
                     let words: Vec<u8> = filter.encoded().flatten().collect();
                     let decoded = KeyFilter::decode(&words).unwrap();
@@ -313,7 +330,7 @@ fn prefix_filters_apply_density_gate_only_on_bottom_runs() {
         }
     }
     let partial = hashes.finish(200).unwrap();
-    assert_eq!(partial.levels(), 0b01);
+    assert_eq!(partial.levels, 0b01);
     // Level-1 scan for an absent item is excluded, and a level-2 scan for
     // that absent item falls back to level 1 and is also excluded.
     let absent_l1 = (100..200)
@@ -337,7 +354,7 @@ fn prefix_filters_apply_density_gate_only_on_bottom_runs() {
         mixed.add(format!("u{i:03}/x").as_bytes());
     }
     let mixed_filter = mixed.finish(220).unwrap();
-    assert_eq!(mixed_filter.levels(), 0b10);
+    assert_eq!(mixed_filter.levels, 0b10);
     // Level-1 scan cannot use L2-only filter; level-2 scan excludes absent L2.
     assert!(!mixed_filter.excludes(&multi.probe(b"missing/").unwrap()));
     assert!(!mixed_filter.excludes(&multi.probe(b"deep/loc/").unwrap()));
@@ -360,7 +377,7 @@ fn prefix_filters_apply_density_gate_only_on_bottom_runs() {
         }
     }
     let kept = bounded.finish(100).unwrap();
-    assert_eq!(kept.levels(), 0b01);
+    assert_eq!(kept.levels, 0b01);
     for item in 0..5 {
         assert!(!kept.excludes(&multi.probe(format!("i{item:02}/").as_bytes()).unwrap()));
     }

@@ -49,6 +49,8 @@ use diagnostics::{LOOKUP_SINK, observer};
 pub(crate) use lookup::LookupWorkspace;
 pub(crate) use recover::PersistedFilters;
 
+type Filters = (Option<KeyFilter>, Option<RunPrefixFilter>);
+
 /// A valid run in pooled chunks, with an exact buffer for its index and
 /// footer.
 ///
@@ -152,8 +154,6 @@ impl RunLayout {
             min_key: &keys[..self.min_key_len],
             record_count: self.record_count,
             restart_heads: None,
-            #[cfg(test)]
-            largest_block: None,
             settled: None,
             slice: None,
             #[cfg(feature = "diagnostics")]
@@ -216,7 +216,7 @@ impl Run {
         data: Segmented,
         mut charge: crate::ledger::Charge,
         dictionary: Option<Arc<SharedDictionary>>,
-        (filter, prefix_filter): (Option<KeyFilter>, Option<RunPrefixFilter>),
+        (filter, prefix_filter): Filters,
         reclaimable: bool,
         sizes: BlockSizes,
     ) -> Self {
@@ -420,8 +420,6 @@ impl Run {
             filtered: self.backing.filter.is_some(),
             dictionary: self.backing.dictionary.as_deref(),
             restart_heads: Some(&self.backing.restart_heads),
-            #[cfg(test)]
-            largest_block: Some(self.backing.largest_block),
             settled: self.backing.settled.as_ref(),
             slice: self.slice.as_ref().map(|r| KeyRange {
                 min: &r.0,
@@ -647,10 +645,6 @@ pub struct RunView<'a> {
     // Raw borrowed views used during validation allocate nothing. Owned runs
     // attach their once-built heads to every view used for reads.
     restart_heads: Option<&'a [u64]>,
-    // Owned runs attach the largest block length found when they were built
-    // or validated.
-    #[cfg(test)]
-    largest_block: Option<usize>,
     // Owned runs attach their settled block counts.
     settled: Option<&'a SettledCounts>,
     slice: Option<KeyRange<'a>>,

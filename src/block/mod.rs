@@ -66,12 +66,10 @@ pub(crate) mod varint;
 pub(crate) mod tests;
 
 pub use builder::{BlockBuilder, BuildError};
-#[cfg(test)]
-pub(crate) use reader::RecordWalk;
-#[cfg(test)]
-pub(crate) use reader::opens as block_view_opens;
 pub(crate) use reader::{BlockLayout, Corruption, Head, LocatedValue, ValueBuffer};
 pub use reader::{BlockPosition, BlockView, CorruptBlock, Record};
+#[cfg(test)]
+pub(crate) use reader::{RecordWalk, opens as block_view_opens};
 
 /// Number of records between restart points written by [`BlockBuilder`].
 pub const RESTART_INTERVAL: usize = 16;

@@ -75,15 +75,10 @@ impl Run {
                 bytes: entries.into(),
             });
         }
-        let (filter, prefix, _rule) = filters.decode(bytes.len())?;
+        let filters = filters.decode(bytes.len())?;
         #[cfg(test)]
         {
-            let checked = prefix
-                .as_ref()
-                .zip(_rule)
-                .map(|(p, rule)| (p.filter(), rule, p.levels()));
-            let derived =
-                super::recover::validate(bytes, filter.as_ref(), checked, dictionary.as_deref())?;
+            let derived = super::fixtures::validate(bytes, &filters, dictionary.as_deref())?;
             if derived.0 != reclaimable || derived.1 != sizes {
                 return Err(invalid);
             }
@@ -97,7 +92,7 @@ impl Run {
             data,
             charge,
             dictionary,
-            (filter, prefix),
+            filters,
             reclaimable,
             sizes,
         ))

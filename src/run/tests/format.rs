@@ -531,7 +531,8 @@ fn oversized_records_occupy_their_own_blocks() {
         );
         let stored = run.as_bytes();
         let view = RunView::open(&stored).unwrap();
-        assert_eq!(view.largest_block_len(), Ok(largest));
+        let lengths = (0..view.block_count()).map(|i| view.frame(i).unwrap().decoded_len);
+        assert_eq!(lengths.max(), Some(largest));
     }
 }
 
