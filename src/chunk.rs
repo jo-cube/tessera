@@ -121,7 +121,9 @@ impl ChunkPool {
         let slots = (0..count).map(|_| UsageSlot::default()).collect();
         ledger.track_pool(Arc::clone(&slots));
         Self(Arc::new(Pool {
-            arena_bytes: AtomicUsize::new(CHUNK_BYTES),
+            // Leave at most one chunk between open pages across writer
+            // stripes. The last slot is for builders, which use full chunks.
+            arena_bytes: AtomicUsize::new(CHUNK_BYTES / (count - 1).max(1)),
             free: Mutex::default(),
             limit: reserve_bytes / CHUNK_BYTES,
             slots,
@@ -222,7 +224,9 @@ impl ChunkPool {
     /// Set before the first write. A sparse table can otherwise
     /// leave one full chunk per stripe pinned by every snapshot.
     pub(crate) fn limit_arena(&self, limit: usize, stripes: usize) {
-        let size = (limit / (256 * stripes)).clamp(32 << 10, CHUNK_BYTES);
+        let size = (limit / (256 * stripes))
+            .max(32 << 10)
+            .min(self.arena_bytes());
         self.0.arena_bytes.store(size, Ordering::Relaxed);
     }
 

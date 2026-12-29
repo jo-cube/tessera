@@ -44,7 +44,9 @@ Reusing the name creates a distinct keyspace.
 3. Reserve the group's bytes and consecutive row numbers together. Copy
    each key and value into [pooled pages](src/memtable/shared/arena.rs).
    Each stripe fills one open page. Readers borrow sealed bytes directly
-   and take a short read lock to inspect an open page.
+   and take a short read lock to inspect an open page. All stripes
+   together have at most one chunk open. Records too large to share a
+   page with a peer use exact allocations.
 4. Each [radix tree](src/memtable/shared.rs) edge names a fork or a row.
    A writer changes one edge per insertion. A failed compare and exchange
    resumes at that edge. Growing a parent above an edge preserves the

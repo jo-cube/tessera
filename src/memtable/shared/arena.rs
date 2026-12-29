@@ -152,7 +152,8 @@ impl Arena {
         let key_len = key.len();
         let len = 4 + key_len + value.len();
         let cap = self.pool.arena_bytes();
-        if len > cap {
+        // Larger records would each leave an open page with no room for a peer.
+        if len > cap / 2 {
             let number = self.new_page(credit);
             let chunk = Chunk::exact_parts(&[&head, key.prefix, key.key, value]);
 

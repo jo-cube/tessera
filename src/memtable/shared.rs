@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 
 const TAG: u32 = 1 << 31;
 
+// A power of two keeps indexing cheap. Even the largest array fits
+// several such pages in one step of ledger credit.
 pub(super) const PAGE: usize = 256;
 // Three digits per byte. The first uses two bits and reserves zero
 // for the end of a key. The other two use all eight children.
@@ -82,10 +84,13 @@ impl<T: Default> Pages<T> {
     }
     fn add(&self, id: u32) -> &T {
         let i = (id - 1) as usize;
-        &self
-            .directory
-            .add((i / PAGE) as u32)
-            .get_or_init(|| (0..PAGE).map(|_| T::default()).collect())[i % PAGE]
+        let page = self.directory.add((i / PAGE) as u32);
+        // Initialize outside the once lock. A descheduled allocator
+        // must not hold up every writer arriving at a page boundary.
+        if page.get().is_none() {
+            let _ = page.set((0..PAGE).map(|_| T::default()).collect());
+        }
+        &page.get().unwrap()[i % PAGE]
     }
     fn allocate(&self, credit: &Credit) -> (u32, &T) {
         note(Scope::Global, 1);
