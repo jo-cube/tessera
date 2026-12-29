@@ -356,9 +356,12 @@ still use the bounded whole examples. The worker releases the picture
 before training Zstandard on packed values.
 
 If packing shrinks the training values in total, the worker tries the
-same Zstandard capacity as for ordinary blocks. A short dictionary can
-prompt a second trial sized from the packed sample. One dictionary ID
-covers both tables.
+same Zstandard capacity as for ordinary blocks, up to the available
+packed text. Zstandard trains the entropy tables on a bounded prefix.
+For the content, each section of the sample contributes a window that
+covers frequent eight-byte strings. A string scores once per window and
+stops scoring after selection. Even a section with no new matches leaves
+room for later sections. One dictionary ID covers both tables.
 
 The worker builds runs of the held-out records with the ordinary winner
 (including column trials), the word candidate and any active word

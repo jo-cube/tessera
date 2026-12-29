@@ -858,36 +858,13 @@ impl Examples {
             data: train,
             sizes,
             raw,
-            mut packer,
             ..
         } = sample;
         if train.len() as u64 >= raw {
             return None;
         }
-        let fit =
-            |size| SharedDictionary::train(&train, &sizes, size, core.chunks.ledger().clone());
-        let mut dict = fit(target)?;
-        // FastCover may exhaust a stretch of matches before filling its
-        // buffer. Compare a smaller training against the same held values.
-        if dict.bytes.len() < target && target > MIN_DICTIONARY {
-            let smaller = (train.len() / crate::run::DICTIONARY_MULTIPLE).max(MIN_DICTIONARY);
-            if smaller < target
-                && let Some(retry) = fit(smaller)
-            {
-                let held: Vec<_> = self
-                    .held
-                    .iter()
-                    .map(|r| {
-                        let (k, v) = r.row(&self.data);
-                        packer.pack(&words, k, v).to_vec()
-                    })
-                    .collect();
-                let cost = |d| crate::run::dictionary_size(&held, Some(d), core.encoding);
-                if cost(&retry) < cost(&dict) {
-                    dict = retry;
-                }
-            }
-        }
+        let dict =
+            SharedDictionary::train_packed(&train, &sizes, target, core.chunks.ledger().clone())?;
         Some(dict.with_words(words))
     }
 }

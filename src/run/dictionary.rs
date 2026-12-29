@@ -138,6 +138,19 @@ impl SharedDictionary {
     ) -> Option<Arc<Self>> {
         let mut bytes = Vec::with_capacity(target.clamp(MIN_DICTIONARY, MAX_DICTIONARY));
         zstd_safe::train_from_buffer(&mut bytes, samples, sizes).ok()?;
+        Self::prepare(bytes, ledger)
+    }
+
+    pub(crate) fn train_packed(
+        samples: &[u8],
+        sizes: &[usize],
+        target: usize,
+        ledger: Arc<Ledger>,
+    ) -> Option<Arc<Self>> {
+        Self::prepare(dictionary(samples, sizes, target)?, ledger)
+    }
+
+    fn prepare(bytes: Vec<u8>, ledger: Arc<Ledger>) -> Option<Arc<Self>> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = RandomState::new()
             .hash_one(NEXT.fetch_add(1, Ordering::Relaxed))
@@ -184,4 +197,98 @@ pub(crate) fn dictionary_size(
             out.len() - start
         })
         .sum()
+}
+
+// Keep Zstandard's entropy tables. Its dictionary builder reserves at most
+// 256 bytes for the header (HBUFFSIZE in ZDICT_finalizeDictionary).
+const HEADER: usize = 256;
+// At maximum capacity this spreads the dictionary over 512 sections,
+// with many adjacent matches contributing to each window.
+const SEGMENT: usize = 1 << 10;
+
+/// Train the tables on the same sample multiple used for a minimum-size
+/// dictionary. Keep whole examples and always include the first one.
+fn dictionary(data: &[u8], sizes: &[usize], target: usize) -> Option<Vec<u8>> {
+    let mut prefix = 0;
+    let mut count = 0;
+    for &n in sizes {
+        if prefix >= 64 * MIN_DICTIONARY {
+            break;
+        }
+        prefix += n;
+        count += 1;
+    }
+    let mut bytes = Vec::with_capacity(MIN_DICTIONARY);
+    zstd_safe::train_from_buffer(&mut bytes, &data[..prefix], &sizes[..count]).ok()?;
+    let size = target.min(data.len());
+    if size <= bytes.len() {
+        return Some(bytes);
+    }
+    let keep = HEADER.min(bytes.len());
+    bytes.resize(size, 0);
+    select_segments(data, &mut bytes[keep..]);
+    Some(bytes)
+}
+
+/// One window per proportional share of the sample. Even a long stretch with
+/// nothing new cannot stop selection before reaching later shares.
+/// Put the highest priority matches at the shortest dictionary offsets.
+fn select_segments(data: &[u8], out: &mut [u8]) {
+    // Eight-byte matches, with two counters per bucket. The tables use
+    // six MiB of the trainer workspace after the entropy trainer exits.
+    const BITS: usize = 20;
+    let hash = |p: &[u8]| {
+        let word = u64::from_le_bytes(p.try_into().unwrap());
+        (word.wrapping_mul(0xcf1b_bcdc_b7a5_6463) >> (64 - BITS)) as usize
+    };
+    let mut freq = vec![0u32; 1 << BITS];
+    for p in data.windows(8) {
+        freq[hash(p)] += 1;
+    }
+    let mut seen = vec![0u16; 1 << BITS];
+    let size = out.len();
+    let mut start = 0;
+    let mut filled = 0;
+    for dest in out.rchunks_mut(SEGMENT) {
+        filled += dest.len();
+        let end = (filled as u64 * data.len() as u64 / size as u64) as usize;
+        let region = &data[start..end];
+        if dest.len() < 8 {
+            dest.copy_from_slice(&region[..dest.len()]);
+            break;
+        }
+        let mut score = 0;
+        let mut best = 0;
+        let mut pick = 0;
+        // Each eight-byte string scores once while in the window.
+        // Even the sum across all buckets fits in the sample length.
+        let width = dest.len() - 7;
+        for (i, p) in region.windows(8).enumerate() {
+            let h = hash(p);
+            if seen[h] == 0 {
+                score += freq[h];
+            }
+            seen[h] += 1;
+            if i >= width {
+                let b = hash(&region[i - width..i - width + 8]);
+                seen[b] -= 1;
+                if seen[b] == 0 {
+                    score -= freq[b];
+                }
+            }
+            if score > best {
+                best = score;
+                pick = (i + 1).saturating_sub(width);
+            }
+        }
+        // Empty the window, then retire its winner from later scores.
+        for p in region[region.len() - dest.len()..].windows(8) {
+            seen[hash(p)] -= 1;
+        }
+        dest.copy_from_slice(&region[pick..pick + dest.len()]);
+        for p in dest.windows(8) {
+            freq[hash(p)] = 0;
+        }
+        start = end;
+    }
 }
