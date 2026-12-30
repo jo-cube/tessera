@@ -123,6 +123,20 @@ fn writers_waiting_for_the_first_dictionary_resume_or_observe_shutdown() {
 }
 
 #[test]
+fn ordinary_training_releases_the_files_when_no_second_walk_is_needed() {
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let space = engine.keyspace("noise").unwrap();
+    let stop = engine.core.hooks.before_ordinary_training.stop();
+    fill(&engine, &space, 1, true);
+    stop.reached();
+    let picture = Arc::downgrade(&engine.core.waves.picture(space.id()).unwrap());
+    engine.drop_keyspace("noise").unwrap();
+    assert!(picture.upgrade().is_none());
+    stop.release();
+    finish_training(&engine);
+}
+
+#[test]
 fn training_adopts_useful_tables_and_rejects_noise() {
     let engine = Engine::in_memory(Options::default()).unwrap();
     let data = engine.keyspace("data").unwrap();
@@ -714,10 +728,7 @@ fn both_parts_of_the_training_buffer_span_the_key_ranges() {
     for (i, held) in sample.held.iter().enumerate() {
         assert_eq!(held[0] as usize, i * HELD_OUT_EVERY);
     }
-    let (train, sizes, offsets) = Sample::training(sample.train);
-    for (&i, range) in expected.iter().zip(offsets) {
-        assert_eq!(train[range], vec![i; usize::from(i) + 1]);
-    }
+    let (train, sizes) = Sample::training(sample.train);
     let mut rest = train.as_slice();
     let mut order = Vec::new();
     for len in sizes {

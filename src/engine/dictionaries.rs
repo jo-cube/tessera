@@ -314,21 +314,13 @@ impl Sample {
 
     /// FastCover learns from a prefix and evaluates on the tail. Mix the
     /// chunks first so each part draws from across files and key ranges.
-    fn training(mut chunks: Vec<Box<[u8]>>) -> (Vec<u8>, Vec<usize>, Vec<std::ops::Range<usize>>) {
-        let mut order: Vec<_> = (0..chunks.len()).collect();
+    fn training(mut chunks: Vec<Box<[u8]>>) -> (Vec<u8>, Vec<usize>) {
         for i in (1..chunks.len()).rev() {
             let j = crate::run::key_hash(&i.to_le_bytes()) as usize % (i + 1);
             chunks.swap(i, j);
-            order.swap(i, j);
         }
         let sizes = chunks.iter().map(|c| c.len()).collect();
-        let mut offsets = vec![0..0; chunks.len()];
-        let mut at = 0;
-        for (i, chunk) in order.into_iter().zip(&chunks) {
-            offsets[i] = at..at + chunk.len();
-            at += chunk.len();
-        }
-        (chunks.concat(), sizes, offsets)
+        (chunks.concat(), sizes)
     }
 }
 
@@ -532,7 +524,7 @@ impl Core {
         // should not displace most of a packed column sample.
         let packed = u128::from(holding.input() - holding.waiting) * limit as u128
             / u128::from(holding.input().max(1));
-        let collect = |sample: &mut Sample| {
+        let collect = |picture: &catalog::Picture, sample: &mut Sample| {
             picture
                 .sample_packed_blocks(packed as usize, sample)
                 .and_then(|()| {
@@ -545,9 +537,9 @@ impl Core {
                 })
                 .map_err(CompactionError::Read)
         };
-        collect(&mut sample)?;
+        collect(&picture, &mut sample)?;
         let Sample {
-            mut train,
+            train,
             held,
             mut examples,
             deferred,
@@ -559,14 +551,49 @@ impl Core {
         if superseded() || train.is_empty() || held.is_empty() || !live.load(Ordering::Acquire) {
             return Ok(false);
         }
+        // Recover complete examples in sampling order before shuffling
+        // the training chunks for FastCover.
+        let mut offset = bytes - deferred_bytes;
+        for ordinal in deferred {
+            let before = ordinal.div_ceil(HELD_OUT_EVERY);
+            let test = ordinal.is_multiple_of(HELD_OUT_EVERY);
+            let block = if test {
+                &held[before][..]
+            } else {
+                &train[ordinal - before][..]
+            };
+            examples
+                .record(block, None, test, offset)
+                .map_err(CompactionError::Read)?;
+            offset += block.len();
+        }
         if self.memory_limit.is_none() {
             charge.resize(charge.bytes() + examples.data.capacity());
         }
-        let plain = (compare || !words).then(|| Sample::training(std::mem::take(&mut train)));
         let target = (holding.stored / crate::run::DICTIONARY_MULTIPLE)
             .min(limit / DICTIONARY_SHARE)
             .clamp(MIN_DICTIONARY, MAX_DICTIONARY);
-        let active = if let Some((train, sizes, _)) = &plain {
+        // Compare the pilot against what ordinary columns already
+        // achieve before compression, including waiting rows.
+        let ordinary = if words {
+            1.0
+        } else {
+            (holding.raw() as f64 - holding.waiting as f64 * waiting_saving)
+                / holding.input() as f64
+        };
+        let compared = compare && !examples.held.is_empty() && !examples.train.is_empty();
+        let base = incumbent.as_ref().and_then(|d| d.words.as_deref());
+        let mut candidate = examples.candidate(base, ordinary, target);
+        // Only a second walk needs the files. Keep it after ordinary
+        // training so the two sets of training bytes share one budget.
+        let revisit = (candidate.is_some() && examples.skipped).then_some(picture);
+        if superseded() || !live.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let active = if compare || !words {
+            #[cfg(test)]
+            self.hooks.before_ordinary_training.run(());
+            let (train, sizes) = Sample::training(train);
             let raw: usize = held.iter().map(|b| b.len()).sum();
             let part = raw as f64 / holding.raw().max(raw as u64) as f64;
             // The held-out chunks bear their part of what the dictionary takes up,
@@ -584,7 +611,8 @@ impl Core {
             if superseded() || !live.load(Ordering::Acquire) {
                 return Ok(false);
             }
-            let trial = SharedDictionary::train(train, sizes, target, self.chunks.ledger().clone());
+            let trial =
+                SharedDictionary::train(&train, &sizes, target, self.chunks.ledger().clone());
             if trial
                 .as_ref()
                 .is_some_and(|d| cost(Some(d)) < adoption_limit(none, current))
@@ -596,52 +624,23 @@ impl Core {
                 None
             }
         } else {
+            drop(train);
             incumbent.clone()
         };
-        // Recover complete examples in the original order, whether
-        // FastCover needed a shuffled, flattened copy or not.
-        let mut offset = bytes - deferred_bytes;
-        for ordinal in deferred {
-            let before = ordinal.div_ceil(HELD_OUT_EVERY);
-            let test = ordinal.is_multiple_of(HELD_OUT_EVERY);
-            let block = if test {
-                &held[before][..]
-            } else if let Some((flat, _, offsets)) = &plain {
-                &flat[offsets[ordinal - before].clone()]
-            } else {
-                &train[ordinal - before][..]
-            };
-            examples
-                .record(block, None, test, offset)
-                .map_err(CompactionError::Read)?;
-            offset += block.len();
-        }
-        drop((train, plain, held));
+        drop(held);
         if superseded() || !live.load(Ordering::Acquire) {
             return Ok(false);
         }
-        // Compare the pilot against what ordinary columns already
-        // achieve before compression, including waiting rows.
-        let ordinary = if words {
-            1.0
-        } else {
-            (holding.raw() as f64 - holding.waiting as f64 * waiting_saving)
-                / holding.input() as f64
-        };
-        let compared = compare && !examples.held.is_empty() && !examples.train.is_empty();
-        let base = incumbent.as_ref().and_then(|d| d.words.as_deref());
-        let mut candidate = examples.candidate(base, ordinary, target);
-        if candidate.is_some() && examples.skipped {
+        if let Some(picture) = revisit {
             // Large or already packed blocks can yield many more records
             // than fit as whole examples. Keep the same held-out chunks.
             let mut second = Sample {
                 packed: candidate.take(),
                 ..Sample::default()
             };
-            collect(&mut second)?;
+            collect(&picture, &mut second)?;
             candidate = second.packed;
         }
-        drop(picture);
         let candidate = candidate.and_then(|train| examples.fit(self, target, train));
         let active = examples.choose(self, holding.input(), candidate, active, incumbent.as_ref());
         let _catalog = self.write_shared();

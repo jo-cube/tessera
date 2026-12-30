@@ -336,24 +336,25 @@ Its division between packed and waiting data, growth and turnover use
 original lengths, including bytes reconstructed when reading a value.
 
 When trying words the worker samples whole records within the same byte budget,
-including space for their keys and offsets. Complete ordinary blocks
-can supply these records after FastCover releases its workspace. For
-partial blocks and word dictionaries the worker collects examples while
-sampling. Before learning a [word table](src/run/words.rs) from the full
-sample, a pilot must shrink a held-out value. When comparing with ordinary
-columns the pilot must beat their saving across the held-out rows. The worker
+including space for their keys and offsets. It takes examples from partial
+blocks and word dictionaries during sampling and from complete ordinary
+blocks before shuffling the chunks. Before learning a
+[word table](src/run/words.rs) from the full sample, a pilot must shrink
+a held-out value. When comparing with ordinary columns the pilot must
+beat their saving across the held-out rows. The worker
 uses observed expansion in packed files and tries a contiguous column
 cut in the first waiting file, since spacing the rows can hide sharing.
 
-If whole examples skipped training rows, the worker walks the same sample
-again after freeing the chunk buffers. It skips the same held-out blocks,
-copies compatible packed values and packs the rest one at a time. Packed
-bytes and their lengths share one sample budget. To spread that budget
-over the walk, it skips blocks while ahead on both original and packed
-bytes. The goals are one sample of original text and sixteen dictionary
-lengths of packed text, subject to the shared limit. The word list and scoring
-still use the bounded whole examples. The worker releases the picture
-before training Zstandard on packed values.
+The worker releases its picture before ordinary training unless the pilot
+succeeded and whole examples skipped training rows. In that case it walks
+the same sample again after freeing the chunk buffers. It skips the same
+held-out blocks, copies compatible packed values and packs the rest one
+at a time. Packed bytes and their lengths share one sample budget. To
+spread that budget over the walk, it skips blocks while ahead on both
+original and packed bytes. The goals are one sample of original text and
+sixteen dictionary lengths of packed text, subject to the shared limit.
+The word list and scoring still use the bounded whole examples. The
+worker releases the picture before training Zstandard on packed values.
 
 If packing shrinks the training values in total, the worker tries the
 same Zstandard capacity as for ordinary blocks, up to the available

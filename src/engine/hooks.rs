@@ -100,6 +100,7 @@ impl<A: 'static> Hook<A> {
 #[derive(Default)]
 pub(super) struct Hooks {
     pub(super) before_dictionary: Hook,
+    pub(super) before_ordinary_training: Hook,
     /// Between building the output of a compaction and publishing it.
     pub(super) after_build: Hook<Piece>,
     /// Before a get records what it read in the record cache.
