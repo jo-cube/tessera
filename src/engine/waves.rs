@@ -1122,9 +1122,12 @@ impl Pool {
         let job = {
             let s = self.lock();
             s.spaces.get(&id).and_then(|space| {
-                // Keep the trainer's own slot available to flush the
-                // next table. Other builds may have started since dispatch.
-                let reserved = s.reserved.saturating_add(core.rotation_budget());
+                // A published piece can still hold its dispatch slot while
+                // dropping inputs. Its remaining bytes are already charged.
+                // Allow for unfinished pieces and a flush beside the trainer.
+                let reserved = self.budget.map_or(0, |b| {
+                    ((s.planner.running() + 1) * b.slot).saturating_add(core.rotation_budget())
+                });
                 core.claim_training(
                     space.catalog.pin(),
                     space.context.clone(),

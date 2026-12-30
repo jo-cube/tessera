@@ -526,11 +526,12 @@ Under a limit the planner caps a gather's interval target at a quarter
 of the worker piece target. This lets a later fold release files as it
 advances without forcing small gathers to split into many files.
 
-[Dictionary training](#dictionary-training) leaves room for the current
-build reservations, one rotation and a slot to flush it. The trainer
-charges its workspace up front. When it holds the only reservation, a
-builder can use that slot to drain frozen tables or run with a smaller
-gather cache. Only other builds can delay this handoff.
+[Dictionary training](#dictionary-training) leaves room for unfinished
+pieces, one rotation and a slot to flush it. After publication, only
+the bytes still held by a piece count against the training budget.
+The trainer charges its workspace up front. When it holds the only
+reservation, a builder can use that slot to drain frozen tables or run
+with a smaller gather cache. Only other builds can delay this handoff.
 
 ## Checkpoints
 
