@@ -492,7 +492,10 @@ impl Space {
         if count > 1 && self.dead >= suffix.div_ceil(RECLAIM_RATE) {
             return Some((0..count, Reason::Space));
         }
-        if self.final_pass() && suffix <= self.credit {
+        // With one stripe the only work is a dictionary refresh. The
+        // training and its saving already justify that pass. Leave it in
+        // the idle lane, where a new writer can cancel an untouched job.
+        if self.final_pass() && (count == 1 || suffix <= self.credit) {
             return Some((0..count, Reason::Tidy));
         }
 

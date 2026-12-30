@@ -1060,9 +1060,11 @@ fn refreshing_a_dictionary_charges_the_whole_stripe_once() {
     p.set_stale(0, &[(id, 1)]);
     assert_eq!(p.unpaid(0), None);
     p.set_writers(0, Writers::Still);
+    assert_eq!(p.unpaid(0), None);
+    // A writer that returns before the refresh starts takes precedence.
+    p.set_writers(0, Writers::Pressing);
     assert!(p.claim().is_none());
-    assert_eq!(p.unpaid(0), Some((10_000, 10)));
-    p.pay_idle(0, 10_000);
+    p.set_writers(0, Writers::Still);
     let first = p.claim().unwrap();
     p.give_back(first);
     work(&mut p);

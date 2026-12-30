@@ -309,7 +309,9 @@ depends on writer activity. A non-bottom gather counts retained tombstones
 and samples older hidden values. When estimated dead bytes reach a third
 of packed weight across several stripes, a full fold can reclaim them.
 With writers quiet, credit from input or a quiet deadline can pay for
-an earlier fold or dictionary rewrite.
+an earlier fold. A single stripe with an outdated dictionary can refresh
+in the idle lane without waiting for more credit. Returning writers
+defer a refresh that has yet to begin.
 
 A keyspace's quiet deadline can seal waiting work. A separate
 [active-table watch](src/engine/waves/tail.rs) checks for five seconds
