@@ -9,8 +9,8 @@ use zstd_safe::{CDict, DDict};
 
 pub(crate) const MIN_DICTIONARY: usize = 16 << 10;
 pub(crate) const MAX_DICTIONARY: usize = 512 << 10;
-/// The largest dictionary tried is the stored bytes over this. With its
-/// tables a dictionary holds several times its length.
+/// Stored bytes per byte of the compact trial. The same multiple sets
+/// the goal for packed training text.
 pub(crate) const DICTIONARY_MULTIPLE: usize = 16;
 /// Less than this never pays for a dictionary: the prepared tables of the
 /// smallest hold half a mebibyte.

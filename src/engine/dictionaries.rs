@@ -503,13 +503,18 @@ impl Core {
         if self.memory_limit.is_none() {
             charge.resize(charge.bytes() + examples.data.capacity());
         }
-        // A good dictionary can shrink the files that set its successor's
-        // capacity. Let the replacement try the same capacity, still
-        // subject to the available sample and its share of memory.
-        let target = (holding.stored / crate::run::DICTIONARY_MULTIPLE)
-            .max(incumbent.as_ref().map_or(0, |d| d.bytes.len()))
-            .min(limit / DICTIONARY_SHARE)
-            .clamp(MIN_DICTIONARY, MAX_DICTIONARY);
+        // While rows are still moving, train once. On a single stripe
+        // give a compact dictionary and the full sample the same trial.
+        let ceiling = (limit / DICTIONARY_SHARE).clamp(MIN_DICTIONARY, MAX_DICTIONARY);
+        let compact =
+            (holding.stored / crate::run::DICTIONARY_MULTIPLE).clamp(MIN_DICTIONARY, ceiling);
+        let target = if holding.settled {
+            ceiling
+        } else {
+            compact
+                .max(incumbent.as_ref().map_or(0, |d| d.bytes.len()))
+                .min(ceiling)
+        };
         // Measure sharing on the groups just built, even if the files
         // they came from used words or had yet to be packed.
         let ordinary = bytes as f64 / (bytes + expanded) as f64;
@@ -541,8 +546,6 @@ impl Core {
             if superseded() {
                 return Ok(false);
             }
-            let trial =
-                SharedDictionary::train(&train, &sizes, target, self.chunks.ledger().clone());
             // Prepared tables count against memory, but only the serialized
             // dictionary contributes to the stored bytes of a rewrite.
             let stored = |cost: f64, d: &SharedDictionary| {
@@ -550,17 +553,26 @@ impl Core {
             };
             let before = old.zip(current).map_or(none, |(d, price)| stored(price, d));
             let pays = |after: f64| !refresh || after < replacement_limit(before, DICTIONARY_GAIN);
-            if trial.as_ref().is_some_and(|d| {
-                let price = cost(Some(d));
-                price < adoption_limit(none, current) && pays(stored(price, d))
-            }) {
-                trial
-            } else if current.is_some_and(|old| none >= old * (1.0 - ADOPTION_GAIN) || !pays(none))
-            {
-                incumbent.clone()
-            } else {
-                None
+            let mut best = adoption_limit(none, current);
+            let mut choice = old
+                .filter(|_| {
+                    current.is_some_and(|old| none >= old * (1.0 - ADOPTION_GAIN) || !pays(none))
+                })
+                .cloned();
+            let small = (holding.settled && compact < target).then_some(compact);
+            for capacity in small.into_iter().chain([target]) {
+                let Some(dict) =
+                    SharedDictionary::train(&train, &sizes, capacity, self.chunks.ledger().clone())
+                else {
+                    continue;
+                };
+                let price = cost(Some(&dict));
+                if price < best && pays(stored(price, &dict)) {
+                    choice = Some(dict);
+                    best = price;
+                }
             }
+            choice
         } else {
             drop(train);
             incumbent.clone()

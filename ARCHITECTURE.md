@@ -346,9 +346,12 @@ can also retire an active dictionary.
 
 The sample budget and the turnover threshold use original lengths,
 including bytes reconstructed when reading a value. The worker takes
-at most the available decoded bytes. Packing can shrink the files that
-set the target dictionary size. A replacement may try at least the
-incumbent's size within the sample and dictionary limits.
+at most the available decoded bytes. The compact target is a sixteenth
+of stored bytes. During growth the worker tries at least the incumbent's
+size, subject to a ceiling of one eighth of the sample and the dictionary
+size limits. On a single packed stripe it tries the ceiling even when the
+files have shrunk. If the compact size is smaller it also tries that
+ordinary dictionary and chooses the lowest qualifying memory cost.
 
 The worker starts groups at intervals in waiting files and packed runs.
 It decodes the rows, crossing old block boundaries within a run, and
