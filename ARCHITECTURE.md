@@ -413,9 +413,10 @@ checksum and the checked representation.
 Growth or turnover can trigger a new trial. A pause can defer gathers for
 a fresh sample, unless flush pressure requires progress. A trial that
 saw waiting files or several stripes gets one more comparison when the
-files form a single packed stripe. The replacement must still
-save stored bytes after raising its estimate by 10% and lowering the
-incumbent's by 10%, even for compatible words.
+files form a single packed stripe. A replacement must still save stored
+bytes after raising its estimate and lowering the incumbent's. The
+allowance is 5% each way for ordinary dictionaries tested on identical
+chunks and 10% each way when words can change the block boundaries.
 A new publication during that comparison cancels the result. Recovery
 counts growth from the picture in the checkpoint. A new choice affects
 later builds. A bulk batch that finishes after a change flags files

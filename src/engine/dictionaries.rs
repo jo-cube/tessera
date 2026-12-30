@@ -25,9 +25,11 @@ const CANDIDATE_ROOM: usize = 4 << 20;
 pub(super) const FIRST_ROOM: usize = 2 * MIN_SAMPLE + TRAINER_WORKSPACE + 2 * CANDIDATE_ROOM;
 /// Allow for error on each side of a comparison before rewriting a keyspace.
 const ADOPTION_GAIN: f64 = 0.02;
-/// Require the same saving for a whole stripe rewrite as for changing
-/// word codes. Both can require rebuilding every record.
+/// A word trial changes the cuts as well as the contents. Allow for
+/// error in each layout. Ordinary dictionaries compress identical
+/// chunks, so split one allowance between the two estimates.
 const REWRITE_GAIN: f64 = 0.10;
+const DICTIONARY_GAIN: f64 = REWRITE_GAIN / 2.0;
 /// Reserve a tenth of sampled chunks for comparison, never for training.
 const HELD_OUT_EVERY: usize = 10;
 
@@ -547,7 +549,7 @@ impl Core {
                 cost - (d.memory() - d.stored_len()) as f64 * part
             };
             let before = old.zip(current).map_or(none, |(d, price)| stored(price, d));
-            let pays = |after: f64| !refresh || after < replacement_limit(before, REWRITE_GAIN);
+            let pays = |after: f64| !refresh || after < replacement_limit(before, DICTIONARY_GAIN);
             if trial.as_ref().is_some_and(|d| {
                 let price = cost(Some(d));
                 price < adoption_limit(none, current) && pays(stored(price, d))

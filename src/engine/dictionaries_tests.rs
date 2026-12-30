@@ -844,7 +844,9 @@ fn a_stripe_rewrite_must_cover_error_in_both_estimates() {
     let limit = replacement_limit(current, REWRITE_GAIN);
     assert!(limit < current * (1.0 - REWRITE_GAIN));
     assert!(limit > current * (1.0 - 2.0 * REWRITE_GAIN));
-    assert!(limit < replacement_limit(current, ADOPTION_GAIN));
+    let same_blocks = replacement_limit(current, DICTIONARY_GAIN);
+    assert!(limit < same_blocks);
+    assert!(same_blocks < replacement_limit(current, ADOPTION_GAIN));
 }
 
 #[test]
