@@ -16,9 +16,9 @@ pub(super) const SLOTS: usize = 1 << SLOT_BITS;
 // The directory limit also bounds a cache slot. Keep it independent of
 // the cut so scans and gathers can still cache a full page on reopening.
 pub(super) const MAX_PAGE: usize = 32 << 10;
-// Bound the bytes decoded for one hit, leaving room for several ordinary
-// packed blocks to share one frame and its compression history.
-pub(super) const TARGET: usize = 8 << 10;
+// With a dictionary the page needs little history of its own. Allow
+// four default packed blocks' worth of bytes to share the frame.
+pub(super) const TARGET: usize = 4 << 10;
 /// At this mean record size even all slots use at most half a page
 /// in payload, leaving room for short rotations to share the cache.
 pub(crate) const HALF_PAGE_RECORD: u64 = (TARGET / (2 * SLOTS)) as u64;
@@ -195,6 +195,7 @@ pub(crate) struct Flush<'d> {
     offsets: [u8; SLOTS * 2],
     compressed_raw: usize,
     short_pages: bool,
+    target: usize,
 }
 impl<'d> Flush<'d> {
     pub(crate) fn new(
@@ -214,6 +215,7 @@ impl<'d> Flush<'d> {
             offsets: [0; SLOTS * 2],
             compressed_raw: 0,
             short_pages: false,
+            target: MAX_PAGE,
         }
     }
     fn full(&mut self, slots: usize, next: usize) -> bool {
@@ -228,7 +230,7 @@ impl<'d> Flush<'d> {
             self.short_pages = false;
         }
         slots == SLOTS
-            || slots > 0 && self.raw.len() + next + (slots + 2) * 2 > TARGET
+            || slots > 0 && self.raw.len() + next + (slots + 2) * 2 > self.target
             || self.short_pages && slots >= 4 && self.raw.len() + next > SHORT_PAGE
     }
     fn seal(
@@ -257,6 +259,13 @@ impl<'d> Flush<'d> {
                 .encode_zstd(raw, raw.len(), &mut self.compressed);
             let stored = &self.compressed[start..];
             self.compressed_raw += raw.len();
+            // Keep a full window only while the page itself supplies
+            // useful compression history. Reconsider at every boundary.
+            self.target = if self.encoder.dictionary.is_none() && stored.len() < raw.len() {
+                MAX_PAGE
+            } else {
+                TARGET
+            };
             self.short_pages &= stored.len() * 8 > raw.len();
             (layout, stored)
         } else {
@@ -325,6 +334,11 @@ impl<'d> Flush<'d> {
 
         self.raw.clear();
         self.compressed_raw = 0;
+        self.target = if self.encoder.dictionary.is_some() {
+            TARGET
+        } else {
+            MAX_PAGE
+        };
         self.short_pages = self.encoder.codec() == Codec::Zstd;
         // Limit the bytes pinned by a reference to one surviving page.
         let backing = if pool.ledger().writer_limits().0 == usize::MAX {

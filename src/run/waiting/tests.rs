@@ -233,7 +233,7 @@ fn interleaved_scans_bound_page_decoding_and_preserve_values() {
         // Four rows share each source page, and key order alternates sources.
         // The second fan-in exceeds the scan cache and exercises eviction.
         for sources in [48u8, 160] {
-            let data = vec![31; (values::TARGET - 10) / 4];
+            let data = vec![31; 3500];
             let streams: Vec<_> = (0..sources)
                 .map(|i| {
                     let keys: Vec<_> = (0..4u8).map(|j| [j, i]).collect();
@@ -313,22 +313,22 @@ fn a_cut_divides_a_file_at_the_first_key_not_below_it() {
 fn a_filled_file_copies_only_the_pages_it_refers_to() {
     let pool = ChunkPool::new(0);
     let mut flush = Flush::new(Codec::None, None);
-    let data = vec![7; 2500];
-    // Four slices of half a chunk each, with three records per full page.
+    let data = vec![7; 10_000];
+    // Four slices of half a chunk each. Every record has a page pair.
     let slices: Vec<_> = (0..4u8)
         .map(|i| {
-            let keys: Vec<_> = (0..200u8).map(|k| [k, i]).collect();
+            let keys: Vec<_> = (0..50u8).map(|k| [k, i]).collect();
             flush.file(&pool, keys.iter().map(|k| (&k[..], Value::Bytes(&data))))
         })
         .collect();
-    let raw = 4 * 200 * data.len();
+    let raw = 4 * 50 * data.len();
     let half = [
         Span {
             lo: &[],
-            hi: Some(&[100]),
+            hi: Some(&[24]),
         },
         Span {
-            lo: &[100],
+            lo: &[24],
             hi: None,
         },
     ];
@@ -339,9 +339,9 @@ fn a_filled_file_copies_only_the_pages_it_refers_to() {
     assert_eq!(parts.len(), 2);
     drop(slices);
     let held = pool.ledger().held(Account::Runs);
-    // Only the page crossing the cut in each slice can be copied twice.
+    // One page of three records a slice is on both sides.
     assert!(held < raw + 4 * 3 * data.len() + 20_000, "{held}");
-    let mut keys = (0..200u8).flat_map(|k| (0..4u8).map(move |i| [k, i]));
+    let mut keys = (0..50u8).flat_map(|k| (0..4u8).map(move |i| [k, i]));
     read(&parts, &mut Values::scan(), |key, value| {
         assert_eq!(key, keys.next().unwrap());
         assert_eq!(value, Value::Bytes(&data));
@@ -445,6 +445,16 @@ fn waiting_pages_fill_by_bytes_or_slots_and_preserve_boundary_values() {
     let stream = flush.file(&pool, rows(|i| 256 - i % 2));
     let page = |i: usize| Position::seek(&stream, &keys[i]).unwrap().unwrap().page();
     let fit = (values::TARGET - 2) / 258;
+    // The first window gets all its slots. Once that window fails to
+    // shrink, the next one ends at the short byte target.
+    let next = values::SLOTS;
+    assert_eq!(page(0), page(next - 1));
+    assert_ne!(page(0), page(next));
+    assert_eq!(page(next), page(next + fit - 1));
+    assert_ne!(page(next), page(next + fit));
+    let dict = crate::run::tests::dictionary::trained(8, pool.ledger().clone());
+    let trained = Flush::new(Codec::Zstd, Some(&dict)).file(&pool, rows(|i| 256 - i % 2));
+    let page = |i: usize| Position::seek(&trained, &keys[i]).unwrap().unwrap().page();
     assert_eq!(page(0), page(fit - 1));
     assert_ne!(page(0), page(fit));
     let stream = flush.file(&pool, rows(|_| 24));

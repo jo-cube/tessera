@@ -137,8 +137,11 @@ Overlapping updates can wait in [sorted key streams](src/run/waiting.rs)
 with separately encoded values. Small values can fit directly in an
 address field. Otherwise a reference selects a source, page and slot.
 Deletes and empty values use no page. [Value pages](src/run/waiting/values.rs)
-hold up to 64 slots and normally fit in 8 KiB. Fixed-width values can
-use shorter pages and a large value can occupy a page alone.
+hold up to 64 slots. A dictionary lets the flush aim for 4 KiB. Without
+one, it starts at 32 KiB to give the compressor more history. A page
+that Zstandard cannot shrink brings the next target down to 4 KiB until
+compression pays again. Fixed-width values can use shorter pages and a
+large value can occupy a page alone.
 With a [word dictionary](#dictionary-training), flush packs the values
 before cutting pages. The keys keep original lengths. Slots 1 through 63
 use a directory of packed ends, leaving slot 0 for a large value alone.
