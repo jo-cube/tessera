@@ -216,6 +216,10 @@ single put into an empty engine.
    extra space below that ceiling. A delete-only table write can use the
    delete reserve if every named keyspace has data. Bulk ingestion cannot.
 
+For frequent rewrites, [measure peak usage](performance.md#sizing-a-store)
+over several passes through the same keys and the last merge, when
+[input and output files can overlap](../ARCHITECTURE.md#wave-admission).
+
 The engine can evict cached entries, wait for builds, flush active tables,
 return unused credit, shed idle buffers and try to reclaim old versions.
 It does not wait for you to drop a snapshot. Release old snapshots, scans

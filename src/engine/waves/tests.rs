@@ -1962,3 +1962,36 @@ fn a_full_store_of_live_stripes_refuses_a_put_but_accepts_a_delete() {
     ks.delete(&[0, 0]).unwrap();
     assert_eq!(ks.get(&[0, 0]).unwrap(), None);
 }
+
+#[test]
+fn pressure_seals_waiting_rows_before_a_running_flush_can_join_them() {
+    let e = limited_engine(32 << 20);
+    let ks = e.ks();
+    let core = &e.core;
+    let pool = &core.waves;
+    pool.freeze_time();
+    ks.put(b"z", b"first").unwrap();
+    ks.put(b"a", b"second").unwrap();
+    e.flush().unwrap();
+    assert_eq!(pool.lock().planner.wave_progress().0, 1);
+
+    let flush = pool.hooks.before_flush_publish.stop();
+    ks.put(b"b", b"third").unwrap();
+    assert_eq!(core.freeze_if(|_| true), Some(true));
+    flush.reached();
+    let (waiting, observed) = std::sync::mpsc::channel();
+    pool.hooks
+        .on_memory_wait
+        .once(move |()| waiting.send(()).unwrap());
+    std::thread::scope(move |scope| {
+        // A ceiling below the live data forces the writer to wait.
+        let writer = scope.spawn(|| pool.relieve(core, 1, false));
+        observed
+            .recv_timeout(crate::test_support::HANG_GUARD)
+            .unwrap();
+        let tables = pool.lock().planner.wave_progress().0;
+        flush.release();
+        assert_eq!(tables, 0);
+        assert!(writer.join().unwrap().unwrap().is_some());
+    });
+}

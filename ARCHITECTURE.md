@@ -485,8 +485,11 @@ With a memory limit `L`, [pool setup](src/engine/waves.rs) and
 Ordinary table admission requires usage strictly below `W` less the
 extra. Eligible delete-only requests can add `D`. A zero ceiling refuses
 immediately. Bulk ingestion can fill `W` exactly and cannot spend `D`.
-Under pressure the engine sheds caches, drains work, seals waves and
-can freeze tables, reclaim buffers or request folds. For ordinary writes
+Under pressure the engine sheds caches and seals the open wave before
+waiting for builds. This keeps another flush from adding a key merge
+to the work ahead of the gather. If frozen tables filled another wave
+while the writer waited, the engine seals that wave too. It can also
+freeze tables, reclaim buffers or request folds. For ordinary writes
 below the active floor of `ceil(T / 16)` it can return credit in place of
 a tiny flush. A table with deletes still flushes under pressure
 because a few tombstones can free large values. See [handling refusal](docs/guide.md#memory-and-admission).

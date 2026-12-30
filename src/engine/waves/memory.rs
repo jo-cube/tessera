@@ -76,9 +76,9 @@ impl Core {
 }
 
 impl Pool {
-    /// The caller holds no writer stripes. Let already admitted work
-    /// finish before spending a rotation or an extra pass. Return the
-    /// charge at refusal, or `None` to retry admission under writer stripes.
+    /// The caller holds no writer stripes. Drain work before spending
+    /// a rotation or an extra pass. Return the charge at refusal, or
+    /// `None` to retry admission under writer stripes.
     pub(in crate::engine) fn relieve(
         &self,
         core: &Core,
@@ -88,13 +88,13 @@ impl Pool {
         let _witness = Witness(self, core);
         let _turn = self.relief.lock().unwrap_or_else(PoisonError::into_inner);
         let used = || core.chunks.ledger().totals().used();
-        let drain = |seal, reclaim| {
+        let drain = |reclaim| {
             let mut s = self.lock();
             if !s.failed() {
                 s.unpark();
-                if seal {
-                    s.planner.seal_wave();
-                }
+                // Gather now, before another flush can turn the waiting
+                // rows into a key merge that needs the same headroom.
+                s.planner.seal_wave();
                 if reclaim {
                     s.planner.reclaim();
                 }
@@ -118,7 +118,11 @@ impl Pool {
             Ok::<_, UpdateError>(blocked)
         };
         let made_room = || -> Result<bool, UpdateError> {
-            Ok(drain(false, false)?.is_none() || drain(true, false)?.is_none())
+            if drain(false)?.is_none() {
+                return Ok(true);
+            }
+            // Frozen tables may have filled a new wave during the drain.
+            Ok(drain(false)?.is_none())
         };
         if used() < ceiling || made_room()? {
             return Ok(None);
@@ -131,6 +135,6 @@ impl Pool {
         if used() < ceiling {
             return Ok(None);
         }
-        drain(true, true)
+        drain(true)
     }
 }
