@@ -137,7 +137,7 @@ Overlapping updates can wait in [sorted key streams](src/run/waiting.rs)
 with separately encoded values. Small values can fit directly in an
 address field. Otherwise a reference selects a source, page and slot.
 Deletes and empty values use no page. [Value pages](src/run/waiting/values.rs)
-hold up to 64 slots and normally fit in 32 KiB. Fixed-width values can
+hold up to 64 slots and normally fit in 8 KiB. Fixed-width values can
 use shorter pages and a large value can occupy a page alone.
 With a [word dictionary](#dictionary-training), flush packs the values
 before cutting pages. The keys keep original lengths. Slots 1 through 63

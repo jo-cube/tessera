@@ -13,15 +13,20 @@ use std::collections::HashMap;
 
 pub(super) const SLOT_BITS: usize = 6;
 pub(super) const SLOTS: usize = 1 << SLOT_BITS;
-pub(super) const TARGET: usize = 32 << 10;
+// The directory limit also bounds a cache slot. Keep it independent of
+// the cut so scans and gathers can still cache a full page on reopening.
+pub(super) const MAX_PAGE: usize = 32 << 10;
+// Bound the bytes decoded for one hit, leaving room for several ordinary
+// packed blocks to share one frame and its compression history.
+pub(super) const TARGET: usize = 8 << 10;
 /// At this mean record size even all slots use at most half a page
 /// in payload, leaving room for short rotations to share the cache.
 pub(crate) const HALF_PAGE_RECORD: u64 = (TARGET / (2 * SLOTS)) as u64;
 const SHORT_PAGE: usize = 1 << 10;
 const MAX_PAGES: usize = 1 << (16 - SLOT_BITS);
-const SCAN_PAGES: usize = (2 << 20) / TARGET;
+const SCAN_PAGES: usize = (2 << 20) / MAX_PAGE;
 // One page per table in a full wave, plus room for flush slice boundaries.
-const GATHER_PAGES: usize = (40 << 20) / TARGET;
+const GATHER_PAGES: usize = (40 << 20) / MAX_PAGE;
 const EMPTY_SLOT: u16 = u16::MAX;
 
 pub(crate) struct Backing {
@@ -201,7 +206,7 @@ impl<'d> Flush<'d> {
         if encoding.codec == Codec::Zstd {
             encoder.dictionary = dictionary;
         }
-        encoder.begin_waiting(TARGET);
+        encoder.begin_waiting(MAX_PAGE);
         Self {
             encoder,
             raw: Vec::new(),
@@ -217,7 +222,7 @@ impl<'d> Flush<'d> {
         // frame. Variable-length records benefit from a wider window.
         // Leave the usual slot limit alone if shortening a full page
         // would save less than half of its payload.
-        if !(2 * SHORT_PAGE / SLOTS..=TARGET / SLOTS).contains(&next)
+        if !(2 * SHORT_PAGE / SLOTS..=MAX_PAGE / SLOTS).contains(&next)
             || self.raw.len() != slots * next
         {
             self.short_pages = false;
@@ -325,7 +330,7 @@ impl<'d> Flush<'d> {
         let backing = if pool.ledger().writer_limits().0 == usize::MAX {
             CHUNK_BYTES
         } else {
-            TARGET * 2
+            MAX_PAGE * 2
         };
         let mut large = None::<Charge>;
         let words = self.encoder.dictionary.and_then(|d| d.words.as_deref());
@@ -405,7 +410,7 @@ impl<'d> Flush<'d> {
                     }
                     if ends.len() == MAX_PAGES
                         || data.len() >= backing
-                        || !ends.is_empty() && v.len() > TARGET
+                        || !ends.is_empty() && v.len() > MAX_PAGE
                     {
                         sources.push(self.source(
                             pool,
@@ -417,13 +422,14 @@ impl<'d> Flush<'d> {
                         return Err(BuildError::RunFull.into());
                     }
                     m.addr = ((sources.len() << 16) | (ends.len() << SLOT_BITS) | slot) as u32;
-                    if v.len() > TARGET && large.as_ref().is_none_or(|c| c.bytes() < 2 * v.len()) {
+                    if v.len() > MAX_PAGE && large.as_ref().is_none_or(|c| c.bytes() < 2 * v.len())
+                    {
                         // The encoded and staged buffers live together.
                         large
                             .get_or_insert_with(|| pool.ledger().charge(Account::BuildWorkspace, 0))
                             .resize(2 * v.len());
                     }
-                    if v.len() > TARGET - 4 {
+                    if v.len() > MAX_PAGE - 4 {
                         self.seal(&mut data, &mut ends, 1, Some(v))?;
                     } else {
                         m.addr += u32::from(words.is_some());
@@ -444,7 +450,7 @@ impl<'d> Flush<'d> {
             sources.push(self.source(pool, data, ends));
         }
         // The allowance for a large frame ends with this slice.
-        if self.compressed.capacity() > 2 * TARGET {
+        if self.compressed.capacity() > 2 * MAX_PAGE {
             self.compressed = Vec::new();
         }
         if !keys.is_empty() {
@@ -507,9 +513,9 @@ impl Decoder {
         let total_sources: usize = inputs.iter().map(|r| r.sources.len()).sum();
         let pages = self
             .gather_bytes
-            .map_or(GATHER_PAGES, |b| (b / TARGET).clamp(1, GATHER_PAGES));
+            .map_or(GATHER_PAGES, |b| (b / MAX_PAGE).clamp(1, GATHER_PAGES));
         let limit = total_sources.min(pages);
-        let bytes = limit * (TARGET + size_of::<DecodedPage>()) + TARGET;
+        let bytes = limit * (MAX_PAGE + size_of::<DecodedPage>()) + MAX_PAGE;
         match charge {
             Some(existing) => existing.resize(bytes),
             None => *charge = Some(pool.ledger().charge(Account::BuildWorkspace, bytes)),
@@ -606,7 +612,7 @@ impl Decoder {
         let raw = self.page(runs, input, m)?;
         let v = if m.slot() == 0
             && (if packed {
-                raw.len() > TARGET - 4
+                raw.len() > MAX_PAGE - 4
             } else {
                 raw.len() == m.bytes()
             }) {
@@ -615,7 +621,7 @@ impl Decoder {
             let count = u16::from_le_bytes(*raw.last_chunk::<2>().ok_or_else(invalid)?) as usize;
             let offset = usize::from(packed);
             let slot = m.slot().checked_sub(offset).ok_or_else(invalid)?;
-            if raw.len() > TARGET
+            if raw.len() > MAX_PAGE
                 || !(2 - offset..=SLOTS - offset).contains(&count)
                 || slot >= count
             {
@@ -671,8 +677,8 @@ impl Decoder {
         if self.last != Some(id) {
             self.last = None;
             let f = source.frame(m.page())?;
-            if self.cache.is_some() && f.decoded_len <= TARGET {
-                if self.raw.capacity() > TARGET {
+            if self.cache.is_some() && f.decoded_len <= MAX_PAGE {
+                if self.raw.capacity() > MAX_PAGE {
                     self.raw = Vec::new();
                 }
                 if self.raw.len() < f.decoded_len {
@@ -709,7 +715,7 @@ impl Decoder {
             self.last = Some(id);
         }
         if let Some(cache) = &mut self.cache
-            && self.raw_len <= TARGET
+            && self.raw_len <= MAX_PAGE
         {
             let slot = if let Some(slot) = existing {
                 slot
@@ -781,7 +787,7 @@ mod tests {
     fn flush_releases_large_frame_scratch_with_the_charge() {
         let pool = ChunkPool::new(0);
         let mut flush = Flush::new(Codec::Zstd, None);
-        let value = vec![42; 16 * TARGET];
+        let value = vec![42; 16 * MAX_PAGE];
         let row = Record {
             key: b"k",
             seq: 1,
@@ -797,6 +803,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pool.ledger().held(Account::BuildWorkspace), 0);
-        assert!(flush.compressed.capacity() <= 2 * TARGET);
+        assert!(flush.compressed.capacity() <= 2 * MAX_PAGE);
     }
 }

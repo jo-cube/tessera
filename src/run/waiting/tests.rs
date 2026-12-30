@@ -233,7 +233,7 @@ fn interleaved_scans_bound_page_decoding_and_preserve_values() {
         // Four rows share each source page, and key order alternates sources.
         // The second fan-in exceeds the scan cache and exercises eviction.
         for sources in [48u8, 160] {
-            let data = vec![31; 3500];
+            let data = vec![31; (values::TARGET - 10) / 4];
             let streams: Vec<_> = (0..sources)
                 .map(|i| {
                     let keys: Vec<_> = (0..4u8).map(|j| [j, i]).collect();
@@ -313,22 +313,22 @@ fn a_cut_divides_a_file_at_the_first_key_not_below_it() {
 fn a_filled_file_copies_only_the_pages_it_refers_to() {
     let pool = ChunkPool::new(0);
     let mut flush = Flush::new(Codec::None, None);
-    let data = vec![7; 10_000];
-    // Four slices of half a chunk each. Every record has a page pair.
+    let data = vec![7; 2500];
+    // Four slices of half a chunk each, with three records per full page.
     let slices: Vec<_> = (0..4u8)
         .map(|i| {
-            let keys: Vec<_> = (0..50u8).map(|k| [k, i]).collect();
+            let keys: Vec<_> = (0..200u8).map(|k| [k, i]).collect();
             flush.file(&pool, keys.iter().map(|k| (&k[..], Value::Bytes(&data))))
         })
         .collect();
-    let raw = 4 * 50 * data.len();
+    let raw = 4 * 200 * data.len();
     let half = [
         Span {
             lo: &[],
-            hi: Some(&[24]),
+            hi: Some(&[100]),
         },
         Span {
-            lo: &[24],
+            lo: &[100],
             hi: None,
         },
     ];
@@ -339,9 +339,9 @@ fn a_filled_file_copies_only_the_pages_it_refers_to() {
     assert_eq!(parts.len(), 2);
     drop(slices);
     let held = pool.ledger().held(Account::Runs);
-    // One page of three records a slice is on both sides.
+    // Only the page crossing the cut in each slice can be copied twice.
     assert!(held < raw + 4 * 3 * data.len() + 20_000, "{held}");
-    let mut keys = (0..50u8).flat_map(|k| (0..4u8).map(move |i| [k, i]));
+    let mut keys = (0..200u8).flat_map(|k| (0..4u8).map(move |i| [k, i]));
     read(&parts, &mut Values::scan(), |key, value| {
         assert_eq!(key, keys.next().unwrap());
         assert_eq!(value, Value::Bytes(&data));
@@ -443,13 +443,10 @@ fn waiting_pages_fill_by_bytes_or_slots_and_preserve_boundary_values() {
     assert_ne!(page(values::SLOTS), page(values::SLOTS + 8));
     assert_eq!(page(3 * values::SLOTS - 16), page(3 * values::SLOTS - 1));
     let stream = flush.file(&pool, rows(|i| 256 - i % 2));
-    assert_eq!(
-        Position::seek(&stream, &keys[0]).unwrap().unwrap().page(),
-        Position::seek(&stream, &keys[values::SLOTS - 1])
-            .unwrap()
-            .unwrap()
-            .page()
-    );
+    let page = |i: usize| Position::seek(&stream, &keys[i]).unwrap().unwrap().page();
+    let fit = (values::TARGET - 2) / 258;
+    assert_eq!(page(0), page(fit - 1));
+    assert_ne!(page(0), page(fit));
     let stream = flush.file(&pool, rows(|_| 24));
     assert_eq!(stream.sources[0].page_index().1, 3);
     for codec in [Codec::None, Codec::Zstd] {
@@ -499,7 +496,7 @@ fn a_flush_keeps_both_files_when_it_runs_out_of_source_addresses() {
     let pool = ChunkPool::new(0);
     let last = u32::from(u16::MAX) + 1;
     let keys: Vec<_> = (0..=last).map(u32::to_be_bytes).collect();
-    let value = vec![42; values::TARGET + 1];
+    let value = vec![42; values::MAX_PAGE + 1];
     let (end, large) = keys.split_last().unwrap();
     let rows = large
         .iter()
@@ -701,8 +698,8 @@ fn word_pages_keep_input_lengths_and_gather_under_other_words() {
                 1 => Some(vec![]),
                 2 => Some(vec![5; 4]),
                 3 => Some(vec![0; 8]),
-                4 => Some(vec![0; values::TARGET - 4]),
-                5 => Some(vec![0xff; values::TARGET + 1]),
+                4 => Some(vec![0; values::MAX_PAGE - 4]),
+                5 => Some(vec![0xff; values::MAX_PAGE + 1]),
                 6 => Some(b"day=2000-01-01,count=12;".repeat(3000)),
                 _ => Some(format!("id={i},count=123;").repeat(5).into_bytes()),
             };

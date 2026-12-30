@@ -404,7 +404,7 @@ pub(crate) mod tests {
                             > crate::block::MAX_VALUE_LEN + usize::from(m.words(stream).is_some())
                         || m.words(stream).is_none()
                             && (len < m.bytes()
-                                || len > values::TARGET && (m.slot() != 0 || m.bytes() != len))
+                                || len > values::MAX_PAGE && (m.slot() != 0 || m.bytes() != len))
                     {
                         return Err(Data);
                     }
@@ -581,11 +581,11 @@ pub(crate) mod tests {
     #[test]
     fn a_large_value_must_match_its_page_before_reserving_space() {
         let pool = ChunkPool::new(0);
-        let large = values::TARGET + 1024;
+        let large = values::MAX_PAGE + 1024;
         for (claimed, actual) in [(large, 5), (5, large), (large, large)] {
             let source = page(&pool, &vec![9; actual]);
             let stream = stream(&pool, source, claimed, &[b"a"]);
-            let result = validate(&stream, Some(values::TARGET + 128));
+            let result = validate(&stream, Some(values::MAX_PAGE + 128));
             if claimed == actual {
                 assert!(matches!(result, Err(ValidationError::Memory)));
             } else {
