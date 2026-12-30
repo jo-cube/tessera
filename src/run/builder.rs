@@ -1036,8 +1036,8 @@ impl<'d> RunBuilder<'d> {
         };
         let header = frame::header(codec, frame.layout, len, stored);
         self.storage.frame_parts(&header, stored);
-        self.storage
-            .compressed(len, frame.stored, codec == Codec::Zstd);
+        // Only output from the codec has an omitted frame header.
+        self.storage.compressed(len, frame.stored, frame.start != 0);
         push_index(
             &mut self.keys,
             &mut self.table,

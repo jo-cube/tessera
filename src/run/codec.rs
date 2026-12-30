@@ -63,7 +63,13 @@ impl Codec {
     }
 }
 
+/// Retry even an evenly distributed block this often. Byte counts
+/// cannot distinguish random bytes from repeated stretches of noise.
+const RETRY_EVERY: u8 = 16;
+
 pub(super) struct Compressor<'d> {
+    /// Further blocks eligible for direct storage after a raw result.
+    raw_left: u8,
     codec: Codec,
     literals: ParamSwitch,
     pub(super) dictionary: Option<&'d Arc<SharedDictionary>>,
@@ -80,6 +86,7 @@ impl<'d> Compressor<'d> {
         } = encoding.into();
         Self {
             codec,
+            raw_left: 0,
             dictionary: None,
             keys_limit: KeysPart::MAX_LEN,
             literals: if raw_literals {
@@ -141,7 +148,8 @@ impl<'d> Compressor<'d> {
     }
 
     /// Returns the layout and the start of the payload in `out`.
-    /// The bytes before it hold headers implied by the run.
+    /// The bytes before it hold headers implied by the run. Only a
+    /// directly stored block has no frame header to remove.
     pub(super) fn encode_zstd(
         &mut self,
         block: &[u8],
@@ -151,7 +159,26 @@ impl<'d> Compressor<'d> {
         let ctx = self.zstd.as_mut().expect("Zstandard encoder");
         out.clear();
         out.reserve(zstd_safe::compress_bound(block.len()));
-        let split = if keys_len < block.len() && block.len() <= BLOCK_SIZE_MAX {
+        // Waiting pages and dictionary scoring chunks have no separate
+        // value area. Leave those and specialized block layouts alone.
+        let has_values = keys_len < block.len() && block.len() <= BLOCK_SIZE_MAX;
+        let ordinary = has_values
+            && self.dictionary.is_none()
+            && block[0]
+                & (crate::block::SERIES | crate::block::SHARED_SUFFIX | crate::block::COLUMNS)
+                == 0;
+        if self.raw_left != 0 && ordinary && even_bytes(block) {
+            self.raw_left -= 1;
+            BlockHeader {
+                last: true,
+                kind: RAW,
+                size: block.len(),
+            }
+            .write(out);
+            out.extend_from_slice(block);
+            return (Layout::default(), 0);
+        }
+        let split = if has_values {
             // Series planes may become a raw final block, readable in
             // place. Wide shared values keep the key-only miss path even
             // when the compacted values fall below the usual split size.
@@ -178,6 +205,11 @@ impl<'d> Compressor<'d> {
             }
         };
         let (header, rest) = BlockHeader::read(&out[last..]).expect("an encoded block");
+        self.raw_left = if ordinary && header.last && header.kind == RAW {
+            RETRY_EVERY - 1
+        } else {
+            0
+        };
         let single = header.last && header.kind == COMPRESSED && header.size == rest.len();
         let mut start = FRAME_HEADER_LEN;
         if keys.is_some() {
@@ -200,6 +232,21 @@ impl<'d> Compressor<'d> {
         out.drain(..start);
         layout
     }
+}
+
+/// Pearson's statistic for uniform bytes is 256 * sum(count²) / n - n.
+/// Its mean is 255 and its standard deviation at most sqrt(2 * 255).
+/// Allow four standard deviations, so the tolerated skew per byte
+/// falls as the block grows. One codec block fits the arithmetic in u64.
+fn even_bytes(block: &[u8]) -> bool {
+    const MARGIN: u64 = 90;
+    let mut counts = [0u32; 256];
+    for &b in block {
+        counts[usize::from(b)] += 1;
+    }
+    let squares: u64 = counts.iter().map(|&c| u64::from(c) * u64::from(c)).sum();
+    let n = block.len() as u64;
+    256 * squares <= n * (n + 255 + MARGIN)
 }
 
 /// How a stored Zstandard payload abbreviates its frame.
@@ -518,6 +565,41 @@ impl Decompressor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_blocks_return_to_compression_on_skew_or_a_periodic_retry() {
+        let mut encoder = Compressor::new(Codec::Zstd);
+        let mut decoder = Decompressor::default();
+        let mut out = Vec::new();
+        let mut rng = crate::test_support::Rng(42);
+        let mut noise: Vec<u8> = (0..4096).map(|_| rng.next() as u8).collect();
+        noise[0] = 0;
+        encoder.begin_segment(noise.len());
+        let mut encode = |block: &[u8], keys_len| {
+            let (layout, start) = encoder.encode_zstd(block, keys_len, &mut out);
+            let stored = &out[start..];
+            let mut decoded = vec![0; block.len()];
+            assert_eq!(
+                decoder.decompress(layout, false, stored, &mut decoded, None),
+                Some(block.len())
+            );
+            assert_eq!(decoded, block);
+            (start == 0, stored.len() < block.len())
+        };
+        assert_eq!(encode(&noise, 13), (false, false));
+        assert_eq!(encode(&noise, 13), (true, false));
+        assert_eq!(encode(&[0; 4096], 13), (false, true));
+        assert_eq!(encode(&noise, 13), (false, false));
+        // Each byte occurs equally often but the entire alphabet repeats.
+        let repeated: Vec<_> = (0..=255).cycle().take(4096).collect();
+        for _ in 1..RETRY_EVERY {
+            assert_eq!(encode(&repeated, 13), (true, false));
+        }
+        assert_eq!(encode(&repeated, 13), (false, true));
+        assert_eq!(encode(&repeated, 13), (false, true));
+        assert_eq!(encode(&noise, 13), (false, false));
+        assert_eq!(encode(&repeated, repeated.len()), (false, true));
+    }
 
     #[test]
     fn compressed_zstd_block_headers_shorter_than_two_bytes_are_rejected() {

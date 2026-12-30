@@ -174,6 +174,12 @@ prefix can join it within the raw cap. The builder projects their cost
 from the next record's unshared bytes, allowing an eighth of the stored
 target in total. These extended blocks do not update the ratio.
 
+When Zstandard stores an ordinary block raw without a dictionary, the
+[encoder](src/run/codec.rs) can write subsequent blocks directly as raw
+Zstandard blocks if their byte counts are close to uniform. It tries
+compression at least once every sixteen blocks. Evenly distributed bytes
+can still contain repeated strings. A compressed result ends the shortcut.
+
 The [block layout](src/block/mod.rs) can represent consecutive
 keys as ranges, transpose fixed-width values into byte planes or store a
 shared ending once. The last two forms can require assembling a value even
