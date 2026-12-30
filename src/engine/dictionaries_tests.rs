@@ -51,21 +51,16 @@ fn finish_training(engine: &Engine) {
 }
 
 #[test]
-fn memory_relief_interrupts_training_or_observes_shutdown() {
+fn writers_waiting_for_the_first_dictionary_resume_or_observe_shutdown() {
     use crate::ledger::Account;
     use crate::test_support::{HANG_GUARD, wait_until};
     enum Exit {
-        Interrupted,
+        Trained,
         Dropped,
         Closed,
         Panicked,
     }
-    for exit in [
-        Exit::Interrupted,
-        Exit::Dropped,
-        Exit::Closed,
-        Exit::Panicked,
-    ] {
+    for exit in [Exit::Trained, Exit::Dropped, Exit::Closed, Exit::Panicked] {
         let engine = Engine::in_memory(Options {
             memory_limit: Some(64 << 20),
             background_threads: 2,
@@ -74,7 +69,6 @@ fn memory_relief_interrupts_training_or_observes_shutdown() {
         .unwrap();
         let space = engine.keyspace("data").unwrap();
         let core = &engine.core;
-        core.waves.freeze_time();
         let panic = matches!(exit, Exit::Panicked);
         let trainer = core.hooks.before_dictionary.stop_then(1, move || {
             assert!(!panic, "training failed");
@@ -83,7 +77,7 @@ fn memory_relief_interrupts_training_or_observes_shutdown() {
         trainer.reached();
         // Fill the remaining writer room. Only the trainer can free it.
         let ledger = core.chunks.ledger();
-        let pin = ledger.charge(Account::Retained, ledger.writer_limits().0 - ledger.used());
+        let _pin = ledger.charge(Account::Retained, ledger.writer_limits().0 - ledger.used());
         let (send, wait) = std::sync::mpsc::channel();
         core.waves
             .hooks
@@ -125,17 +119,11 @@ fn memory_relief_interrupts_training_or_observes_shutdown() {
             }
         });
         wait_until(|| engine.engine_stats().build_workspace_bytes == 0);
-        if matches!(exit, Exit::Interrupted) {
-            assert!(due_of(&engine, &space).is_none());
-            drop(pin);
-            finish_training(&engine);
-            assert!(context_of(&engine, &space).active().is_some());
-        }
     }
 }
 
 #[test]
-fn a_single_worker_retries_training_after_flushing() {
+fn a_single_worker_learns_a_dictionary_while_writes_continue() {
     let engine = Engine::in_memory(Options {
         memory_limit: Some(64 << 20),
         background_threads: 1,
@@ -144,20 +132,22 @@ fn a_single_worker_retries_training_after_flushing() {
     .unwrap();
     let space = engine.keyspace("data").unwrap();
     let core = &engine.core;
+    // No quiet deadline can trigger a second attempt. Keep a table
+    // waiting for the only worker throughout the first training.
     core.waves.freeze_time();
     let trainer = core.hooks.before_dictionary.stop();
     fill(&engine, &space, 3, false);
     trainer.reached();
     let flush = core.hooks.before_flush_build.stop();
-    space.put(b"tail", b"after").unwrap();
+    space.put(b"tail", b"first").unwrap();
     assert_eq!(core.freeze_if(|_| true), Some(true));
     trainer.release();
+    for i in 0..1000u32 {
+        space.put(b"tail", &i.to_be_bytes()).unwrap();
+    }
     flush.reached();
-    assert!(due_of(&engine, &space).is_none());
-    flush.release();
-    finish_training(&engine);
     assert!(context_of(&engine, &space).active().is_some());
-    assert_eq!(space.get(b"tail").unwrap().unwrap(), b"after");
+    flush.release();
 }
 
 #[test]

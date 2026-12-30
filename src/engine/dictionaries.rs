@@ -415,11 +415,6 @@ impl Core {
         let mut examples = sample;
         if self.memory_limit.is_some() {
             examples = examples.min(available.saturating_sub(base));
-            // A short trial would spend the growth that earned a full
-            // sample. Try on the next publication or when writers pause.
-            if !still && examples < desired {
-                return None;
-            }
         }
         let charge = self.chunks.ledger().charge(
             crate::ledger::Account::BuildWorkspace,
@@ -469,8 +464,7 @@ impl Core {
         // This trial is earned by packing, without requiring more input.
         let refresh = holding.settled && previous.is_some_and(|last| !last.settled);
         let superseded = || {
-            let cancelled = self.waves.training_blocked(self)
-                || context.superseded(arrived)
+            let cancelled = context.superseded(arrived)
                 || refresh && context.arrived() != arrived
                 || !live.load(Ordering::Acquire)
                 || self.is_closing();
@@ -574,9 +568,6 @@ impl Core {
                 .filter(|&c| c > MIN_DICTIONARY)
                 .map(|_| MIN_DICTIONARY);
             for capacity in floor.into_iter().chain(small).chain([target]) {
-                if self.memory_limit.is_some() && superseded() {
-                    return Ok(false);
-                }
                 let Some(dict) =
                     SharedDictionary::train(&train, &sizes, capacity, self.chunks.ledger().clone())
                 else {
@@ -604,9 +595,6 @@ impl Core {
         }
         drop((train, sizes));
         let candidate = candidate.and_then(|train| examples.fit(self, target, train));
-        if self.memory_limit.is_some() && superseded() {
-            return Ok(false);
-        }
         let active = examples.choose(
             self,
             holding.input(),

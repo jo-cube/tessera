@@ -1116,15 +1116,6 @@ impl Pool {
         self.done.notify_all();
     }
 
-    /// A writer needs memory, or the only worker has a table to flush.
-    pub(super) fn training_blocked(&self, core: &Core) -> bool {
-        self.budget.is_some()
-            && (matches!(
-                self.relief.try_lock(),
-                Err(std::sync::TryLockError::WouldBlock)
-            ) || core.background_threads == 1 && core.cohorts.has_frozen())
-    }
-
     fn train_space(&self, core: &Core, id: u32) -> Result<(), CompactionError> {
         // Claim against one publication. A later flush must count towards
         // the next training even if this worker has yet to start sampling.
@@ -1134,9 +1125,6 @@ impl Pool {
                 // Keep the trainer's own slot available to flush the
                 // next table. Other builds may have started since dispatch.
                 let reserved = s.reserved.saturating_add(core.rotation_budget());
-                if self.training_blocked(core) {
-                    return None;
-                }
                 core.claim_training(
                     space.catalog.pin(),
                     space.context.clone(),

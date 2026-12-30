@@ -532,13 +532,6 @@ charges its workspace up front. When it holds the only reservation, a
 builder can use that slot to drain frozen tables or run with a smaller
 gather cache. Only other builds can delay this handoff.
 
-While writes continue, a trial that cannot fit its full sample and
-whole examples stays due. A publication or the quiet deadline can try
-again. Between stages the trainer checks for a writer seeking memory
-relief or a frozen table that needs the pool's only worker. Either
-interrupts the trial and restores the previous training history.
-Memory stays charged until the current stage returns.
-
 ## Checkpoints
 
 The [manifest](src/engine/checkpoint/manifest.rs) is version 10,
