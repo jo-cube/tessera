@@ -335,7 +335,8 @@ Training compares both forms whenever it has whole examples, up to and
 including the first full sample from one packed stripe. Then it refreshes
 the current form alone until new input, including overwrites, reaches
 50 times the volume at comparison (the reciprocal of the ordinary adoption
-margin). Recovery restarts this sequence. A superseded training leaves the threshold alone.
+margin). Recovery restarts this sequence. A superseded training leaves
+the threshold alone.
 
 The ordinary comparison includes a share of [dictionary and prepared table
 memory](src/run/dictionary.rs). A candidate must beat plain encoding by
@@ -381,8 +382,8 @@ room for later sections. One dictionary ID covers both tables.
 
 The worker builds runs of held-out records and counts stored bytes,
 including each run's share of its serialized dictionary. Adopting or
-keeping words during growth requires at least 10% less space than the best ordinary
-encoding, including column trials. A new word dictionary must save the
+keeping words during growth requires at least 10% less space than the
+best ordinary encoding, including column trials. A new word dictionary must save the
 same fraction over a qualifying incumbent unless its list starts with the
 entire old list. That preserves all existing codes, so a 2% saving suffices.
 Word blocks have a [smaller target](docs/options.md#block_size).
@@ -410,12 +411,13 @@ checksum and the checked representation.
 Growth or turnover can trigger a new trial. A pause can defer gathers for
 a fresh sample, unless flush pressure requires progress. A trial that
 saw waiting files or several stripes gets one more comparison when the
-files form a single packed stripe. This comparison requires a 10% saving
-on stored bytes to change the dictionary, even for compatible words.
+files form a single packed stripe. The replacement must still
+save stored bytes after raising its estimate by 10% and lowering the
+incumbent's by 10%, even for compatible words.
 A new publication during that comparison cancels the result. Recovery
 counts growth from the picture in the checkpoint. A new choice affects
-later builds. A bulk batch that finishes after a change flags files using an earlier dictionary
-for the same refresh as existing stripes. Old files retain their own
+later builds. A bulk batch that finishes after a change flags files
+using an earlier dictionary for the same refresh as existing stripes. Old files retain their own
 dictionaries until the last reference drops.
 
 ## Reads and caches

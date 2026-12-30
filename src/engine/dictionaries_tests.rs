@@ -839,6 +839,15 @@ fn a_checkpoint_during_retraining_includes_concurrent_writes() {
 }
 
 #[test]
+fn a_stripe_rewrite_must_cover_error_in_both_estimates() {
+    let current = 100.0;
+    let limit = replacement_limit(current, REWRITE_GAIN);
+    assert!(limit < current * (1.0 - REWRITE_GAIN));
+    assert!(limit > current * (1.0 - 2.0 * REWRITE_GAIN));
+    assert!(limit < replacement_limit(current, ADOPTION_GAIN));
+}
+
+#[test]
 fn a_close_win_over_plain_encoding_can_fall_short_for_a_replacement() {
     let plain = 100.0;
     let close = plain * (1.0 - ADOPTION_GAIN * 1.5);

@@ -331,8 +331,16 @@ fn sample_len(held: u64) -> usize {
 /// A marginal gain on waiting rows can disappear once they pack together.
 /// For a replacement allow for error on both dictionary estimates.
 fn adoption_limit(plain: f64, current: Option<f64>) -> f64 {
-    let baseline = current.map_or(plain, |cost| plain.min(cost / (1.0 + ADOPTION_GAIN)));
-    baseline * (1.0 - ADOPTION_GAIN)
+    let limit = plain * (1.0 - ADOPTION_GAIN);
+    current.map_or(limit, |cost| {
+        limit.min(replacement_limit(cost, ADOPTION_GAIN))
+    })
+}
+
+// Either estimate can err. Even a cheaper trial must still win if the
+// incumbent costs less than expected and the replacement costs more.
+fn replacement_limit(current: f64, margin: f64) -> f64 {
+    current * (1.0 - margin) / (1.0 + margin)
 }
 
 fn word_gain(old: Option<&Words>, new: Option<&Words>) -> f64 {
@@ -631,7 +639,7 @@ impl Core {
                 cost - (d.memory() - d.stored_len()) as f64 * part
             };
             let before = old.zip(current).map_or(none, |(d, price)| stored(price, d));
-            let pays = |after: f64| !refresh || after < before * (1.0 - REWRITE_GAIN);
+            let pays = |after: f64| !refresh || after < replacement_limit(before, REWRITE_GAIN);
             if trial.as_ref().is_some_and(|d| {
                 let price = cost(Some(d));
                 price < adoption_limit(none, current) && pays(stored(price, d))
@@ -725,7 +733,7 @@ impl Examples {
         if let Some(dict) = keep {
             let size = self.trial(core, total, Some(dict));
             let keep_words = if rewrite {
-                best >= size * (1.0 - REWRITE_GAIN)
+                best >= replacement_limit(size, REWRITE_GAIN)
             } else {
                 size <= best * (1.0 - REWRITE_GAIN)
             };
@@ -736,13 +744,13 @@ impl Examples {
         }
         if let Some(dict) = candidate {
             let words = choice.as_ref().and_then(|d| d.words.as_deref());
-            let gain = if rewrite {
-                REWRITE_GAIN
+            let limit = if rewrite {
+                replacement_limit(best, REWRITE_GAIN)
             } else {
-                word_gain(words, dict.words.as_deref())
+                best * (1.0 - word_gain(words, dict.words.as_deref()))
             };
             let size = self.trial(core, total, Some(&dict));
-            if size <= best * (1.0 - gain) {
+            if size <= limit {
                 choice = Some(dict);
             }
         }
