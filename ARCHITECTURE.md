@@ -326,9 +326,8 @@ Neither mechanism makes writes durable.
 
 One worker at a time [trains](src/engine/dictionaries.rs) for a live
 keyspace using Zstandard. It [samples](src/engine/catalog/sampling.rs)
-packed and waiting data in bounded chunks. It keeps the first chunk and
-every tenth thereafter for scoring, then mixes the
-remaining chunks. This spreads files and key ranges across the prefix
+packed and waiting data in bounded chunks. It holds out the first place
+and every tenth thereafter for scoring, then mixes the training chunks. This spreads files and key ranges across the prefix
 FastCover trains on and the tail it uses to compare results.
 
 Training compares both forms whenever it has whole examples, up to and
@@ -354,29 +353,27 @@ files have shrunk. If the compact target is smaller, it also tries that
 size and the minimum for ordinary dictionaries. It trains once per
 distinct size and chooses the lowest qualifying memory cost.
 
-The worker starts groups at intervals in waiting files and packed runs.
-It decodes the rows, crossing old block boundaries within a run, and
-builds ordinary blocks from neighbours. It calibrates the cut on the first
-group and extends promising pairs up to the column row limit. It samples
-the resulting layout, including series, shared suffixes and columns.
-Large ordinary singletons can supply several bounded slices in place.
+The worker samples an ordinary block directly, including any column or
+series encoding. A large singleton can supply several bounded slices.
+For waiting records and word blocks, the [run builder](src/run/builder.rs)
+packs a sample of adjacent rows without a dictionary. The worker takes
+the blocks the builder chose, before frame compression. It releases the
+files as soon as sampling finishes.
 
-Whole examples for the word trial come from the same groups, with keys
-and offsets counted against a separate bounded allowance. A pilot
-[word table](src/run/words.rs) must shrink a held-out value before
-learning from the full sample. Trial runs decide whether words beat
-the ordinary layout, including any columns that pay for themselves.
+Whole examples use a separate allowance, including keys and offsets.
+A quarter is reserved for held-out rows. These places can extend into
+following blocks up to a raw block's worth of neighbours. None of those
+neighbours supply training text. A pilot [word table](src/run/words.rs)
+must shrink a held-out value before the worker learns from the full
+training examples.
 
-The worker releases its picture before ordinary training unless the pilot
-succeeded and whole examples skipped training rows. In that case it walks
-the same sample again after freeing the chunk buffers. It skips the same
-held-out groups and packs each training value with the proposed list.
-Packed bytes and their lengths share one sample budget. To
-spread that budget over the walk, it skips blocks while ahead on both
-original and packed bytes. The goals are one sample of original text and
-sixteen dictionary lengths of packed text, subject to the shared limit.
-The word list and scoring still use the bounded whole examples. The
-worker releases the picture before training Zstandard on packed values.
+If the examples missed training rows and every training chunk is a
+complete block, the worker can get more text from the same chunks after
+ordinary training. It skips blocks while ahead on both original and
+packed bytes. The goals are one sample of original text and sixteen
+dictionary lengths of packed text. Packed bytes and their lengths share
+one sample budget. When the sample includes slices, the worker uses
+the whole examples so that large records are represented too.
 
 If packing shrinks the training values in total, the worker tries the
 same Zstandard capacity as for ordinary blocks, up to the available
@@ -386,12 +383,13 @@ covers frequent eight-byte strings. A string scores once per window and
 stops scoring after selection. Even a section with no new matches leaves
 room for later sections. One dictionary ID covers both tables.
 
-The worker builds runs of held-out records and counts stored bytes,
-including each run's share of its serialized dictionary. Adopting or
-keeping words during growth requires at least 10% less space than the
-best ordinary encoding, including column trials. A new word dictionary must save the
-same fraction over a qualifying incumbent unless its list starts with the
-entire old list. That preserves all existing codes, so a 2% saving suffices.
+To compare layouts, the worker packs the same held-out rows for each
+choice, ending the open block and restarting column probes between
+places. It counts stored bytes including a proportional share of the
+serialized dictionary. The same 2% allowance applies to both layouts
+and to extensions of a word list. An incumbent must earn its place
+against ordinary encoding during growth. On a packed stripe refresh
+the challenger must cover the allowance on both estimates.
 Word blocks have a [smaller target](docs/options.md#block_size).
 
 Each value stands alone. A word supplies the text before a number and
@@ -417,11 +415,8 @@ checksum and the checked representation.
 Growth or turnover can trigger a new trial. A pause can defer gathers for
 a fresh sample, unless flush pressure requires progress. A trial that
 saw waiting files or several stripes gets one more comparison when the
-files form a single packed stripe. A replacement must still save stored
-bytes after raising its estimate and lowering the incumbent's. The
-allowance is 5% each way for ordinary dictionaries tested on identical
-chunks and 10% each way when words can change the block boundaries.
-A new publication during that comparison cancels the result. Recovery
+files form a single packed stripe. A new publication during that comparison
+cancels the result. Recovery
 counts growth from the picture in the checkpoint. A new choice affects
 later builds. A bulk batch that finishes after a change flags files
 using an earlier dictionary for the same refresh as existing stripes. Old files retain their own

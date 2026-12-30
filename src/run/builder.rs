@@ -173,6 +173,8 @@ pub struct RunBuilder<'d> {
     ordinary: Seen,
     frames: Vec<u8>,
     storage: Packing,
+    /// When sampling, return the blocks before frame compression.
+    samples: Option<Vec<(Box<[u8]>, usize)>>,
     table: Vec<u8>,
     keys: Vec<u8>,
     index_last_key: Vec<u8>,
@@ -234,6 +236,7 @@ impl<'d> RunBuilder<'d> {
             ordinary: Seen::default(),
             frames: Vec::new(),
             storage: Packing::new(pool),
+            samples: None,
             table: Vec::new(),
             keys: Vec::new(),
             index_last_key: Vec::new(),
@@ -310,6 +313,29 @@ impl<'d> RunBuilder<'d> {
             values,
         }
     }
+    /// Keep the compressor's observations between independent samples.
+    pub(crate) fn sampler(encoding: Encoding, target: usize) -> Self {
+        let mut builder = Self::in_pool(encoding, target, &ChunkPool::with_slots(0, 1));
+        builder.limit_filter_build_bytes(0);
+        builder.samples = Some(Vec::new());
+        builder
+    }
+
+    /// Distant neighbours must not share a block or a failed column probe.
+    pub(crate) fn end_place(&mut self) {
+        self.flush_open_block();
+        if self.word_id().is_none() {
+            self.columns = Columns::After(0);
+        }
+    }
+
+    pub(crate) fn samples(&mut self) -> impl Iterator<Item = (Box<[u8]>, usize)> {
+        self.end_place();
+        self.record_count = 0;
+        self.keys.clear();
+        self.samples.as_mut().unwrap().drain(..)
+    }
+
     /// Adds one record in strictly increasing key order.
     pub fn add(&mut self, key: &[u8], value: Value<'_>) -> Result<(), BuildError> {
         BlockBuilder::check_limits(key, value)?;
@@ -1026,6 +1052,12 @@ impl<'d> RunBuilder<'d> {
     }
 
     fn write_frame(&mut self, frame: Encoded, settled: (u32, usize)) {
+        if let Some(samples) = &mut self.samples {
+            samples.push((self.block.sealed().into(), settled.1));
+            self.block.clear_sealed();
+            self.oversized = None;
+            return;
+        }
         let codec = self.compressor.codec();
         let len = frame.decoded;
         let offset = u32::try_from(self.storage.frames_len).expect("bounded run offset");

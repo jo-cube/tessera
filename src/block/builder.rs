@@ -238,6 +238,7 @@ impl BlockBuilder {
             after: shape.len(),
         }
     }
+    #[cfg(test)]
     pub(crate) fn append(&mut self, key: &[u8], value: Value<'_>) -> Result<(), BuildError> {
         self.append_projected(key, value, self.project(key, value))
     }

@@ -1,8 +1,8 @@
 //! Re-evaluate a keyspace dictionary on growth or turnover. Hold out the
-//! first chunk and every tenth thereafter to score Zstandard dictionaries.
+//! first place and every tenth thereafter to score Zstandard dictionaries.
 
 use super::*;
-use crate::block::Value;
+use crate::block::{BlockPosition, BlockView, Value};
 use crate::run::words::{Packer, Words};
 use crate::run::{
     DictionaryContext, MAX_DICTIONARY, MIN_DICTIONARY, MIN_STORED, SAMPLE_CHUNK, SharedDictionary,
@@ -25,12 +25,7 @@ const CANDIDATE_ROOM: usize = 4 << 20;
 pub(super) const FIRST_ROOM: usize = 2 * MIN_SAMPLE + TRAINER_WORKSPACE + 2 * CANDIDATE_ROOM;
 /// Allow for error on each side of a comparison before rewriting a keyspace.
 const ADOPTION_GAIN: f64 = 0.02;
-/// A word trial changes the cuts as well as the contents. Allow for
-/// error in each layout. Ordinary dictionaries compress identical
-/// chunks, so split one allowance between the two estimates.
-const REWRITE_GAIN: f64 = 0.10;
-const DICTIONARY_GAIN: f64 = REWRITE_GAIN / 2.0;
-/// Reserve a tenth of sampled chunks for comparison, never for training.
+/// Reserve a tenth of sampled places for comparison, never for training.
 const HELD_OUT_EVERY: usize = 10;
 
 /// Training and comparison draw the same bounded slices, including on
@@ -39,12 +34,29 @@ const HELD_OUT_EVERY: usize = 10;
 pub(super) struct Sample {
     train: Vec<Box<[u8]>>,
     held: Vec<Box<[u8]>>,
-    bytes: usize,
+    pub(super) bytes: usize,
     examples: Examples,
     chunks: usize,
-    take: bool,
     expanded: usize,
-    packed: Option<PackedTraining>,
+}
+
+pub(super) struct Place {
+    pub(super) held: bool,
+    pub(super) take: bool,
+    pub(super) read: usize,
+    limit: usize,
+}
+
+impl Place {
+    pub(super) fn more(&self, neighbourhood: usize) -> bool {
+        self.read < SAMPLE_CHUNK || self.held && self.take && self.read < neighbourhood
+    }
+
+    pub(super) fn pack(&self, builder: &mut crate::run::RunBuilder, k: &[u8], v: &[u8]) {
+        if self.read < SAMPLE_CHUNK {
+            builder.add(k, Value::Bytes(v)).expect("bounded sorted row");
+        }
+    }
 }
 
 // Offsets into one contiguous sample, bounded by MAX_SAMPLE.
@@ -69,12 +81,14 @@ struct Examples {
     data: Vec<u8>,
     train: Vec<Example>,
     held: Vec<Example>,
-    bytes: usize,
+    places: Vec<std::ops::Range<usize>>,
+    used: [usize; 2],
     skipped: bool,
+    sliced: bool,
 }
 
-/// A second walk of the same blocks, after releasing the chunk sample.
-/// Only the packed bytes and their lengths survive each record.
+/// When whole examples run short, the sampled blocks can supply more
+/// text for training the compressor on the proposed word codes.
 struct PackedTraining {
     words: Words,
     packer: Packer,
@@ -83,7 +97,6 @@ struct PackedTraining {
     raw: u64,
     limit: usize,
     goal: usize,
-    full: bool,
 }
 
 impl PackedTraining {
@@ -96,7 +109,6 @@ impl PackedTraining {
             raw: 0,
             limit,
             goal: (target * crate::run::DICTIONARY_MULTIPLE).min(limit),
-            full: false,
         }
     }
 
@@ -105,6 +117,30 @@ impl PackedTraining {
     fn ahead(&self, offset: usize) -> bool {
         self.raw > offset as u64
             && self.data.len() as u64 * self.limit as u64 > offset as u64 * self.goal as u64
+    }
+
+    // Only replay a complete block sample. Omitting slices would bias
+    // the vocabulary towards small records.
+    fn fill(&mut self, data: &[u8], sizes: &[usize]) -> Result<(), CompactionError> {
+        let error = |e| CompactionError::Read(Sample::error(e));
+        let mut offset = 0;
+        for &size in sizes {
+            let start = offset;
+            offset += size;
+            if self.ahead(start) {
+                continue;
+            }
+            let view = BlockView::open(&data[start..offset]).map_err(error)?;
+            let mut pos = BlockPosition::new();
+            while let Some(row) = pos.next_record(view).map_err(error)? {
+                if let Value::Bytes(v) = row.value
+                    && !self.push(row.key, v)
+                {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn push(&mut self, k: &[u8], v: &[u8]) -> bool {
@@ -128,7 +164,6 @@ impl PackedTraining {
         if self.sizes.len() == self.sizes.capacity()
             || self.data.len() + bytes.len() > self.data.capacity() + spare
         {
-            self.full = true;
             return false;
         }
         if self.data.len() + bytes.len() > self.data.capacity() {
@@ -144,102 +179,102 @@ impl PackedTraining {
 }
 
 impl Sample {
-    // Choose whole groups at the start, before the first row changes
-    // the budget. Both passes skip exactly the same held-out positions.
-    pub(super) fn observe(&mut self, first: bool, key: &[u8], v: &[u8]) {
-        let held = self.hold_out();
-        let examples = &mut self.examples;
-        if first {
-            self.take = match &self.packed {
-                Some(train) => !held && !train.full && !train.ahead(self.bytes),
-                None => {
-                    examples.bytes < examples.limit
-                        && examples.bytes as u64 * examples.sample as u64
-                            <= self.bytes as u64 * examples.limit as u64
-                }
-            };
-            examples.skipped |= !self.take && !held;
+    pub(super) fn error(e: crate::block::CorruptBlock) -> crate::run::CorruptRun {
+        crate::run::CorruptRun {
+            offset: 0,
+            kind: crate::run::RunCorruption::Block(e.kind),
         }
-        if !self.take {
+    }
+
+    pub(super) fn start(&mut self) -> Place {
+        let held = self.chunks.is_multiple_of(HELD_OUT_EVERY);
+        self.chunks += 1;
+        let e = &mut self.examples;
+        let used = e.used[usize::from(held)];
+        // Reserve the packed training target (sixteen dictionary lengths
+        // out of sixty-four) for trying layouts on independent rows.
+        let trial = e.limit / 4;
+        let limit = if held { trial } else { e.limit - trial };
+        let take =
+            used < limit && used as u64 * e.sample as u64 <= self.bytes as u64 * limit as u64;
+        if held && take {
+            e.places.push(e.held.len()..e.held.len());
+        }
+        e.skipped |= !take && !held;
+        Place {
+            held,
+            take,
+            read: 0,
+            limit,
+        }
+    }
+
+    pub(super) fn observe(&mut self, place: &mut Place, key: &[u8], v: &[u8]) {
+        place.read += key.len() + v.len();
+        let e = &mut self.examples;
+        if !place.take || v.len() > e.limit / HELD_OUT_EVERY {
             return;
         }
-        if let Some(train) = &mut self.packed {
-            if v.len() <= train.limit / HELD_OUT_EVERY {
-                self.take = train.push(key, v);
-            }
+        let size = key.len() + v.len();
+        let used = &mut e.used[usize::from(place.held)];
+        let cost = size + 2 * size_of::<Example>();
+        if cost > place.limit - *used {
+            e.skipped |= !place.held;
+            place.take = false;
             return;
         }
-        let size = v.len();
-        if size > examples.limit / HELD_OUT_EVERY {
-            return;
-        }
-        let used = size + key.len() + 2 * size_of::<Example>();
-        if used > examples.limit - examples.bytes {
-            examples.skipped |= !held;
-            self.take = false;
-            return;
-        }
-        examples.bytes += used;
-        let data = &mut examples.data;
-        if data.len() + size + key.len() > data.capacity() {
+        *used += cost;
+        let data = &mut e.data;
+        if data.len() + size > data.capacity() {
             data.reserve_exact(
-                (size + key.len())
-                    .max(crate::run::SAMPLE_CHUNK)
+                size.max(SAMPLE_CHUNK)
                     .max(data.len())
-                    .min(examples.limit - data.len()),
+                    .min(e.limit - data.len()),
             );
         }
         let start = data.len() as u32;
         data.extend_from_slice(key);
         let mid = data.len() as u32;
         data.extend_from_slice(v);
-        let rows = if held {
-            &mut examples.held
+        let rows = if place.held {
+            e.places.last_mut().unwrap().end += 1;
+            &mut e.held
         } else {
-            &mut examples.train
+            &mut e.train
         };
         rows.push(Example(start, mid, data.len() as u32));
     }
 
-    fn hold_out(&self) -> bool {
-        self.chunks.is_multiple_of(HELD_OUT_EVERY)
-    }
-
-    pub(super) fn bytes(&self) -> usize {
-        self.bytes
+    pub(super) fn collect(&mut self, builder: &mut crate::run::RunBuilder, limit: usize) {
+        for (block, raw) in builder.samples() {
+            self.chunks(&block, raw, 1, limit);
+        }
     }
 
     pub(super) fn chunks(&mut self, block: &[u8], raw: usize, slices: usize, limit: usize) {
         let chunks = slices.min((block.len() / SAMPLE_CHUNK).max(1));
+        let take = block.len().min(SAMPLE_CHUNK);
         for i in 0..chunks {
-            let take = block.len().min(SAMPLE_CHUNK).min(limit - self.bytes);
-            if take == 0 {
+            if take > limit - self.bytes {
+                self.bytes = limit;
                 break;
             }
+            self.chunks += usize::from(i != 0);
             let start = if chunks == 1 {
-                self.chunks.saturating_mul(SAMPLE_CHUNK) % (block.len() - take + 1)
+                (self.chunks - 1).saturating_mul(SAMPLE_CHUNK) % (block.len() - take + 1)
             } else {
                 i * (block.len() - take) / (chunks - 1)
             };
             self.expanded += raw.saturating_sub(block.len()) * take / block.len();
-            self.push(&block[start..start + take]);
-        }
-    }
-
-    fn push(&mut self, chunk: &[u8]) {
-        if chunk.is_empty() {
-            return;
-        }
-        self.bytes += chunk.len();
-        let held = self.hold_out();
-        self.chunks += 1;
-        if self.packed.is_some() {
-            return;
-        }
-        if held {
-            self.held.push(chunk.into());
-        } else {
-            self.train.push(chunk.into());
+            self.bytes += take;
+            let held = (self.chunks - 1).is_multiple_of(HELD_OUT_EVERY);
+            self.examples.sliced |= !held && take < block.len();
+            let rows = if held {
+                &mut self.held
+            } else {
+                &mut self.train
+            };
+            rows.push(block[start..start + take].into());
         }
     }
 
@@ -265,22 +300,13 @@ fn sample_len(held: u64) -> usize {
 /// For a replacement allow for error on both dictionary estimates.
 fn adoption_limit(plain: f64, current: Option<f64>) -> f64 {
     let limit = plain * (1.0 - ADOPTION_GAIN);
-    current.map_or(limit, |cost| {
-        limit.min(replacement_limit(cost, ADOPTION_GAIN))
-    })
+    current.map_or(limit, |cost| limit.min(replacement_limit(cost)))
 }
 
 // Either estimate can err. Even a cheaper trial must still win if the
 // incumbent costs less than expected and the replacement costs more.
-fn replacement_limit(current: f64, margin: f64) -> f64 {
-    current * (1.0 - margin) / (1.0 + margin)
-}
-
-fn word_gain(old: Option<&Words>, new: Option<&Words>) -> f64 {
-    match (old, new) {
-        (Some(old), Some(new)) if new.bytes.starts_with(&old.bytes) => ADOPTION_GAIN,
-        _ => REWRITE_GAIN,
-    }
+fn replacement_limit(current: f64) -> f64 {
+    current * (1.0 - ADOPTION_GAIN) / (1.0 + ADOPTION_GAIN)
 }
 
 /// Give a keyspace its first trial. If it wins, keep priority until
@@ -477,18 +503,16 @@ impl Core {
         // should not displace most of a packed column sample.
         let packed = u128::from(holding.input() - holding.waiting) * limit as u128
             / u128::from(holding.input().max(1));
-        let collect = |picture: &catalog::Picture, sample: &mut Sample| {
-            picture
-                .sample(
-                    packed as usize,
-                    limit,
-                    self.target_block_compressed,
-                    self.encoding,
-                    sample,
-                )
-                .map_err(CompactionError::Read)
-        };
-        collect(&picture, &mut sample)?;
+        picture
+            .sample(
+                packed as usize,
+                limit,
+                self.target_block_compressed,
+                self.encoding,
+                &mut sample,
+            )
+            .map_err(CompactionError::Read)?;
+        drop(picture);
         let Sample {
             train,
             held,
@@ -515,22 +539,18 @@ impl Core {
                 .max(incumbent.as_ref().map_or(0, |d| d.bytes.len()))
                 .min(ceiling)
         };
-        // Measure sharing on the groups just built, even if the files
-        // they came from used words or had yet to be packed.
+        // Price the dictionary by the input represented by these blocks.
         let ordinary = bytes as f64 / (bytes + expanded) as f64;
         let compared = compare && !examples.held.is_empty() && !examples.train.is_empty();
         let base = incumbent.as_ref().and_then(|d| d.words.as_deref());
         let mut candidate = examples.candidate(base, target);
-        // Only a second walk needs the files. Keep it after ordinary
-        // training so the two sets of training bytes share one budget.
-        let revisit = (candidate.is_some() && examples.skipped).then_some(picture);
         if superseded() {
             return Ok(false);
         }
+        let (train, sizes) = Sample::training(train);
         let active = if compare || !words {
             #[cfg(test)]
             self.hooks.before_ordinary_training.run(());
-            let (train, sizes) = Sample::training(train);
             let raw: usize = held.iter().map(|b| b.len()).sum();
             let part = (raw as f64 / ordinary / holding.input() as f64).min(1.0);
             // The held-out chunks bear their part of what the dictionary takes up,
@@ -546,18 +566,9 @@ impl Core {
             if superseded() {
                 return Ok(false);
             }
-            // Prepared tables count against memory, but only the serialized
-            // dictionary contributes to the stored bytes of a rewrite.
-            let stored = |cost: f64, d: &SharedDictionary| {
-                cost - (d.memory() - d.stored_len()) as f64 * part
-            };
-            let before = old.zip(current).map_or(none, |(d, price)| stored(price, d));
-            let pays = |after: f64| !refresh || after < replacement_limit(before, DICTIONARY_GAIN);
-            let mut best = adoption_limit(none, current);
+            let mut best = adoption_limit(none, current.or(refresh.then_some(none)));
             let mut choice = old
-                .filter(|_| {
-                    current.is_some_and(|old| none >= old * (1.0 - ADOPTION_GAIN) || !pays(none))
-                })
+                .filter(|_| current.is_some_and(|cost| none >= replacement_limit(cost)))
                 .cloned();
             let small = (holding.settled && compact < target).then_some(compact);
             // A short vocabulary may fit at the floor even when the
@@ -572,30 +583,26 @@ impl Core {
                     continue;
                 };
                 let price = cost(Some(&dict));
-                if price < best && pays(stored(price, &dict)) {
+                if price < best {
                     choice = Some(dict);
                     best = price;
                 }
             }
             choice
         } else {
-            drop(train);
             incumbent.clone()
         };
         drop(held);
         if superseded() {
             return Ok(false);
         }
-        if let Some(picture) = revisit {
-            // Large or already packed blocks can yield many more records
-            // than fit as whole examples. Keep the same held-out chunks.
-            let mut second = Sample {
-                packed: candidate.take(),
-                ..Sample::default()
-            };
-            collect(&picture, &mut second)?;
-            candidate = second.packed;
+        if examples.skipped
+            && !examples.sliced
+            && let Some(packed) = candidate.as_mut()
+        {
+            packed.fill(&train, &sizes)?;
         }
+        drop((train, sizes));
         let candidate = candidate.and_then(|train| examples.fit(self, target, train));
         let active = examples.choose(
             self,
@@ -660,9 +667,9 @@ impl Examples {
         if let Some(dict) = keep {
             let size = self.trial(core, total, Some(dict));
             let keep_words = if rewrite {
-                best >= replacement_limit(size, REWRITE_GAIN)
+                best >= replacement_limit(size)
             } else {
-                size <= best * (1.0 - REWRITE_GAIN)
+                size <= best * (1.0 - ADOPTION_GAIN)
             };
             if keep_words {
                 best = size;
@@ -670,11 +677,10 @@ impl Examples {
             }
         }
         if let Some(dict) = candidate {
-            let words = choice.as_ref().and_then(|d| d.words.as_deref());
-            let limit = if rewrite {
-                replacement_limit(best, REWRITE_GAIN)
+            let limit = if rewrite || choice.is_some() {
+                replacement_limit(best)
             } else {
-                best * (1.0 - word_gain(words, dict.words.as_deref()))
+                best * (1.0 - ADOPTION_GAIN)
             };
             let size = self.trial(core, total, Some(&dict));
             if size <= limit {
@@ -691,11 +697,18 @@ impl Examples {
             crate::run::RunBuilder::in_pool(core.encoding, core.target_block_compressed, &pool);
         builder.set_dictionary(dict);
         builder.limit_filter_build_bytes(0);
-        for r in &self.held {
-            let (k, v) = r.row(&self.data);
-            builder
-                .add(k, Value::Bytes(v))
-                .expect("bounded sorted sample");
+        let mut last = None;
+        for place in &self.places {
+            for r in &self.held[place.clone()] {
+                let (k, v) = r.row(&self.data);
+                if last.is_none_or(|key| key < k) {
+                    builder
+                        .add(k, Value::Bytes(v))
+                        .expect("bounded sorted sample");
+                    last = Some(k);
+                }
+            }
+            builder.end_place();
         }
         let run = builder.finish();
         let share = run.logical_len() as f64 / total.max(1) as f64;
@@ -707,8 +720,9 @@ impl Examples {
             return None;
         }
         let data = &self.data;
-        self.held.sort_unstable_by_key(|r| r.row(data).0);
-        self.held.dedup_by_key(|r| r.row(data).0);
+        self.places.retain(|p| !p.is_empty());
+        self.places
+            .sort_unstable_by_key(|place| self.held[place.start].row(data).0);
         let rows = || self.train.iter().map(|r| r.row(&self.data));
         let mut budget = crate::run::SAMPLE_CHUNK;
         let pilot = Words::learn(rows().take_while(|(k, v)| {

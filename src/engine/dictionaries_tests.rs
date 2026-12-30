@@ -706,10 +706,7 @@ fn packed_training_counts_encoded_values_and_skips_held_blocks() {
     let words = Words::learn(std::iter::once((&b""[..], value.as_slice()))).unwrap();
     let packed = Packer::default().pack(&words, b"", &value).to_vec();
     let limit = crate::run::SAMPLE_CHUNK;
-    let mut sample = Sample {
-        packed: Some(PackedTraining::new(words, limit, MIN_DICTIONARY)),
-        ..Sample::default()
-    };
+    let mut sample = Sample::default();
     let mut block = crate::block::BlockBuilder::new();
     for i in 0..100u32 {
         let v = if (i as usize).is_multiple_of(HELD_OUT_EVERY) {
@@ -719,16 +716,18 @@ fn packed_training_counts_encoded_values_and_skips_held_blocks() {
         };
         block.append(&i.to_be_bytes(), Value::Bytes(v)).unwrap();
         block.seal();
-        sample.observe(true, &i.to_be_bytes(), v);
-        sample.push(block.sealed());
+        sample.start();
+        sample.chunks(block.sealed(), 0, 1, MAX_SAMPLE);
         block.clear_sealed();
     }
-    let mut train = sample.packed.unwrap();
+    let mut train = PackedTraining::new(words, limit, MIN_DICTIONARY);
+    let (bytes, sizes) = Sample::training(sample.train);
+    train.fill(&bytes, &sizes).unwrap();
     let n = 100 - 100 / HELD_OUT_EVERY;
     assert_eq!(train.data, packed.repeat(n));
     assert_eq!(train.sizes, vec![packed.len(); n]);
     assert!(train.raw > limit as u64);
-    assert!(sample.train.is_empty() && sample.held.is_empty());
+    assert_eq!(sample.held.len(), 100 / HELD_OUT_EVERY);
     while train.push(b"", &value) {}
     assert!(train.data.capacity() + train.sizes.capacity() * size_of::<usize>() <= limit);
 }
@@ -739,12 +738,13 @@ fn both_parts_of_the_training_buffer_span_the_key_ranges() {
     let mut expected = Vec::new();
     for i in 0..200u8 {
         let chunk = vec![i; usize::from(i) + 1];
-        sample.push(&chunk);
+        sample.start();
+        sample.chunks(&chunk, 0, 1, MAX_SAMPLE);
         if !usize::from(i).is_multiple_of(HELD_OUT_EVERY) {
             expected.push(i);
         }
     }
-    assert_eq!(sample.bytes(), 200 * 201 / 2);
+    assert_eq!(sample.bytes, 200 * 201 / 2);
     for (i, held) in sample.held.iter().enumerate() {
         assert_eq!(held[0] as usize, i * HELD_OUT_EVERY);
     }
@@ -841,12 +841,9 @@ fn a_checkpoint_during_retraining_includes_concurrent_writes() {
 #[test]
 fn a_stripe_rewrite_must_cover_error_in_both_estimates() {
     let current = 100.0;
-    let limit = replacement_limit(current, REWRITE_GAIN);
-    assert!(limit < current * (1.0 - REWRITE_GAIN));
-    assert!(limit > current * (1.0 - 2.0 * REWRITE_GAIN));
-    let same_blocks = replacement_limit(current, DICTIONARY_GAIN);
-    assert!(limit < same_blocks);
-    assert!(same_blocks < replacement_limit(current, ADOPTION_GAIN));
+    let limit = replacement_limit(current);
+    assert!(limit < current * (1.0 - ADOPTION_GAIN));
+    assert!(limit > current * (1.0 - 2.0 * ADOPTION_GAIN));
 }
 
 #[test]
@@ -931,6 +928,7 @@ fn a_retired_word_list_sets_no_replacement_margin() {
             rows.train.push(row);
         }
     }
+    rows.places.push(0..rows.held.len());
     // One unrelated spelling fills the list. Any new list must start over.
     let gap = vec![b'x'; MAX_DICTIONARY - 4];
     let full = Words::learn(std::iter::repeat_n((&[][..], gap.as_slice()), 2)).unwrap();
@@ -941,18 +939,15 @@ fn a_retired_word_list_sets_no_replacement_margin() {
     let words = new.words.as_deref();
     let extra = std::iter::repeat_n((&[][..], b"extra".as_slice()), 2);
     let grown = Words::grow(words, extra).unwrap();
-    assert_eq!(word_gain(words, words), ADOPTION_GAIN);
-    assert_eq!(word_gain(words, Some(&grown)), ADOPTION_GAIN);
-    assert_eq!(word_gain(Some(&grown), words), REWRITE_GAIN);
-    assert_eq!(word_gain(words, Some(&full)), REWRITE_GAIN);
-    assert_eq!(word_gain(None, words), REWRITE_GAIN);
+    assert!(grown.bytes.starts_with(&words.unwrap().bytes));
+    assert!(!words.unwrap().bytes.starts_with(&full.bytes));
     let old = SharedDictionary::new(1, new.bytes.to_vec(), core.chunks.ledger().clone())
         .unwrap()
         .with_words(full);
     let total = rows.data.len() as u64;
     let plain = rows.trial(core, total, None);
     assert!(rows.trial(core, total, Some(&old)) > plain);
-    assert!(rows.trial(core, total, Some(&new)) <= plain * (1.0 - REWRITE_GAIN));
+    assert!(rows.trial(core, total, Some(&new)) <= plain * (1.0 - ADOPTION_GAIN));
     let chosen = rows.choose(core, total, Some(new), None, Some(&old), false);
     assert!(chosen.is_some_and(|d| d.words.is_some() && d.id != old.id));
 }
@@ -1172,4 +1167,55 @@ fn a_short_vocabulary_pays_for_a_minimum_dictionary() {
     finish_training(&engine);
     let d = context_of(&engine, &space).active().unwrap();
     assert!(d.bytes.len() <= MIN_DICTIONARY, "{d:?}");
+}
+
+#[test]
+fn distant_column_neighbourhoods_keep_their_own_layout() {
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let mut sample = Sample::default();
+    sample.examples.limit = MAX_SAMPLE;
+    // Adjacent places have different long literals. Both layouts can
+    // recover the numbers from the key.
+    for group in 0..160u32 {
+        let mut rng = crate::test_support::Rng(u64::from(group % 7) + 319);
+        let label: String = (0..480)
+            .map(|_| char::from(b'a' + (rng.next() % 26) as u8))
+            .collect();
+        let mut place = sample.start();
+        for i in 0..64 {
+            let id = (group * 64 + i).wrapping_mul(2654435761);
+            let key = format!("{group:03}/{i:03}/{id}");
+            let text = if group % 7 == 0 {
+                format!("title={label};id={id};next={id};other={id};")
+            } else {
+                format!("name={label};other={id};next={id};id={id};")
+            };
+            sample.observe(&mut place, key.as_bytes(), text.as_bytes());
+        }
+    }
+    let mut rows = sample.examples;
+    rows.sample = rows.data.len();
+    let candidate = rows.candidate(None, MIN_DICTIONARY).unwrap();
+    let words = rows.fit(&engine.core, MIN_DICTIONARY, candidate).unwrap();
+    let total = rows.sample as u64 * SAMPLED_SHARE;
+    let choice = rows.choose(&engine.core, total, Some(words), None, None, false);
+    assert!(choice.is_none());
+}
+
+#[test]
+fn a_small_sorted_store_keeps_plain_blocks() {
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let space = engine.ks();
+    let mut batch = WriteBatch::new();
+    let mut rng = crate::test_support::Rng(11);
+    for i in 0..32_768u32 {
+        let mut row = format!("row={i};field={};", "abc".repeat(160)).into_bytes();
+        row.extend((0..36).map(|_| rng.next() as u8));
+        batch.put(&space, &i.to_be_bytes(), &row);
+    }
+    engine.ingest_sorted(&batch).unwrap();
+    finish_training(&engine);
+    assert!(engine.engine_stats().run_bytes >= MIN_STORED);
+    assert!(due_of(&engine, &space).is_some());
+    assert!(context_of(&engine, &space).active().is_none());
 }

@@ -16,7 +16,7 @@ impl<'a> RunView<'a> {
     /// The `(records, payload_bytes)` of `block` if every record has
     /// a value, or `None`. Views of borrowed bytes report
     /// `None` for every block.
-    pub(in crate::run) fn settled_block(self, block: usize) -> Option<(usize, usize)> {
+    pub(crate) fn settled_block(self, block: usize) -> Option<(usize, usize)> {
         self.settled.and_then(|counts| counts.block(block))
     }
 

@@ -2,11 +2,11 @@
 //! a sample of neighbouring rows from packed runs and waiting files.
 
 use super::{Data, Form, Id, Packed, Picture};
-use crate::block::{BlockBuilder, BlockPosition, BlockView, Value};
+use crate::block::{BlockPosition, BlockView, Value};
 use crate::engine::dictionaries::Sample;
 use crate::run::CorruptRun;
+use crate::run::Run;
 use crate::run::waiting::{self, Stream};
-use crate::run::{Run, SAMPLE_CHUNK};
 use std::sync::Arc;
 
 /// What a picture holds, each file counted once.
@@ -124,8 +124,8 @@ impl Picture {
             .collect()
     }
 
-    /// Sample disjoint neighbourhoods. Space the starts by the bytes the
-    /// new blocks contributed, independent of the old cuts between rows.
+    /// Start at physical block boundaries or waiting keys. Reserve the
+    /// entire neighbourhood of a trial, even when it spans several blocks.
     pub(in crate::engine) fn sample(
         &self,
         packed: usize,
@@ -138,7 +138,8 @@ impl Picture {
         let count: usize = runs.iter().map(|r| r.block_count()).sum();
         let weight = runs.iter().map(Run::sample_weight).sum::<u64>().max(1);
         let slices = (packed as u64).div_ceil(weight) as usize;
-        let mut group = Group::new(target, encoding);
+        let neighbourhood = crate::run::raw_block_cap(target).max(crate::run::SAMPLE_CHUNK);
+        let mut builder = crate::run::RunBuilder::sampler(encoding, target);
         let mut workspace = crate::run::ReadWorkspace::new();
         let mut value = Vec::new();
         let mut base = 0;
@@ -146,25 +147,24 @@ impl Picture {
         for run in runs.iter().rev() {
             let end = base + run.block_count();
             let words = run.dictionary().and_then(|d| d.words.as_deref());
-            while at < end && sample.bytes() < packed {
+            while at < end && sample.bytes < packed {
+                let mut place = sample.start();
+                let first = at - base;
                 'blocks: while at < end {
-                    let block = run.sample_block(at - base, &mut workspace)?;
+                    let index = at - base;
+                    let block = run.sample_block(index, &mut workspace)?;
                     at += 1;
-                    // A large singleton already occupies the decoded scratch.
-                    // Slice it in place rather than copying it into a builder.
-                    if block.len() > crate::run::MAX_RAW_BLOCK_CAP {
-                        if words.is_none() && group.block.is_empty() {
-                            sample.chunks(block, block.len(), slices, packed);
-                        }
+                    if words.is_none() && index == first {
+                        let raw = run.view().settled_block(index).map_or(0, |(_, n)| n);
+                        sample.chunks(block, raw, slices, packed);
+                    }
+                    if block.len() > crate::run::MAX_RAW_BLOCK_CAP || words.is_none() && !place.take
+                    {
                         break;
                     }
-                    let error = |e: crate::block::CorruptBlock| CorruptRun {
-                        offset: 0,
-                        kind: crate::run::RunCorruption::Block(e.kind),
-                    };
-                    let view = BlockView::open(block).map_err(error)?;
+                    let view = BlockView::open(block).map_err(Sample::error)?;
                     let mut pos = BlockPosition::new();
-                    while let Some(row) = pos.next_record(view).map_err(error)? {
+                    while let Some(row) = pos.next_record(view).map_err(Sample::error)? {
                         let Value::Bytes(mut v) = row.value else {
                             continue;
                         };
@@ -174,14 +174,23 @@ impl Picture {
                             }
                             words.unpack(row.key, v, &mut value);
                             v = &value;
+                            place.pack(&mut builder, row.key, v);
                         }
-                        if !group.add(row.key, v, sample) {
+                        sample.observe(&mut place, row.key, v);
+                        if words.is_some() && !place.more(neighbourhood)
+                            || words.is_none() && !place.take
+                        {
                             break 'blocks;
                         }
                     }
+                    if words.is_none() && (!place.held || place.read >= neighbourhood) {
+                        break;
+                    }
                 }
-                group.finish(sample, packed, slices);
-                at = at.max((sample.bytes() as u128 * count as u128 / packed as u128) as usize);
+                if words.is_some() {
+                    sample.collect(&mut builder, packed);
+                }
+                at = at.max((sample.bytes as u128 * count as u128 / packed as u128) as usize);
             }
             base = end;
         }
@@ -191,10 +200,10 @@ impl Picture {
         let files = self.waiting_files();
         let mut weight = files.iter().map(|(f, ..)| f.weight).sum::<u64>();
         for (file, start, end) in files {
-            if sample.bytes() >= limit {
+            if sample.bytes >= limit {
                 break;
             }
-            let begin = sample.bytes();
+            let begin = sample.bytes;
             let budget = ((limit - begin) as u128 * u128::from(file.weight))
                 .div_ceil(u128::from(weight.max(1))) as usize;
             weight -= file.weight;
@@ -204,21 +213,22 @@ impl Picture {
             };
             let mut more = true;
             let mut row = 0;
-            while more && sample.bytes() - begin < budget {
-                let mut full = false;
-                while more && !full {
+            while more && sample.bytes - begin < budget {
+                let mut place = sample.start();
+                while more && place.more(neighbourhood) {
                     let (key, deleted) = pos.head();
                     if !deleted
                         && pos.weight() <= MAX_ROW as u64
                         && let Value::Bytes(v) = values.load(&pos)?
                     {
-                        full = !group.add(key, v, sample);
+                        place.pack(&mut builder, key, v);
+                        sample.observe(&mut place, key, v);
                     }
                     row += 1;
                     more = pos.advance()?;
                 }
-                group.finish(sample, limit, 1);
-                let next = (sample.bytes() - begin) as u128 * end as u128 / budget as u128;
+                sample.collect(&mut builder, limit);
+                let next = (sample.bytes - begin) as u128 * end as u128 / budget as u128;
                 while more && (row as u128) < next {
                     row += 1;
                     more = pos.advance()?;
@@ -232,70 +242,3 @@ impl Picture {
 
 // Leave room for a decoded page, the expanded value and the open block.
 const MAX_ROW: usize = 1 << 20;
-
-struct Group {
-    block: BlockBuilder,
-    program: Vec<u8>,
-    columns: bool,
-    target: usize,
-    encoding: crate::run::Encoding,
-    cut: usize,
-}
-
-impl Group {
-    fn new(target: usize, encoding: crate::run::Encoding) -> Self {
-        Self {
-            block: BlockBuilder::new(),
-            program: Vec::new(),
-            columns: false,
-            target,
-            encoding,
-            cut: SAMPLE_CHUNK,
-        }
-    }
-
-    fn add(&mut self, k: &[u8], v: &[u8], sample: &mut Sample) -> bool {
-        let value = Value::Bytes(v);
-        if self.block.len() == 1 {
-            self.columns = self.block.try_columns(value, false);
-        }
-        if self.columns
-            && (!BlockBuilder::column_row(k, value)
-                || self.block.project(k, value).after > crate::run::MAX_RAW_BLOCK_CAP)
-            || self.block.append(k, value).is_err()
-        {
-            return false;
-        }
-        sample.observe(self.block.len() == 1, k, v);
-        if self.columns {
-            self.block.len() < BlockBuilder::COLUMN_ROWS
-        } else {
-            self.block.encoded_len() < self.cut
-        }
-    }
-
-    fn finish(&mut self, sample: &mut Sample, limit: usize, slices: usize) {
-        if self.block.is_empty() {
-            return;
-        }
-        let block = &mut self.block;
-        let raw = block.encoded_len();
-        if !self.columns
-            || !block.seal_columns(
-                &mut self.program,
-                crate::run::raw_block_cap(self.target),
-                true,
-            )
-        {
-            block.seal_packed(true);
-        }
-        self.columns = false;
-        let bytes = block.sealed();
-        if sample.bytes() == 0 {
-            let stored = crate::run::dictionary_size(&[bytes], None, self.encoding) + 8;
-            self.cut = (self.target.saturating_mul(raw) / stored).clamp(self.target, SAMPLE_CHUNK);
-        }
-        sample.chunks(bytes, raw, slices, limit);
-        block.clear_sealed();
-    }
-}
