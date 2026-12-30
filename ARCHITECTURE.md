@@ -500,6 +500,13 @@ running work. A lone worker can trim its cache and drain frozen tables
 before parking rewrites. A large record or uneven interval can overshoot
 the estimate.
 
+A fold publishes one interval at a time. An input file that straddles a
+cut stays charged until the fold clears its last keys and readers let go.
+Under a limit the planner also caps a gather's interval target at
+`ceil(max(input, piece target) / 32)`. This lets a later fold release
+files across its input stripes while it still has room for more output.
+The count scales down for small gathers.
+
 Dictionary training normally leaves other workers their slots and writers
 `min(L / 8, 64 MiB)`. If a minimum trial fits alone but cannot also leave
 that margin, current reservations and one more slot, the first

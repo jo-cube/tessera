@@ -1917,3 +1917,48 @@ fn a_broken_pool_refuses_ingest_before_numbering_or_publication() {
     assert_eq!(e.core.current_seq(), 0);
     assert_eq!(ks.get(b"k").unwrap(), None);
 }
+
+/// Fill the writer ceiling with interleaved, uncompressed stripes and a
+/// fixed charge standing in for the rest of the live data. Keep writers
+/// active so the only reason to fold these stripes is memory pressure.
+fn full_stripes(distinct: u8) -> (Engine, crate::ledger::Charge) {
+    let e = limited_engine(32 << 20);
+    let ks = e.ks();
+    let pool = &e.core.waves;
+    pool.freeze_time();
+    for wave in 0..8u8 {
+        for key in (0..128u8).rev() {
+            ks.put(&[key, wave % distinct], &[wave; 8192]).unwrap();
+        }
+        e.flush().unwrap();
+        pool.lock().planner.seal_wave();
+        pool.work.notify_one();
+        crate::test_support::wait_until(|| pool.lock().is_idle());
+    }
+    assert_eq!(e.engine_stats().max_stripes, 8);
+    let ledger = e.core.chunks.ledger();
+    let (ceiling, _) = ledger.writer_limits();
+    let live = ledger.charge(Account::Runs, ceiling - ledger.used());
+    (e, live)
+}
+
+#[test]
+fn a_rewrite_at_the_ceiling_waits_for_hidden_versions_to_leave() {
+    let (e, _live) = full_stripes(6);
+    let ks = e.ks();
+    let value = vec![9; 256 << 10];
+    ks.put(&[0, 0], &value).unwrap();
+    assert_eq!(ks.get(&[0, 0]).unwrap(), Some(value));
+    assert_eq!(ks.get(&[127, 1]).unwrap(), Some(vec![7; 8192]));
+}
+
+#[test]
+fn a_full_store_of_live_stripes_refuses_a_put_but_accepts_a_delete() {
+    let (e, _live) = full_stripes(8);
+    let ks = e.ks();
+    let err = ks.put(b"more", &vec![9; 256 << 10]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::MemoryLimit);
+    assert_eq!(ks.get(b"more").unwrap(), None);
+    ks.delete(&[0, 0]).unwrap();
+    assert_eq!(ks.get(&[0, 0]).unwrap(), None);
+}

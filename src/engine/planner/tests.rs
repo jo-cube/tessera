@@ -1333,21 +1333,28 @@ fn pressure_can_refresh_a_stale_bottom_but_must_pay_to_fold_live_stripes() {
 
 #[test]
 fn bounded_waves_seal_and_split_even_below_one_table() {
-    let mut p = Planner::new(Limits {
-        reservation: 400,
-        piece: 200,
-        ..Limits::new(1600, 2)
-    });
-    p.add_space(0, &[]);
-    p.set_writers(0, Writers::Pressing);
-    flush_cost(&mut p, 800, false, 400);
-    for i in 0..4 {
-        let piece = p.claim().unwrap();
-        assert_eq!((piece.kind, piece.index, piece.of), (Kind::Gather, i, 4));
-        assert_eq!(p.waiting_cost, 400);
-        assert!(p.finish(piece, 200, 0));
-        assert_eq!(p.idle(), i == 3);
+    // The ordinary piece cap, the gathered file target and a stripe
+    // smaller than a piece each determine the count in turn.
+    for (cap, count) in [(20, 40), (200, 32), (6400, 4)] {
+        let mut p = Planner::new(Limits {
+            reservation: 400,
+            piece: cap,
+            ..Limits::new(1600, 2)
+        });
+        p.add_space(0, &[]);
+        p.set_writers(0, Writers::Pressing);
+        flush_cost(&mut p, 800, false, 400);
+        for i in 0..count {
+            let piece = p.claim().unwrap();
+            assert_eq!(
+                (piece.kind, piece.index, piece.of),
+                (Kind::Gather, i, count)
+            );
+            assert_eq!(p.waiting_cost, 400);
+            assert!(p.finish(piece, 800 / u64::from(count), 0));
+            assert_eq!(p.idle(), i + 1 == count);
+        }
+        assert_eq!(p.waiting_cost, 0);
+        assert!(p.idle());
     }
-    assert_eq!(p.waiting_cost, 0);
-    assert!(p.idle());
 }
