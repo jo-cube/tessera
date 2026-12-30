@@ -317,6 +317,9 @@ A keyspace's quiet deadline can seal waiting work. A separate
 [active-table watch](src/engine/waves/tail.rs) checks for five seconds
 of silence or low growth once active charges reach one eighth of
 `memtable_size`. It rechecks under writer stripes before freezing.
+When this watch is active, the quiet deadline allows one check and
+one tail period for the remaining rows to join the last gather.
+Further writes in other keyspaces cannot extend that deadline again.
 Neither mechanism makes writes durable.
 
 ### Dictionary training

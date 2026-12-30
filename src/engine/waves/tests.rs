@@ -7,7 +7,7 @@ impl Pool {
     }
 
     pub(in crate::engine) fn quiet_now(&self) {
-        self.lock().quiet(None, None);
+        self.lock().quiet(None, false);
         self.work.notify_one();
     }
 
@@ -1080,9 +1080,9 @@ fn check_quiet_fold(memory_limit: Option<usize>) {
     {
         let mut state = pool.state.lock().unwrap();
         assert_eq!(state.tidies.len(), 1);
-        state.quiet(Some(at - Duration::from_nanos(1)), None);
+        state.quiet(Some(at - Duration::from_nanos(1)), false);
         assert!(state.planner.idle());
-        state.quiet(Some(at), None);
+        state.quiet(Some(at), false);
         assert!(!state.planner.idle());
         assert!(state.tidies.is_empty());
     }
@@ -1100,18 +1100,18 @@ fn check_quiet_fold(memory_limit: Option<usize>) {
         let shared = e.core.read_shared();
         let mut state = pool.state.lock().unwrap();
         let start = Instant::now();
-        let seq = e.core.current_seq();
         let live = &shared.keyspaces[&id];
         state.writing(&e.core, id, live, start, Writers::Light);
-        state.quiet(Some(start + SILENCE), Some(seq + 1));
-        assert_eq!(state.earliest_deadline(), Some(start + 2 * SILENCE));
-        state.quiet(Some(start + 2 * SILENCE), Some(seq + 1));
+        state.quiet(Some(start + SILENCE), true);
+        let deadline = start + 2 * SILENCE + TAIL_PERIOD;
+        assert_eq!(state.earliest_deadline(), Some(deadline));
+        state.quiet(Some(deadline), true);
         assert!(state.deadlines.is_empty());
         state.writing(&e.core, id, live, start, Writers::Light);
-        state.quiet(Some(start + TAIL_PERIOD), Some(seq + 2));
+        state.quiet(Some(start + SILENCE), false);
         assert!(state.deadlines.is_empty());
         state.writing(&e.core, id, live, start, Writers::Light);
-        state.quiet(None, None);
+        state.quiet(None, false);
         assert!(state.deadlines.is_empty());
     }
     e.close().unwrap();

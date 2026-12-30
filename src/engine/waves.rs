@@ -238,8 +238,7 @@ pub(super) struct Space {
 /// postpone a quiet space only until this watch expires.
 struct Silence {
     at: Instant,
-    until: Instant,
-    through: u64,
+    deferred: bool,
 }
 
 impl Space {
@@ -335,8 +334,7 @@ impl State {
         let space = self.spaces.get_mut(&id).unwrap();
         let previous = space.silence.replace(Silence {
             at: now + SILENCE,
-            until: now + TAIL_PERIOD,
-            through: core.current_seq(),
+            deferred: false,
         });
         if let Some((at, _)) = space.tidy.take() {
             self.tidies.remove(&(at, id));
@@ -348,7 +346,7 @@ impl State {
         self.planner.set_writers(id, writers);
     }
 
-    fn quiet(&mut self, now: Option<Instant>, growing: Option<u64>) {
+    fn quiet(&mut self, now: Option<Instant>, tail_pending: bool) {
         while let Some(&(deadline, id)) = self.deadlines.first() {
             if now.is_some_and(|now| deadline > now) {
                 break;
@@ -356,14 +354,16 @@ impl State {
             self.deadlines.pop_first();
             let space = self.spaces.get_mut(&id).unwrap();
             let mut watch = space.silence.take().unwrap();
-            // A slow stream can fill the next table over several checks.
-            // Require both a substantial active tail and fresh writes.
-            if let (Some(now), Some(through)) = (now, growing)
-                && now < watch.until
-                && through != watch.through
+            // Give the active tail one chance to join the last gather.
+            // The watch may first notice silence on its next check, then
+            // needs a full tail period. Bound the delay even if other
+            // keyspaces keep writing into the same table.
+            if let Some(now) = now
+                && tail_pending
+                && !watch.deferred
             {
-                watch.through = through;
-                watch.at = (now + SILENCE).min(watch.until);
+                watch.deferred = true;
+                watch.at = now + SILENCE + TAIL_PERIOD;
                 self.deadlines.insert((watch.at, id));
                 space.silence = Some(watch);
                 continue;
@@ -814,7 +814,7 @@ impl Pool {
         }
         if !s.failed() {
             s.unpark();
-            s.quiet(None, None);
+            s.quiet(None, false);
             self.work.notify_one();
         }
         while !s.is_idle() && !s.failed() && !s.stop {
@@ -836,7 +836,7 @@ impl Pool {
             return Ok(false);
         }
         let before = s.status.compactions;
-        s.quiet(Some(at), None);
+        s.quiet(Some(at), false);
         drop(s);
         self.settle(core)?;
         Ok(self.lock().status.compactions > before)
@@ -902,8 +902,8 @@ impl Pool {
         #[cfg(test)]
         let now = s.frozen_time.unwrap_or(now);
         if !s.deadlines.is_empty() || !s.tidies.is_empty() {
-            let growing = (!matches!(s.tail, Tail::Off)).then(|| core.current_seq());
-            s.quiet(Some(now), growing);
+            let tail_pending = !matches!(s.tail, Tail::Off);
+            s.quiet(Some(now), tail_pending);
         }
         if let Tail::Armed(watch) = s.tail
             && now >= watch.next_check
