@@ -19,9 +19,9 @@ pub(super) const MAX_PAGE: usize = 32 << 10;
 // With a dictionary the page needs little history of its own. Allow
 // four default packed blocks' worth of bytes to share the frame.
 pub(super) const TARGET: usize = 4 << 10;
-/// At this mean record size even all slots use at most half a page
-/// in payload, leaving room for short rotations to share the cache.
-pub(crate) const HALF_PAGE_RECORD: u64 = (TARGET / (2 * SLOTS)) as u64;
+/// The planner budgets full cache slots. At this mean record size even
+/// all slots together use at most half that allowance in payload.
+pub(crate) const HALF_PAGE_RECORD: u64 = (MAX_PAGE / (2 * SLOTS)) as u64;
 const SHORT_PAGE: usize = 1 << 10;
 const MAX_PAGES: usize = 1 << (16 - SLOT_BITS);
 const SCAN_PAGES: usize = (2 << 20) / MAX_PAGE;
