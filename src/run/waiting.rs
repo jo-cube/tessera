@@ -582,14 +582,16 @@ impl<'a> Position<'a> {
             return Ok(None);
         };
         if cursor.row > end {
-            cursor.key.return_spare(spare);
+            *spare = cursor.key.into_spare();
             return Ok(None);
         }
         cursor.end = end;
         Ok(Some(Self(file, cursor)))
     }
-    pub(crate) fn take_key(&mut self) -> Vec<u8> {
-        self.1.key.take_vec()
+    /// A word can borrow digits from the key until the value is decoded.
+    /// Return just the allocation, without copying inline keys into it.
+    pub(crate) fn into_spare(self) -> Vec<u8> {
+        self.1.key.into_spare()
     }
     /// The key, and whether this update deletes it.
     pub(crate) fn head(&self) -> (&[u8], bool) {

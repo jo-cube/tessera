@@ -220,15 +220,15 @@ impl Workspace {
                             if file.filter_matches(&mut hit.hash, key) == Some(false) {
                                 continue;
                             }
-                            if let Some(mut pos) =
+                            if let Some(pos) =
                                 waiting::Position::seek_with(file, key, held.end(), &mut self.key)?
                             {
-                                self.key = pos.take_key();
-                                if self.key == key {
+                                if pos.head().0 == key {
                                     let value = self.waiting.get_or_insert_default().load(&pos)?;
                                     hit.set(value, Source::Catalog, &mut self.values);
                                     self.unresolved -= 1;
                                 }
+                                self.key = pos.into_spare();
                             }
                         }
                     }

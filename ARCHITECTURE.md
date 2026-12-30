@@ -143,8 +143,10 @@ that Zstandard cannot shrink brings the next target down to 4 KiB until
 compression pays again. Fixed-width values can use shorter pages and a
 large value can occupy a page alone.
 With a [word dictionary](#dictionary-training), flush packs the values
-before cutting pages. The keys keep original lengths. Slots 1 through 63
-use a directory of packed ends, leaving slot 0 for a large value alone.
+before cutting pages. Readers keep the key until the value is decoded,
+since a field can reuse its digits. The keys keep original lengths.
+Slots 1 through 63 use a directory of packed ends, leaving slot 0 for
+a large value alone.
 Inline values, empty values and deletes keep their usual representation.
 
 A **merge** combines eight available neighbouring rows at the same merge

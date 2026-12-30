@@ -81,12 +81,14 @@ impl Point {
                     if probe == Some(false) {
                         continue;
                     }
-                    if let Some(mut pos) = Position::seek_with(s, key, file.end(), &mut self.key)? {
-                        self.key = pos.take_key();
-                        if self.key == key {
+                    if let Some(pos) = Position::seek_with(s, key, file.end(), &mut self.key)? {
+                        if pos.head().0 == key {
                             self.waiting.reset();
-                            return Ok(Some(self.waiting.load(&pos)?));
+                            let value = self.waiting.load(&pos);
+                            self.key = pos.into_spare();
+                            return value.map(Some);
                         }
+                        self.key = pos.into_spare();
                     }
                     #[cfg(any(test, feature = "diagnostics"))]
                     {
@@ -192,11 +194,11 @@ impl<'a> Head<'a> {
         {
             return Ok(None);
         }
-        let Some(mut pos) = Position::seek_with(held.keys(), from, held.end(), spare)? else {
+        let Some(pos) = Position::seek_with(held.keys(), from, held.end(), spare)? else {
             return Ok(None);
         };
         if !end.admits(pos.head().0) {
-            *spare = pos.take_key();
+            *spare = pos.into_spare();
             return Ok(None);
         }
         Ok(Some(Self {
@@ -207,29 +209,33 @@ impl<'a> Head<'a> {
         }))
     }
 
-    fn step(&mut self, keys: &mut Vec<Vec<u8>>, end: End<'_>) -> Result<bool, CorruptRun> {
-        if self.pos.advance()? {
-            if end.admits(self.pos.head().0) {
-                return Ok(true);
-            }
-            keys.push(self.pos.take_key());
-            return Ok(false);
+    fn step(
+        heap: &mut BinaryHeap<Self>,
+        keys: &mut Vec<Vec<u8>>,
+        end: End<'_>,
+    ) -> Result<(), CorruptRun> {
+        let mut top = heap.peek_mut().unwrap();
+        let more = top.pos.advance()?;
+        if more && end.admits(top.pos.head().0) {
+            return Ok(());
         }
-        let mut spare = self.pos.take_key();
-        if let Some(next) = Self::seek(
-            &mut spare,
-            self.row,
-            self.age,
-            self.file + 1,
-            (&[], None),
-            end,
-        )? {
-            *self = next;
-            Ok(true)
-        } else {
+        let head = std::collections::binary_heap::PeekMut::pop(top);
+        let mut spare = head.pos.into_spare();
+        if !more
+            && let Some(next) = Self::seek(
+                &mut spare,
+                head.row,
+                head.age,
+                head.file + 1,
+                (&[], None),
+                end,
+            )?
+        {
+            heap.push(next);
+        } else if spare.capacity() != 0 {
             keys.push(spare);
-            Ok(false)
         }
+        Ok(())
     }
 }
 
@@ -333,10 +339,7 @@ impl<'a> Scan<'a> {
         if self.started {
             let key = &self.scratch.previous;
             while self.waiting.peek().is_some_and(|h| h.pos.head().0 == key) {
-                let mut top = self.waiting.peek_mut().unwrap();
-                if !top.step(&mut self.scratch.keys, self.end)? {
-                    std::collections::binary_heap::PeekMut::pop(top);
-                }
+                Head::step(&mut self.waiting, &mut self.scratch.keys, self.end)?;
             }
             while self.packed.current_key().is_some_and(|(k, ..)| k == key) {
                 self.packed.advance()?;
@@ -424,8 +427,11 @@ impl Drop for Scan<'_> {
     fn drop(&mut self) {
         self.packed.recycle(&mut self.scratch.packed);
         let mut heads = std::mem::take(&mut self.waiting).into_vec();
-        for mut head in heads.drain(..) {
-            self.scratch.keys.push(head.pos.take_key());
+        for head in heads.drain(..) {
+            let spare = head.pos.into_spare();
+            if spare.capacity() != 0 {
+                self.scratch.keys.push(spare);
+            }
         }
         self.scratch.heads = heads
             .into_iter()

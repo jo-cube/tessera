@@ -698,6 +698,154 @@ fn collect(mut scan: crate::engine::Scan<'_>) -> Vec<(Vec<u8>, Vec<u8>)> {
     found
 }
 
+fn check_rows(reader: &mut Reader<'_>, ks: &Keyspace, rows: &[(Vec<u8>, Vec<u8>)]) {
+    for (key, value) in rows {
+        assert_eq!(reader.get(ks, key).unwrap(), Some(value.as_slice()));
+    }
+    let keys: Vec<_> = rows.iter().rev().map(|(k, _)| k.as_slice()).collect();
+    let values: Vec<_> = rows.iter().rev().map(|(_, v)| Some(v.as_slice())).collect();
+    assert_eq!(&*reader.multi_get(ks, &keys).unwrap(), values);
+    assert_eq!(collect(reader.range(ks, ..)), rows);
+    for group in rows.chunk_by(|a, b| a.0[0] == b.0[0]) {
+        assert_eq!(collect(reader.prefix(ks, &group[0].0[..1])), group);
+    }
+}
+
+enum RowForm {
+    Words,
+    Columns,
+    Plain,
+    Raw,
+}
+
+fn fresh_rows(engine: &Engine, ks: &Keyspace, form: &RowForm) -> Vec<(Vec<u8>, Vec<u8>)> {
+    use crate::run::{MIN_DICTIONARY, SharedDictionary, words::Words};
+
+    let mut rows = Records::new();
+    let text = if matches!(form, RowForm::Columns) {
+        "ab".repeat(160)
+    } else {
+        "plain text".into()
+    };
+    let mut add = |key: String, id: u32| {
+        let value = format!("title={text}; id={id}; date=2000-02-29; amount=12.34;");
+        rows.insert(key.into_bytes(), value.into_bytes());
+    };
+    // Keep enough neighbours of each shape together for a column block.
+    for i in 1000..1128 {
+        add(i.to_string(), i);
+        add(format!("{}/item", i + 1000), i + 1000);
+        add(format!("item/{}", i + 3000), i + 3000);
+    }
+    add("7".into(), 7);
+    // Cross the inline key boundary in both directions.
+    add(format!("8234567/{}", "a".repeat(16)), 8234567);
+    add(format!("8234568/{}", "a".repeat(17)), 8234568);
+    add(format!("3456789/{}", "x".repeat(512)), 3456789);
+    add(format!("{}/9876543", "y".repeat(512)), 9876543);
+    if matches!(form, RowForm::Words) {
+        let words = Words::learn(rows.iter().map(|(k, v)| (k.as_slice(), v.as_slice()))).unwrap();
+        let mut packer = crate::run::words::Packer::default();
+        for (key, value) in &rows {
+            // Ensure these spellings actually depend on their keys.
+            assert_eq!(words.validate(b"", packer.pack(&words, key, value)), None);
+        }
+        let dict = SharedDictionary::train(
+            &rows.values().flatten().copied().collect::<Vec<_>>(),
+            &rows.values().map(Vec::len).collect::<Vec<_>>(),
+            MIN_DICTIONARY,
+            engine.core.chunks.ledger().clone(),
+        )
+        .unwrap()
+        .with_words(words);
+        let context = engine.core.read_shared().keyspaces[&ks.id()]
+            .dictionaries
+            .clone();
+        context.state.lock().unwrap().active = Some(dict);
+    }
+    rows.insert(b"empty".to_vec(), vec![]);
+    rows.insert(b"tiny".to_vec(), vec![0xff]);
+    rows.insert(b"text".to_vec(), b"no digits here".to_vec());
+    let mut rng = Rng(42);
+    rows.insert(
+        b"noise".to_vec(),
+        (0..65536).map(|_| rng.next() as u8).collect(),
+    );
+    rows.into_iter().collect()
+}
+
+#[test]
+fn fresh_rows_read_back_in_every_encoding() {
+    use RowForm::*;
+    for form in [Words, Columns, Plain, Raw] {
+        let options = Options {
+            background_threads: 1,
+            compression: if matches!(form, Raw) {
+                Compression::Uncompressed
+            } else {
+                Compression::Zstd
+            },
+            ..Options::default()
+        };
+        let engine = Engine::in_memory(options).unwrap();
+        let pool = &engine.core.waves;
+        pool.freeze_time();
+        let ks = engine.ks();
+        let rows = fresh_rows(&engine, &ks, &form);
+        // Descending writes keep the first flush out of the append path.
+        for (k, v) in rows.iter().rev() {
+            ks.put(k, v).unwrap();
+        }
+        let check = |e: &Engine, reader: &mut Reader<'_>, space: &Keyspace| {
+            check_rows(reader, space, &rows);
+            check_rows(&mut e.snapshot().reader(), space, &rows);
+        };
+        let mut reader = engine.reader();
+        assert_eq!(engine.engine_stats().frozen_tables, 0);
+        check(&engine, &mut reader, &ks);
+        let pause = pool.hooks.pause_flushes();
+        assert_eq!(engine.core.freeze_if(|_| true), Some(true));
+        check(&engine, &mut reader, &ks);
+        drop(pause);
+        engine.flush().unwrap();
+        assert_eq!(pool.picture(ks.id()).unwrap().waiting_rows(), 1);
+        check(&engine, &mut reader, &ks);
+        let scratch = Scratch::new("fresh-rows");
+        engine.checkpoint_to(&scratch.0).unwrap();
+        engine.wait_for_compaction().unwrap();
+        let picture = pool.picture(ks.id()).unwrap();
+        assert_eq!(picture.waiting_rows(), 0);
+        let runs = picture.packed_runs();
+        assert!(!runs.is_empty());
+        assert_eq!(
+            runs.iter().any(|r| r.has_columns()),
+            matches!(form, Columns)
+        );
+        assert_eq!(
+            runs.iter()
+                .any(|r| r.dictionary().is_some_and(|d| d.words.is_some())),
+            matches!(form, Words)
+        );
+        check(&engine, &mut reader, &ks);
+        drop(reader);
+        drop(ks);
+        drop(engine);
+
+        // Hold the first gather before it can replace the recovered files.
+        let (core, metadata) = super::checkpoint::recover(&scratch.0, &options)
+            .unwrap()
+            .unwrap();
+        let gather = core.hooks.after_build.stop();
+        let reopened = Engine::start(core, &options, None, metadata).unwrap();
+        let _hold = gather;
+        let space = reopened.ks();
+        let recovered = reopened.core.waves.picture(space.id()).unwrap();
+        assert_eq!(recovered.waiting_rows(), 1);
+        assert!(recovered.packed_runs().is_empty());
+        check(&reopened, &mut reopened.reader(), &space);
+    }
+}
+
 /// Compares gets, a multi-get, and scans of everything, of a prefix and of a
 /// range with `records`. The probes lie on and beside all kinds of keys.
 fn check_reads(

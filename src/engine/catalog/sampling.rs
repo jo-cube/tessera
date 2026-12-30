@@ -246,7 +246,7 @@ impl Picture {
                     sample.waiting_columns(probe.sealed().len(), raw);
                 }
             }
-            key_buf = pos.take_key();
+            key_buf = pos.into_spare();
         }
         let mut remaining_weight = files.iter().map(|(f, _, _)| f.weight).sum::<u64>().max(1);
         let mut ordinal = 0usize;
@@ -295,7 +295,7 @@ impl Picture {
                     more = pos.advance()?;
                 }
             }
-            key_buf = pos.take_key();
+            key_buf = pos.into_spare();
         }
         Ok(())
     }

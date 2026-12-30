@@ -262,6 +262,8 @@ fn a_checkpoint_saves_a_dictionary_that_only_waiting_files_use() {
     .unwrap()
     .with_words(words);
     context.state.lock().unwrap().active = Some(d);
+    // The number in the sample can be supplied by the key itself.
+    space.put(b"100", &sample).unwrap();
     for i in (0..256u32).rev() {
         space
             .put(
@@ -279,10 +281,18 @@ fn a_checkpoint_saves_a_dictionary_that_only_waiting_files_use() {
     assert!(engine.wait_for_compaction().is_err());
     let files = pool.picture(space.id()).unwrap();
     assert_eq!((files.waiting_rows(), files.packed_runs().len()), (1, 0));
+    assert_eq!(
+        &*engine
+            .reader()
+            .multi_get(&space, &[b"100", b"101"])
+            .unwrap(),
+        [Some(sample.as_slice()), None]
+    );
     context.state.lock().unwrap().active = None;
 
     engine.checkpoint_to(&scratch.0).unwrap();
     let reopened = Engine::open(&scratch.0, Options::default()).unwrap();
+    assert_eq!(reopened.ks().get(b"100").unwrap(), Some(sample.clone()));
     for i in 0..256u32 {
         let found = reopened.ks().get(&i.to_be_bytes()).unwrap();
         assert_eq!(
