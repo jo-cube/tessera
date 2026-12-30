@@ -719,7 +719,7 @@ fn packed_training_counts_encoded_values_and_skips_held_blocks() {
         };
         block.append(&i.to_be_bytes(), Value::Bytes(v)).unwrap();
         block.seal();
-        sample.observe(block.sealed(), None, limit).unwrap();
+        sample.observe(true, &i.to_be_bytes(), v);
         sample.push(block.sealed());
         block.clear_sealed();
     }
@@ -729,7 +729,7 @@ fn packed_training_counts_encoded_values_and_skips_held_blocks() {
     assert_eq!(train.sizes, vec![packed.len(); n]);
     assert!(train.raw > limit as u64);
     assert!(sample.train.is_empty() && sample.held.is_empty());
-    while train.push(b"", &value, value.len(), None) {}
+    while train.push(b"", &value) {}
     assert!(train.data.capacity() + train.sizes.capacity() * size_of::<usize>() <= limit);
 }
 
@@ -934,7 +934,7 @@ fn a_retired_word_list_sets_no_replacement_margin() {
     let full = Words::learn(std::iter::repeat_n((&[][..], gap.as_slice()), 2)).unwrap();
     assert_eq!(full.bytes.len(), MAX_DICTIONARY);
     rows.sample = rows.data.len() + rows.train.len() * size_of::<usize>();
-    let sample = rows.candidate(Some(&full), 1.0, MIN_DICTIONARY).unwrap();
+    let sample = rows.candidate(Some(&full), MIN_DICTIONARY).unwrap();
     let new = rows.fit(core, MIN_DICTIONARY, sample).unwrap();
     let words = new.words.as_deref();
     let extra = std::iter::repeat_n((&[][..], b"extra".as_slice()), 2);
@@ -1081,4 +1081,71 @@ fn a_pause_before_overwrites_keeps_the_packed_size_stable() {
         early.abs_diff(late) <= early.min(late) / 20,
         "{early} vs {late}"
     );
+}
+
+#[test]
+fn a_word_stripe_switches_to_smaller_columns() {
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let space = engine.ks();
+    let context = context_of(&engine, &space);
+    // The long labels fit in the word list. Columns can also take
+    // the changing fields directly from the key.
+    let mut rng = crate::test_support::Rng(71);
+    let mut batch = WriteBatch::new();
+    for group in 0..128 {
+        let label: String = (0..480)
+            .map(|_| char::from(b'a' + (rng.next() % 26) as u8))
+            .collect();
+        for i in 0..256u32 {
+            let id = (group * 256 + i).wrapping_mul(2654435761);
+            let key = format!("{group:03}/{i:03}/{id}/item");
+            let value = format!("title={label};id={id};next={id};other={id};");
+            batch.put(&space, key.as_bytes(), value.as_bytes());
+        }
+    }
+    let rows = || {
+        batch.records().map(|(_, k, v)| {
+            let Value::Bytes(v) = v else { unreachable!() };
+            (k, v)
+        })
+    };
+    let words = Words::learn(rows()).unwrap();
+    let dict = SharedDictionary::train(
+        &rows()
+            .take(512)
+            .flat_map(|(_, v)| v.iter().copied())
+            .collect::<Vec<_>>(),
+        &rows().take(512).map(|(_, v)| v.len()).collect::<Vec<_>>(),
+        MIN_DICTIONARY,
+        engine.core.chunks.ledger().clone(),
+    )
+    .unwrap()
+    .with_words(words);
+    context.install_for_test(dict);
+    context
+        .state
+        .lock()
+        .unwrap()
+        .trained
+        .as_mut()
+        .unwrap()
+        .settled = false;
+    let stop = engine.core.hooks.before_dictionary.stop();
+    engine.ingest_sorted(&batch).unwrap();
+    stop.reached();
+    let runs = || engine.core.waves.picture(space.id()).unwrap().packed_runs();
+    assert!(
+        runs()
+            .iter()
+            .all(|run| run.dictionary().unwrap().words.is_some())
+    );
+    let before = engine.engine_stats().run_bytes;
+    stop.release();
+    finish_training(&engine);
+    let after = engine.engine_stats().run_bytes;
+    assert!(
+        runs().iter().any(|run| run.has_columns()),
+        "{before} -> {after}"
+    );
+    assert!(after * 4 < before * 3, "{before} -> {after}");
 }

@@ -350,22 +350,24 @@ at most the available decoded bytes. Packing can shrink the files that
 set the target dictionary size. A replacement may try at least the
 incumbent's size within the sample and dictionary limits.
 
-When trying words the worker samples whole records within the same byte budget,
-including space for their keys and offsets. It takes examples from partial
-blocks and word dictionaries during sampling and from complete ordinary
-blocks before shuffling the chunks. In waiting files it extends held-out
-groups that could share columns up to the column row limit. The run
-comparison then sees neighbours together. Before learning a
-[word table](src/run/words.rs) from the full sample, a pilot must shrink
-a held-out value. When ordinary packed files show column savings, the
-pilot must beat those savings across the held-out values. Both forms
-compress key prefixes, so this screen measures only values.
+The worker starts groups at intervals in waiting files and packed runs.
+It decodes the rows, crossing old block boundaries within a run, and
+builds ordinary blocks from neighbours. It calibrates the cut on the first
+group and extends promising pairs up to the column row limit. It samples
+the resulting layout, including series, shared suffixes and columns.
+Large ordinary singletons can supply several bounded slices in place.
+
+Whole examples for the word trial come from the same groups, with keys
+and offsets counted against a separate bounded allowance. A pilot
+[word table](src/run/words.rs) must shrink a held-out value before
+learning from the full sample. Trial runs decide whether words beat
+the ordinary layout, including any columns that pay for themselves.
 
 The worker releases its picture before ordinary training unless the pilot
 succeeded and whole examples skipped training rows. In that case it walks
 the same sample again after freeing the chunk buffers. It skips the same
-held-out blocks, copies compatible packed values and packs the rest one
-at a time. Packed bytes and their lengths share one sample budget. To
+held-out groups and packs each training value with the proposed list.
+Packed bytes and their lengths share one sample budget. To
 spread that budget over the walk, it skips blocks while ahead on both
 original and packed bytes. The goals are one sample of original text and
 sixteen dictionary lengths of packed text, subject to the shared limit.
