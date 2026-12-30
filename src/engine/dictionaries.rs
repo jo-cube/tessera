@@ -504,7 +504,7 @@ impl Core {
             charge.resize(charge.bytes() + examples.data.capacity());
         }
         // While rows are still moving, train once. On a single stripe
-        // give a compact dictionary and the full sample the same trial.
+        // price smaller dictionaries against the sample ceiling.
         let ceiling = (limit / DICTIONARY_SHARE).clamp(MIN_DICTIONARY, MAX_DICTIONARY);
         let compact =
             (holding.stored / crate::run::DICTIONARY_MULTIPLE).clamp(MIN_DICTIONARY, ceiling);
@@ -560,7 +560,12 @@ impl Core {
                 })
                 .cloned();
             let small = (holding.settled && compact < target).then_some(compact);
-            for capacity in small.into_iter().chain([target]) {
+            // A short vocabulary may fit at the floor even when the
+            // tables for the compact target would cost too much.
+            let floor = small
+                .filter(|&c| c > MIN_DICTIONARY)
+                .map(|_| MIN_DICTIONARY);
+            for capacity in floor.into_iter().chain(small).chain([target]) {
                 let Some(dict) =
                     SharedDictionary::train(&train, &sizes, capacity, self.chunks.ledger().clone())
                 else {

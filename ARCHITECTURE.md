@@ -350,8 +350,9 @@ at most the available decoded bytes. The compact target is a sixteenth
 of stored bytes. During growth the worker tries at least the incumbent's
 size, subject to a ceiling of one eighth of the sample and the dictionary
 size limits. On a single packed stripe it tries the ceiling even when the
-files have shrunk. If the compact size is smaller it also tries that
-ordinary dictionary and chooses the lowest qualifying memory cost.
+files have shrunk. If the compact target is smaller, it also tries that
+size and the minimum for ordinary dictionaries. It trains once per
+distinct size and chooses the lowest qualifying memory cost.
 
 The worker starts groups at intervals in waiting files and packed runs.
 It decodes the rows, crossing old block boundaries within a run, and

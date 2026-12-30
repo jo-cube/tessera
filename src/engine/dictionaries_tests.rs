@@ -1151,3 +1151,25 @@ fn a_word_stripe_switches_to_smaller_columns() {
     );
     assert!(after * 4 < before * 3, "{before} -> {after}");
 }
+
+#[test]
+fn a_short_vocabulary_pays_for_a_minimum_dictionary() {
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let space = engine.ks();
+    // A block cannot see all the alternatives. Even the smallest
+    // dictionary can keep all of them.
+    let mut rng = crate::test_support::Rng(83);
+    let values: Vec<Vec<u8>> = (0..12)
+        .map(|_| (0..512).map(|_| rng.next() as u8).collect())
+        .collect();
+    let mut batch = WriteBatch::new();
+    for i in 0..3000u32 {
+        let mut row = values[rng.below(values.len())].clone();
+        row.extend((0..64).map(|_| rng.next() as u8));
+        batch.put(&space, &i.to_be_bytes(), &row);
+    }
+    engine.ingest_sorted(&batch).unwrap();
+    finish_training(&engine);
+    let d = context_of(&engine, &space).active().unwrap();
+    assert!(d.bytes.len() <= MIN_DICTIONARY, "{d:?}");
+}
