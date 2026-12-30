@@ -106,6 +106,7 @@ impl Pool {
                 high.as_deref(),
             )?;
             let live = &shared.keyspaces[&id];
+            dictionaries::recovered(&live.dictionaries, &catalog.pin());
             self.show(id, &catalog);
             state.spaces.insert(
                 id,

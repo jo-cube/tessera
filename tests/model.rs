@@ -585,6 +585,7 @@ impl Life<'_> {
                 state.trained = Some(crate::run::Trained {
                     held: 1 << 30,
                     due: 1 << 30,
+                    settled: true,
                 });
             }
             let changes: Vec<_> = values

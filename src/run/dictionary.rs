@@ -26,13 +26,15 @@ pub(crate) struct Trained {
     pub(crate) held: u64,
     /// Bytes that must have arrived for another training while writes go on.
     pub(crate) due: u64,
+    /// The sample came from a single packed stripe.
+    pub(crate) settled: bool,
 }
 
 #[derive(Default, Debug)]
 pub(crate) struct DictionaryState {
     pub(crate) active: Option<Arc<SharedDictionary>>,
     pub(crate) trained: Option<Trained>,
-    /// Compare both forms on every training until a full sample sets this threshold.
+    /// Compare both forms until a full packed sample sets this threshold.
     pub(crate) compare_at: u64,
 }
 

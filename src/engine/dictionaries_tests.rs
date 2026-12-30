@@ -335,6 +335,7 @@ fn spare_workers_can_flush_during_training_and_drop_discards_the_result() {
     finish_training(&engine);
     assert!(context_of(&engine, &recreated).active().is_none());
     assert!(context.active().is_none());
+    assert!(context.state.lock().unwrap().trained.is_none());
 }
 
 #[test]
@@ -350,6 +351,7 @@ fn closing_during_dictionary_training_joins_the_trainer() {
         entered.send(()).unwrap();
         resume.lock().unwrap().recv().unwrap();
     });
+    let context = context_of(&engine, &engine.ks());
     fill(&engine, &engine.ks(), 3, false);
     ready.recv().unwrap();
     let task = std::thread::spawn(move || engine.close());
@@ -358,6 +360,8 @@ fn closing_during_dictionary_training_joins_the_trainer() {
     release.send(()).unwrap();
     task.join().unwrap().unwrap();
     assert_eq!(Arc::strong_count(&core), 1);
+    let state = context.state.lock().unwrap();
+    assert!(state.trained.is_none() && state.active.is_none());
 }
 
 #[test]
@@ -548,7 +552,9 @@ fn outrun_a_training(pause: bool) {
     release.send(()).unwrap();
     engine.wait_for_compaction().unwrap();
     let active = context_of(&engine, &space).active().expect("a dictionary");
-    assert_eq!(trainings.load(Ordering::Relaxed) as usize, finished + 1);
+    // The replacement judges the waiting rows. The last trial sees
+    // the resulting packed stripe.
+    assert_eq!(trainings.load(Ordering::Relaxed) as usize, finished + 2);
     assert!(!encoded().is_empty());
     assert!(
         encoded()
@@ -577,7 +583,10 @@ fn small_rewrites_wait_until_as_much_has_arrived_as_was_held() {
         engine.ingest_sorted(&batch).unwrap();
         finish_training(&engine);
     }
-    assert_eq!(trainings.load(Ordering::Relaxed), 2);
+    // A fold can finish before the turnover trial claims its picture.
+    // Only a trial that saw both stripes needs a second look.
+    assert!(matches!(trainings.load(Ordering::Relaxed), 2 | 3));
+    assert!(context.state.lock().unwrap().trained.unwrap().settled);
     assert_eq!(context.state.lock().unwrap().compare_at, 0);
 }
 
@@ -591,6 +600,7 @@ fn a_recovered_dictionary_is_judged_again_only_after_new_data() {
     let reopened = Engine::open(&scratch.0, Options::default()).unwrap();
     let trainings = &reopened.core.resources.dictionary_trainings;
     let context = context_of(&reopened, &reopened.ks());
+    assert!(context.state.lock().unwrap().trained.unwrap().settled);
     reopened.ks().put(b"z", b"tiny").unwrap();
     reopened.flush().unwrap();
     finish_training(&reopened);
@@ -922,17 +932,17 @@ fn a_retired_word_list_sets_no_replacement_margin() {
     let grown = Words::grow(words, extra).unwrap();
     assert_eq!(word_gain(words, words), ADOPTION_GAIN);
     assert_eq!(word_gain(words, Some(&grown)), ADOPTION_GAIN);
-    assert_eq!(word_gain(Some(&grown), words), WORD_GAIN);
-    assert_eq!(word_gain(words, Some(&full)), WORD_GAIN);
-    assert_eq!(word_gain(None, words), WORD_GAIN);
+    assert_eq!(word_gain(Some(&grown), words), REWRITE_GAIN);
+    assert_eq!(word_gain(words, Some(&full)), REWRITE_GAIN);
+    assert_eq!(word_gain(None, words), REWRITE_GAIN);
     let old = SharedDictionary::new(1, new.bytes.to_vec(), core.chunks.ledger().clone())
         .unwrap()
         .with_words(full);
     let total = rows.data.len() as u64;
     let plain = rows.trial(core, total, None);
     assert!(rows.trial(core, total, Some(&old)) > plain);
-    assert!(rows.trial(core, total, Some(&new)) <= plain * (1.0 - WORD_GAIN));
-    let chosen = rows.choose(core, total, Some(new), None, Some(&old));
+    assert!(rows.trial(core, total, Some(&new)) <= plain * (1.0 - REWRITE_GAIN));
+    let chosen = rows.choose(core, total, Some(new), None, Some(&old), false);
     assert!(chosen.is_some_and(|d| d.words.is_some() && d.id != old.id));
 }
 
@@ -1023,4 +1033,43 @@ fn word_timing_with_shared_key_prefixes_keeps_packed_size_stable() {
         "{early} vs {late}"
     );
     assert!(first && second);
+}
+
+#[test]
+fn a_pause_before_overwrites_keeps_the_packed_size_stable() {
+    let load = |pause| {
+        let engine = Engine::in_memory(Options {
+            background_threads: 3,
+            ..Options::default()
+        })
+        .unwrap();
+        engine.core.waves.freeze_time();
+        let space = engine.ks();
+        let first = engine.core.hooks.before_dictionary.stop();
+        let write = |seed| {
+            for i in (0..6000u32).rev() {
+                space.put(&i.to_be_bytes(), &value(i, seed, false)).unwrap();
+            }
+            engine.flush().unwrap();
+        };
+        write(1);
+        first.reached();
+        if pause {
+            first.release();
+            finish_training(&engine);
+            write(2);
+        } else {
+            write(2);
+            engine.core.waves.quiet_now();
+            first.release();
+        }
+        finish_training(&engine);
+        engine.engine_stats().run_bytes
+    };
+    let early = load(false);
+    let late = load(true);
+    assert!(
+        early.abs_diff(late) <= early.min(late) / 20,
+        "{early} vs {late}"
+    );
 }

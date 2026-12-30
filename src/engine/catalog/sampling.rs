@@ -15,6 +15,7 @@ pub(in crate::engine) struct Holding {
     expansion: u64,
     pub(in crate::engine) waiting: u64,
     pub(in crate::engine) largest_block: usize,
+    pub(in crate::engine) settled: bool,
 }
 
 impl Holding {
@@ -58,9 +59,16 @@ impl Picture {
         runs
     }
 
+    pub(in crate::engine) fn settled(&self) -> bool {
+        self.rows.len() == 1 && self.rows[0].form == Form::Stripe && self.rows[0].owner.is_none()
+    }
+
     /// Sizes up everything a training would sample.
     pub(in crate::engine) fn holding(&self) -> Holding {
-        let mut holding = Holding::default();
+        let mut holding = Holding {
+            settled: self.settled(),
+            ..Holding::default()
+        };
         for run in self.packed_runs() {
             holding.stored += run.stored_len();
             holding.packed += run.raw_block_bytes();
@@ -177,7 +185,7 @@ impl Picture {
         Ok(())
     }
 
-    /// Builds evenly spaced settled-layout blocks from waiting files for
+    /// Builds evenly spaced blocks from waiting files for
     /// dictionary training, calibrating block length to `target_compressed`.
     pub(in crate::engine) fn sample_waiting_blocks(
         &self,
@@ -201,7 +209,7 @@ impl Picture {
         if let Some((file, start, end)) = files.first()
             && let Some(mut pos) = waiting::Position::seek_with(file, start, *end, &mut key_buf)?
         {
-            let (_, more) = fill_block(&mut pos, &mut values, &mut block, SAMPLE_CHUNK)?;
+            fill_block(&mut pos, &mut values, &mut block, SAMPLE_CHUNK, false)?;
             if !block.is_empty() {
                 let count = block.len();
                 block.seal();
@@ -212,39 +220,6 @@ impl Picture {
                     .clamp(target_compressed.min(SAMPLE_CHUNK), SAMPLE_CHUNK);
                 rec_per_block = ((count * block_target) / raw_len.max(1)).max(1);
                 block.clear_sealed();
-            }
-            // A spaced sample can separate every pair that would
-            // share a column. Try one contiguous cut beside calibration.
-            if more {
-                let mut probe = crate::block::BlockBuilder::new();
-                for _ in 0..crate::block::BlockBuilder::COLUMN_ROWS {
-                    let (key, deleted) = pos.head();
-                    if deleted {
-                        if !pos.advance()? {
-                            break;
-                        }
-                        continue;
-                    }
-                    if pos.weight() > SAMPLE_CHUNK as u64 {
-                        break;
-                    }
-                    let value = values.load(&pos)?;
-                    if !crate::block::BlockBuilder::column_row(key, value)
-                        || probe.len() == 1 && !probe.try_columns(value, false)
-                        || probe.append(key, value).is_err()
-                        || !pos.advance()?
-                    {
-                        break;
-                    }
-                }
-                let raw = probe.encoded_len();
-                if probe.seal_columns(
-                    &mut Vec::new(),
-                    crate::run::raw_block_cap(target_compressed),
-                    true,
-                ) {
-                    sample.waiting_columns(probe.sealed().len(), raw);
-                }
             }
             key_buf = pos.into_spare();
         }
@@ -272,7 +247,13 @@ impl Picture {
             let mut file_bytes = 0usize;
             let mut more = true;
             while more && file_bytes < file_budget && sample.bytes() < limit {
-                let (added, next) = fill_block(&mut pos, &mut values, &mut block, block_target)?;
+                let (added, next) = fill_block(
+                    &mut pos,
+                    &mut values,
+                    &mut block,
+                    block_target,
+                    sample.hold_out(),
+                )?;
                 more = next;
                 if !block.is_empty() {
                     block.seal();
@@ -301,7 +282,7 @@ impl Picture {
     }
 }
 
-/// Fill one calibration or sample block. Return rows visited and whether
+/// Fill one sample block. Return rows visited and whether
 /// another remains. Skip oversized waiting records before decoding them:
 /// the fixed scratch must fit a page and the block being built. Packed
 /// blocks have an explicit allowance for the largest one.
@@ -310,17 +291,33 @@ fn fill_block(
     values: &mut waiting::Values,
     block: &mut crate::block::BlockBuilder,
     target: usize,
+    hold: bool,
 ) -> Result<(usize, bool), crate::run::CorruptRun> {
     let mut visited = 0;
     let mut more = true;
-    while more && (block.is_empty() || block.encoded_len() < target) {
+    // A comparison needs neighbours that could share columns. Extend
+    // just those blocks, subject to the same row and width bounds.
+    let mut extend = false;
+    while more
+        && (block.is_empty()
+            || block.encoded_len() < target
+            || extend && block.len() < crate::block::BlockBuilder::COLUMN_ROWS)
+    {
         let (key, deleted) = pos.head();
-        if !deleted
-            && pos.weight() <= 1 << 20
-            && block.append(key, values.load(pos)?).is_err()
-            && !block.is_empty()
-        {
+        if extend && pos.weight() > SAMPLE_CHUNK as u64 {
             break;
+        }
+        if !deleted && pos.weight() <= 1 << 20 {
+            let value = values.load(pos)?;
+            if hold && block.len() == 1 {
+                extend = block.try_columns(value, false);
+            }
+            if extend && !crate::block::BlockBuilder::column_row(key, value) {
+                break;
+            }
+            if block.append(key, value).is_err() && !block.is_empty() {
+                break;
+            }
         }
         visited += 1;
         more = pos.advance()?;

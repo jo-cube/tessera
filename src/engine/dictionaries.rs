@@ -24,8 +24,9 @@ const CANDIDATE_ROOM: usize = 4 << 20;
 pub(super) const FIRST_ROOM: usize = 2 * MIN_SAMPLE + TRAINER_WORKSPACE + 2 * CANDIDATE_ROOM;
 /// Allow for error on each side of a comparison before rewriting a keyspace.
 const ADOPTION_GAIN: f64 = 0.02;
-/// Required saving when switching to words or changing existing codes.
-const WORD_GAIN: f64 = 0.10;
+/// Require the same saving for a whole stripe rewrite as for changing
+/// word codes. Both can require rebuilding every record.
+const REWRITE_GAIN: f64 = 0.10;
 /// Reserve a tenth of sampled chunks for comparison, never for training.
 const HELD_OUT_EVERY: usize = 10;
 
@@ -40,7 +41,6 @@ pub(super) struct Sample {
     // Complete ordinary blocks need no second copy during training.
     deferred: Vec<usize>,
     deferred_bytes: usize,
-    waiting_saving: f64,
     chunks: usize,
     packed: Option<PackedTraining>,
 }
@@ -204,10 +204,6 @@ fn records(
 }
 
 impl Sample {
-    pub(super) fn waiting_columns(&mut self, stored: usize, raw: usize) {
-        self.waiting_saving = 1.0 - stored as f64 / raw as f64;
-    }
-
     pub(super) fn observe(
         &mut self,
         block: &[u8],
@@ -215,9 +211,10 @@ impl Sample {
         remaining: usize,
     ) -> Result<(), crate::run::CorruptRun> {
         let ordinal = self.chunks;
+        let held = self.hold_out();
         let words = dict.and_then(|d| d.words.as_deref());
         if let Some(train) = &mut self.packed {
-            if !train.full && !ordinal.is_multiple_of(HELD_OUT_EVERY) && !train.ahead(self.bytes) {
+            if !train.full && !held && !train.ahead(self.bytes) {
                 train.observe(block, dict)?;
             }
             return Ok(());
@@ -230,12 +227,8 @@ impl Sample {
             self.deferred_bytes += block.len();
             return Ok(());
         }
-        self.examples.record(
-            block,
-            words,
-            ordinal.is_multiple_of(HELD_OUT_EVERY),
-            self.bytes - self.deferred_bytes,
-        )
+        self.examples
+            .record(block, words, held, self.bytes - self.deferred_bytes)
     }
 }
 
@@ -292,6 +285,10 @@ impl Examples {
 }
 
 impl Sample {
+    pub(super) fn hold_out(&self) -> bool {
+        self.chunks.is_multiple_of(HELD_OUT_EVERY)
+    }
+
     pub(super) fn bytes(&self) -> usize {
         self.bytes
     }
@@ -301,11 +298,12 @@ impl Sample {
             return;
         }
         self.bytes += chunk.len();
+        let held = self.hold_out();
         self.chunks += 1;
         if self.packed.is_some() {
             return;
         }
-        if (self.chunks - 1).is_multiple_of(HELD_OUT_EVERY) {
+        if held {
             self.held.push(chunk.into());
         } else {
             self.train.push(chunk.into());
@@ -340,7 +338,7 @@ fn adoption_limit(plain: f64, current: Option<f64>) -> f64 {
 fn word_gain(old: Option<&Words>, new: Option<&Words>) -> f64 {
     match (old, new) {
         (Some(old), Some(new)) if new.bytes.starts_with(&old.bytes) => ADOPTION_GAIN,
-        _ => WORD_GAIN,
+        _ => REWRITE_GAIN,
     }
 }
 
@@ -360,11 +358,14 @@ pub(super) fn due(
     picture: &catalog::Picture,
     still: bool,
 ) -> Option<catalog::Holding> {
-    let mut state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
+    let state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
     let trained = state.trained;
     let arrived = context.arrived();
     let full = trained.is_none_or(|last| arrived >= last.due);
-    if !full && !still {
+    // A gather or fold can replace every sampled block without a single
+    // arrival. Each growth or turnover trial earns at most one such look.
+    let packed = trained.is_some_and(|last| !last.settled) && picture.settled();
+    if !full && !still && !packed {
         return None;
     }
     let holding = picture.holding();
@@ -372,23 +373,29 @@ pub(super) fn due(
         return None;
     }
     let Some(last) = trained else {
-        // A recovered dictionary stands for what was recovered with it.
-        if state.active.is_some() {
-            state.trained = Some(trained_on(holding.input(), arrived));
-            return None;
-        }
         return Some(holding);
     };
-    (full || holding.input() >= last.held + last.held.div_ceil(4)).then_some(holding)
+    (full || packed || holding.input() >= last.held + last.held.div_ceil(4)).then_some(holding)
+}
+
+/// Use the recovered picture as the baseline, before the first new
+/// publication can be counted as part of the checkpoint.
+pub(super) fn recovered(context: &DictionaryContext, picture: &catalog::Picture) {
+    let mut state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
+    if state.active.is_some() {
+        state.trained = Some(trained_on(picture.holding(), context.arrived()));
+    }
 }
 
 /// Training costs several times as much per byte as encoding. Waiting for
 /// many times the sample keeps it a small part of the work of writing.
-fn trained_on(held: u64, arrived: u64) -> Trained {
+fn trained_on(holding: catalog::Holding, arrived: u64) -> Trained {
+    let held = holding.input();
     let sampled = SAMPLED_SHARE * sample_len(held) as u64;
     Trained {
         held,
         due: arrived + held.max(sampled),
+        settled: holding.settled,
     }
 }
 
@@ -435,7 +442,7 @@ impl Core {
         // Sampling needs one decoded block, flattening needs a second
         // sample and training needs the codec workspace. They do not overlap.
         let scratch = holding.largest_block.max(TRAINER_WORKSPACE);
-        let desired = sample_len(holding.raw());
+        let desired = sample_len(holding.input()).min(holding.raw() as usize);
         let available = cap.saturating_sub(2 * CANDIDATE_ROOM);
         let sample = desired
             .min(available / 2)
@@ -465,7 +472,7 @@ impl Core {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .trained
-            .replace(trained_on(holding.input(), arrived));
+            .replace(trained_on(holding, arrived));
         Some(Training {
             arrived,
             previous,
@@ -496,18 +503,23 @@ impl Core {
             examples,
             _charge: mut charge,
         } = job;
+        // This trial is earned by packing, without requiring more input.
+        let refresh = holding.settled && previous.is_some_and(|last| !last.settled);
         let superseded = || {
-            if !context.superseded(arrived) {
-                return false;
+            let cancelled = context.superseded(arrived)
+                || refresh && context.arrived() != arrived
+                || !live.load(Ordering::Acquire)
+                || self.is_closing();
+            if cancelled {
+                context
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .trained = previous;
             }
-            context
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .trained = previous;
-            true
+            cancelled
         };
-        if superseded() || !live.load(Ordering::Acquire) {
+        if superseded() {
             return Ok(false);
         }
         let (incumbent, compare) = {
@@ -544,11 +556,10 @@ impl Core {
             mut examples,
             deferred,
             deferred_bytes,
-            waiting_saving,
             bytes,
             ..
         } = sample;
-        if superseded() || train.is_empty() || held.is_empty() || !live.load(Ordering::Acquire) {
+        if superseded() || train.is_empty() || held.is_empty() {
             return Ok(false);
         }
         // Recover complete examples in sampling order before shuffling
@@ -570,25 +581,27 @@ impl Core {
         if self.memory_limit.is_none() {
             charge.resize(charge.bytes() + examples.data.capacity());
         }
+        // A good dictionary can shrink the files that set its successor's
+        // capacity. Let the replacement try the same capacity, still
+        // subject to the available sample and its share of memory.
         let target = (holding.stored / crate::run::DICTIONARY_MULTIPLE)
+            .max(incumbent.as_ref().map_or(0, |d| d.bytes.len()))
             .min(limit / DICTIONARY_SHARE)
             .clamp(MIN_DICTIONARY, MAX_DICTIONARY);
-        // Only ordinary packed blocks tell us what columns saved. The
-        // contiguous waiting cut gives that estimate even with words active.
+        // Word blocks already have their own representation. Only
+        // ordinary packed blocks tell us what columns actually saved.
         let ordinary = if words {
-            holding.input()
+            1.0
         } else {
-            holding.raw()
+            holding.raw() as f64 / holding.input() as f64
         };
-        let ordinary =
-            (ordinary as f64 - holding.waiting as f64 * waiting_saving) / holding.input() as f64;
         let compared = compare && !examples.held.is_empty() && !examples.train.is_empty();
         let base = incumbent.as_ref().and_then(|d| d.words.as_deref());
         let mut candidate = examples.candidate(base, ordinary, target);
         // Only a second walk needs the files. Keep it after ordinary
         // training so the two sets of training bytes share one budget.
         let revisit = (candidate.is_some() && examples.skipped).then_some(picture);
-        if superseded() || !live.load(Ordering::Acquire) {
+        if superseded() {
             return Ok(false);
         }
         let active = if compare || !words {
@@ -605,21 +618,27 @@ impl Core {
                     + own as f64 * part
             };
             let none = cost(None);
-            let current = incumbent
-                .as_ref()
-                .filter(|d| d.words.is_none())
-                .map(|d| cost(Some(d)));
-            if superseded() || !live.load(Ordering::Acquire) {
+            let old = incumbent.as_ref().filter(|d| d.words.is_none());
+            let current = old.map(|d| cost(Some(d)));
+            if superseded() {
                 return Ok(false);
             }
             let trial =
                 SharedDictionary::train(&train, &sizes, target, self.chunks.ledger().clone());
-            if trial
-                .as_ref()
-                .is_some_and(|d| cost(Some(d)) < adoption_limit(none, current))
-            {
+            // Prepared tables count against memory, but only the serialized
+            // dictionary contributes to the stored bytes of a rewrite.
+            let stored = |cost: f64, d: &SharedDictionary| {
+                cost - (d.memory() - d.stored_len()) as f64 * part
+            };
+            let before = old.zip(current).map_or(none, |(d, price)| stored(price, d));
+            let pays = |after: f64| !refresh || after < before * (1.0 - REWRITE_GAIN);
+            if trial.as_ref().is_some_and(|d| {
+                let price = cost(Some(d));
+                price < adoption_limit(none, current) && pays(stored(price, d))
+            }) {
                 trial
-            } else if current.is_some_and(|old| none >= old * (1.0 - ADOPTION_GAIN)) {
+            } else if current.is_some_and(|old| none >= old * (1.0 - ADOPTION_GAIN) || !pays(none))
+            {
                 incumbent.clone()
             } else {
                 None
@@ -629,7 +648,7 @@ impl Core {
             incumbent.clone()
         };
         drop(held);
-        if superseded() || !live.load(Ordering::Acquire) {
+        if superseded() {
             return Ok(false);
         }
         if let Some(picture) = revisit {
@@ -643,17 +662,16 @@ impl Core {
             candidate = second.packed;
         }
         let candidate = candidate.and_then(|train| examples.fit(self, target, train));
-        // A spaced trial can miss the neighbours that made columns pay.
-        // Screen the incumbent on the same terms as the pilot.
-        let current =
-            if compared && ordinary < 1.0 && base.is_some_and(|w| !examples.shrinks(w, ordinary)) {
-                None
-            } else {
-                incumbent.as_ref()
-            };
-        let active = examples.choose(self, holding.input(), candidate, active, current);
+        let active = examples.choose(
+            self,
+            holding.input(),
+            candidate,
+            active,
+            incumbent.as_ref(),
+            refresh,
+        );
         let _catalog = self.write_shared();
-        if superseded() || !live.load(Ordering::Acquire) {
+        if superseded() {
             return Ok(false);
         }
         #[cfg(any(test, feature = "diagnostics"))]
@@ -661,8 +679,8 @@ impl Core {
             .dictionary_trainings
             .fetch_add(1, Ordering::Relaxed);
         let mut state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if compared && limit == MAX_SAMPLE {
-            // After a full sample, wait until the original volume falls
+        if compared && holding.settled && limit == MAX_SAMPLE {
+            // After a full packed sample, wait until the original volume falls
             // below the ordinary adoption margin relative to new input.
             state.compare_at =
                 arrived.saturating_add((holding.input() as f64 / ADOPTION_GAIN) as u64);
@@ -689,6 +707,7 @@ impl Examples {
         candidate: Option<Arc<SharedDictionary>>,
         baseline: Option<Arc<SharedDictionary>>,
         current: Option<&Arc<SharedDictionary>>,
+        rewrite: bool,
     ) -> Option<Arc<SharedDictionary>> {
         let old = current.filter(|d| d.words.is_some());
         if self.held.is_empty() || self.train.is_empty() {
@@ -696,19 +715,34 @@ impl Examples {
         }
         // A word-only refresh starts with the incumbent. Otherwise first
         // judge the incumbent against the best ordinary encoding.
-        let refresh = baseline.as_ref().is_some_and(|d| d.words.is_some());
-        let keep = old.filter(|_| !refresh);
+        let word_only = baseline.as_ref().is_some_and(|d| d.words.is_some());
+        let keep = old.filter(|_| !word_only);
         if keep.is_none() && candidate.is_none() {
             return baseline;
         }
         let mut best = self.trial(core, total, baseline.as_ref());
         let mut choice = baseline;
-        for dict in keep.cloned().into_iter().chain(candidate) {
-            let size = self.trial(core, total, Some(&dict));
-            let words = choice.as_ref().and_then(|d| d.words.as_deref());
-            let gain = word_gain(words, dict.words.as_deref());
-            if size <= best * (1.0 - gain) {
+        if let Some(dict) = keep {
+            let size = self.trial(core, total, Some(dict));
+            let keep_words = if rewrite {
+                best >= size * (1.0 - REWRITE_GAIN)
+            } else {
+                size <= best * (1.0 - REWRITE_GAIN)
+            };
+            if keep_words {
                 best = size;
+                choice = Some(dict.clone());
+            }
+        }
+        if let Some(dict) = candidate {
+            let words = choice.as_ref().and_then(|d| d.words.as_deref());
+            let gain = if rewrite {
+                REWRITE_GAIN
+            } else {
+                word_gain(words, dict.words.as_deref())
+            };
+            let size = self.trial(core, total, Some(&dict));
+            if size <= best * (1.0 - gain) {
                 choice = Some(dict);
             }
         }

@@ -327,10 +327,10 @@ remaining chunks. This spreads files and key ranges across the prefix
 FastCover trains on and the tail it uses to compare results.
 
 Training compares both forms whenever it has whole examples, up to and
-including the first full sample. Then it refreshes the current form alone
-until new input, including overwrites, reaches 50 times the volume at
-comparison (the reciprocal of the ordinary adoption margin). Recovery
-restarts this sequence. A superseded training leaves the threshold alone.
+including the first full sample from one packed stripe. Then it refreshes
+the current form alone until new input, including overwrites, reaches
+50 times the volume at comparison (the reciprocal of the ordinary adoption
+margin). Recovery restarts this sequence. A superseded training leaves the threshold alone.
 
 The ordinary comparison includes a share of [dictionary and prepared table
 memory](src/run/dictionary.rs). A candidate must beat plain encoding by
@@ -338,22 +338,22 @@ more than 2% and still beat the current choice after raising the
 candidate's estimate and lowering the current one by 2% each. The engine
 can also retire an active dictionary.
 
-The chunk sample sees packed blocks, including their columns, and
-ordinary blocks built from waiting rows. The budget counts decoded bytes.
-Its division between packed and waiting data, growth and turnover use
-original lengths, including bytes reconstructed when reading a value.
+The sample budget and the turnover threshold use original lengths,
+including bytes reconstructed when reading a value. The worker takes
+at most the available decoded bytes. Packing can shrink the files that
+set the target dictionary size. A replacement may try at least the
+incumbent's size within the sample and dictionary limits.
 
 When trying words the worker samples whole records within the same byte budget,
 including space for their keys and offsets. It takes examples from partial
 blocks and word dictionaries during sampling and from complete ordinary
-blocks before shuffling the chunks. Before learning a
+blocks before shuffling the chunks. In waiting files it extends held-out
+groups that could share columns up to the column row limit. The run
+comparison then sees neighbours together. Before learning a
 [word table](src/run/words.rs) from the full sample, a pilot must shrink
-a held-out value. When columns save space, both the pilot and an incumbent
-word list competing with columns must beat that saving across the held-out
-values. This comparison leaves out keys since both forms compress their
-prefixes. The worker estimates the saving from ordinary packed files and
-a contiguous cut in the first waiting file. That cut preserves neighbours
-that a spaced sample can miss, even when words are active.
+a held-out value. When ordinary packed files show column savings, the
+pilot must beat those savings across the held-out values. Both forms
+compress key prefixes, so this screen measures only values.
 
 The worker releases its picture before ordinary training unless the pilot
 succeeded and whole examples skipped training rows. In that case it walks
@@ -376,7 +376,7 @@ room for later sections. One dictionary ID covers both tables.
 
 The worker builds runs of held-out records and counts stored bytes,
 including each run's share of its serialized dictionary. Adopting or
-keeping words requires at least 10% less space than the best ordinary
+keeping words during growth requires at least 10% less space than the best ordinary
 encoding, including column trials. A new word dictionary must save the
 same fraction over a qualifying incumbent unless its list starts with the
 entire old list. That preserves all existing codes, so a 2% saving suffices.
@@ -403,9 +403,13 @@ without reserving the claimed output size. Later reads rely on the frame
 checksum and the checked representation.
 
 Growth or turnover can trigger a new trial. A pause can defer gathers for
-a fresh sample, unless flush pressure requires progress. A superseded trial
-can discard its result. A new choice affects later builds. A bulk batch
-that finishes after a change flags files using an earlier dictionary
+a fresh sample, unless flush pressure requires progress. A trial that
+saw waiting files or several stripes gets one more comparison when the
+files form a single packed stripe. This comparison requires a 10% saving
+on stored bytes to change the dictionary, even for compatible words.
+A new publication during that comparison cancels the result. Recovery
+counts growth from the picture in the checkpoint. A new choice affects
+later builds. A bulk batch that finishes after a change flags files using an earlier dictionary
 for the same refresh as existing stripes. Old files retain their own
 dictionaries until the last reference drops.
 
