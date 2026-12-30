@@ -573,14 +573,15 @@ impl Core {
         let target = (holding.stored / crate::run::DICTIONARY_MULTIPLE)
             .min(limit / DICTIONARY_SHARE)
             .clamp(MIN_DICTIONARY, MAX_DICTIONARY);
-        // Compare the pilot against what ordinary columns already
-        // achieve before compression, including waiting rows.
+        // Only ordinary packed blocks tell us what columns saved. The
+        // contiguous waiting cut gives that estimate even with words active.
         let ordinary = if words {
-            1.0
+            holding.input()
         } else {
-            (holding.raw() as f64 - holding.waiting as f64 * waiting_saving)
-                / holding.input() as f64
+            holding.raw()
         };
+        let ordinary =
+            (ordinary as f64 - holding.waiting as f64 * waiting_saving) / holding.input() as f64;
         let compared = compare && !examples.held.is_empty() && !examples.train.is_empty();
         let base = incumbent.as_ref().and_then(|d| d.words.as_deref());
         let mut candidate = examples.candidate(base, ordinary, target);
@@ -642,7 +643,15 @@ impl Core {
             candidate = second.packed;
         }
         let candidate = candidate.and_then(|train| examples.fit(self, target, train));
-        let active = examples.choose(self, holding.input(), candidate, active, incumbent.as_ref());
+        // A spaced trial can miss the neighbours that made columns pay.
+        // Screen the incumbent on the same terms as the pilot.
+        let current =
+            if compared && ordinary < 1.0 && base.is_some_and(|w| !examples.shrinks(w, ordinary)) {
+                None
+            } else {
+                incumbent.as_ref()
+            };
+        let active = examples.choose(self, holding.input(), candidate, active, current);
         let _catalog = self.write_shared();
         if superseded() || !live.load(Ordering::Acquire) {
             return Ok(false);
@@ -724,6 +733,25 @@ impl Examples {
         run.stored_len() as f64 + dict.map_or(0, |d| d.stored_len()) as f64 * share
     }
 
+    // Both forms compress key prefixes. Charging words the full keys
+    // here can rule them out before the stored-size comparison.
+    fn shrinks(&self, words: &Words, ordinary: f64) -> bool {
+        let mut packer = Packer::default();
+        let mut bytes = 0;
+        let mut packed = 0;
+        for r in &self.held {
+            let (k, v) = r.row(&self.data);
+            bytes += v.len();
+            packed += packer.pack(words, k, v).len();
+            // A single row can show that packing is possible. Compare
+            // aggregate savings when there are columns to displace.
+            if ordinary == 1.0 && packed < bytes {
+                break;
+            }
+        }
+        (packed as f64) < bytes as f64 * ordinary
+    }
+
     fn candidate(
         &mut self,
         base: Option<&Words>,
@@ -737,26 +765,13 @@ impl Examples {
         self.held.sort_unstable_by_key(|r| r.row(data).0);
         self.held.dedup_by_key(|r| r.row(data).0);
         let rows = || self.train.iter().map(|r| r.row(&self.data));
-        let mut packer = Packer::default();
         let mut budget = crate::run::SAMPLE_CHUNK;
         let pilot = Words::learn(rows().take_while(|(k, v)| {
             let left = budget;
             budget = budget.saturating_sub(k.len() + v.len() + size_of::<Example>());
             left != 0
         }))?;
-        let mut bytes = 0;
-        let mut packed = 0;
-        for r in &self.held {
-            let (k, v) = r.row(&self.data);
-            bytes += k.len() + v.len();
-            packed += k.len() + packer.pack(&pilot, k, v).len();
-            // A single row can show that packing is possible. Compare
-            // aggregate savings when there are columns to displace.
-            if ordinary == 1.0 && packed < bytes {
-                break;
-            }
-        }
-        if packed as f64 >= bytes as f64 * ordinary {
+        if !self.shrinks(&pilot, ordinary) {
             return None;
         }
         let words = Words::grow(base, rows())?;

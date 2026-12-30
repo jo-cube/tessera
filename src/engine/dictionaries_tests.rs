@@ -951,3 +951,76 @@ fn packed_sampling_spreads_both_budgets_across_the_walk() {
     sample.raw = midway as u64;
     assert!(!sample.ahead(midway));
 }
+
+#[test]
+fn word_timing_with_shared_key_prefixes_keeps_packed_size_stable() {
+    // Each group starts with one spelling. Its neighbours share another.
+    // Both the values and the long key prefixes compress well.
+    fn row(i: u32) -> ([u8; 248], String) {
+        use std::fmt::Write;
+        let mut key = [0; 248];
+        key[244..].copy_from_slice(&i.to_be_bytes());
+        let group = i / 64;
+        let title = if i.is_multiple_of(64) {
+            "count"
+        } else {
+            "total"
+        };
+        let mut v = format!("{{row={i},");
+        for j in 0..16 {
+            write!(
+                v,
+                "{{{title}={},stamp={},next={}}},",
+                group * 37 + j,
+                1_000_000 + group + j * 5,
+                group + j + 3
+            )
+            .unwrap();
+        }
+        (key, v)
+    }
+
+    let load = |supersede| {
+        let engine = Engine::in_memory(Options {
+            background_threads: 3,
+            ..Options::default()
+        })
+        .unwrap();
+        engine.core.waves.freeze_time();
+        let space = engine.ks();
+        let context = context_of(&engine, &space);
+        let first = engine.core.hooks.before_dictionary.stop();
+        let mut sparse = WriteBatch::new();
+        for i in 0..12_288 {
+            let (k, v) = row(i * 64);
+            sparse.put(&space, &k, v.as_bytes());
+        }
+        engine.ingest_sorted(&sparse).unwrap();
+        assert!(engine.engine_stats().run_bytes >= MIN_STORED);
+        first.reached();
+        // Fill the first thousand groups in reverse so they wait for a gather.
+        for i in (0..64_000u32).rev().filter(|i| !i.is_multiple_of(64)) {
+            let (k, v) = row(i);
+            space.put(&k, v.as_bytes()).unwrap();
+        }
+        engine.flush().unwrap();
+        if supersede {
+            engine.core.waves.quiet_now();
+        }
+        let second = engine.core.hooks.before_dictionary.stop();
+        first.release();
+        second.reached();
+        let words = || context.active().is_some_and(|d| d.words.is_some());
+        assert_eq!(words(), !supersede);
+        second.release();
+        finish_training(&engine);
+        (engine.engine_stats().run_bytes, words())
+    };
+    let (early, first) = load(false);
+    let (late, second) = load(true);
+    assert!(
+        early.abs_diff(late) <= early.min(late) / 20,
+        "{early} vs {late}"
+    );
+    assert!(first && second);
+}

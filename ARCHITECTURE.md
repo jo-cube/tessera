@@ -348,10 +348,12 @@ including space for their keys and offsets. It takes examples from partial
 blocks and word dictionaries during sampling and from complete ordinary
 blocks before shuffling the chunks. Before learning a
 [word table](src/run/words.rs) from the full sample, a pilot must shrink
-a held-out value. When comparing with ordinary columns the pilot must
-beat their saving across the held-out rows. The worker
-uses observed expansion in packed files and tries a contiguous column
-cut in the first waiting file, since spacing the rows can hide sharing.
+a held-out value. When columns save space, both the pilot and an incumbent
+word list competing with columns must beat that saving across the held-out
+values. This comparison leaves out keys since both forms compress their
+prefixes. The worker estimates the saving from ordinary packed files and
+a contiguous cut in the first waiting file. That cut preserves neighbours
+that a spaced sample can miss, even when words are active.
 
 The worker releases its picture before ordinary training unless the pilot
 succeeded and whole examples skipped training rows. In that case it walks
