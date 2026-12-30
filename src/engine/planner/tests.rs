@@ -1332,10 +1332,9 @@ fn pressure_can_refresh_a_stale_bottom_but_must_pay_to_fold_live_stripes() {
 }
 
 #[test]
-fn bounded_waves_seal_and_split_even_below_one_table() {
-    // The ordinary piece cap, the gathered file target and a stripe
-    // smaller than a piece each determine the count in turn.
-    for (cap, count) in [(20, 40), (200, 32), (6400, 4)] {
+fn bounded_waves_seal_below_one_table_and_gather_in_quarter_pieces() {
+    // A small stripe fits in one interval even when the wave is full.
+    for (cap, count) in [(80, 40), (200, 16), (6400, 1)] {
         let mut p = Planner::new(Limits {
             reservation: 400,
             piece: cap,

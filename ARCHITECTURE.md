@@ -505,10 +505,9 @@ the estimate.
 
 A fold publishes one interval at a time. An input file that straddles a
 cut stays charged until the fold clears its last keys and readers let go.
-Under a limit the planner also caps a gather's interval target at
-`ceil(max(input, piece target) / 32)`. This lets a later fold release
-files across its input stripes while it still has room for more output.
-The count scales down for small gathers.
+Under a limit the planner caps a gather's interval target at a quarter
+of the worker piece target. This lets a later fold release files as it
+advances without forcing small gathers to split into many files.
 
 Dictionary training normally leaves other workers their slots and writers
 `min(L / 8, 64 MiB)`. If a minimum trial fits alone but cannot also leave

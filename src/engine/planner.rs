@@ -39,12 +39,6 @@ const MERGE_WIDTH: usize = 8;
 /// Times a key is merged before it is gathered.
 const MERGE_LEVELS: u8 = 2;
 
-/// A fold replaces one interval at a time, but an input file crossing
-/// its next cut stays charged in full. The background share (1/12) less
-/// one more fold piece (1/48) leaves 1/16 for these files across all
-/// stripes. Allow twice the mean for uneven cuts.
-const GATHER_FILES: u64 = 2 * 16;
-
 /// Tables' worth of input in one piece of any other job: small enough that a
 /// worker is free again soon, large enough that a piece of a full wave reads
 /// several pages from each of its tables.
@@ -1354,10 +1348,10 @@ impl Planner {
             .min(self.limits.piece);
         if lane == Lane::Gathers {
             if self.limits.reservation != u64::MAX {
-                // A gather normally packs one file per interval. Scale
-                // down the count for stripes smaller than a fold piece.
-                let target = size.max(self.limits.piece).div_ceil(GATHER_FILES);
-                piece = piece.min(target);
+                // A fold can release whole files behind its cut. After one
+                // fold piece (1/48), the background share (1/12) has room
+                // for twelve quarter pieces straddling the cut.
+                piece = piece.min(self.limits.piece / 4);
             } else if self.flush_stop() == Some(Stop::Waiting) {
                 // Share a blocking gather even if it holds only one table.
                 // Bound extra cuts to a flush's worth per worker.
