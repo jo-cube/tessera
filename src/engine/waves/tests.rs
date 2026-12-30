@@ -1422,9 +1422,10 @@ fn dictionary_training_leaves_room_for_claimed_flush_slices() {
     wait_until(|| pool.lock().reserved == 3 * budget.slot);
     // A minimum sample and both trials fit only if the trainer spends
     // room already promised to the flush.
-    let left = (25 << 20) + limit / 8;
+    let left =
+        dictionaries::FIRST_ROOM + budget.slot + core.rotation_budget() + crate::chunk::CHUNK_BYTES;
     assert!(left >= 4 * budget.slot);
-    assert!(left - 3 * budget.slot < 16 << 20);
+    assert!(left - 3 * budget.slot < dictionaries::FIRST_ROOM);
     let _pin = ledger.charge(Account::Retained, budget.usable - ledger.used() - left);
     let (waiting, observed) = mpsc::channel();
     pool.hooks
@@ -1439,11 +1440,33 @@ fn dictionary_training_leaves_room_for_claimed_flush_slices() {
     drop(resume);
     trainer.reached();
     assert_eq!(pool.lock().reserved, budget.slot);
-    trainer.release();
+
+    // Only one slot now fits. Writers must be able to flush repeatedly
+    // while the trainer still holds that slot.
+    pool.hooks.before.clear();
+    let target = budget.usable - 2 * budget.slot + crate::chunk::CHUNK_BYTES;
+    let _pressure = ledger.charge(Account::Retained, target - ledger.used());
+    let free = budget.usable - ledger.used();
+    assert!((budget.slot..2 * budget.slot).contains(&free));
+    let before = engine.engine_stats().flushes;
+    std::thread::scope(|scope| {
+        let (done, flushed) = mpsc::channel();
+        let (other, engine) = (&other, &engine);
+        scope.spawn(move || {
+            for i in 0..4 {
+                other.put(&[i], b"next").unwrap();
+                engine.flush().unwrap();
+            }
+            done.send(()).unwrap();
+        });
+        flushed.recv_timeout(HANG_GUARD).unwrap();
+        assert_eq!(engine.engine_stats().flushes, before + 4);
+        assert!(pool.lock().training);
+        trainer.release();
+    });
     pool.settle(core).unwrap();
     assert!(context.state.lock().unwrap().trained.is_some());
     assert!(context.active().is_none());
-    assert!(!dictionaries::starting(&context));
 }
 
 #[test]

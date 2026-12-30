@@ -87,7 +87,7 @@ impl Pool {
                     deadlines: std::collections::BTreeSet::new(),
                     tidies: std::collections::BTreeSet::new(),
                     train_check: std::collections::BTreeSet::new(),
-                    training: Trainer::Idle,
+                    training: false,
                     issued: 0,
                     reserved: 0,
                     mode: Mode::Working,
@@ -175,7 +175,7 @@ struct State {
     tidies: std::collections::BTreeSet<(Instant, u32)>,
     /// Keyspaces to ask whether a dictionary training is due, one at a time.
     train_check: std::collections::BTreeSet<u32>,
-    training: Trainer,
+    training: bool,
     /// Bytes requested since the pacing gather was chosen.
     issued: usize,
     /// Memory set aside for the tasks under way, beside what they have charged
@@ -279,13 +279,6 @@ impl Drop for Witness<'_> {
             self.0.tell_failure(self.1);
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Trainer {
-    Idle,
-    Shared,
-    Alone,
 }
 
 #[derive(Clone, Copy)]
@@ -410,14 +403,12 @@ impl State {
         self.reserved == 0
             && !matches!(self.tail, Tail::Checking)
             && (self.parked()
-                || self.planner.idle()
-                    && self.training == Trainer::Idle
-                    && self.train_check.is_empty())
+                || self.planner.idle() && !self.training && self.train_check.is_empty())
     }
 
     /// Whether a worker could begin something, memory permitting.
     fn has_work(&self) -> bool {
-        self.planner.ready() || self.training == Trainer::Idle && !self.train_check.is_empty()
+        self.planner.ready() || !self.training && !self.train_check.is_empty()
     }
 
     /// Whether a deadline comes before anyone wakes up.
@@ -912,45 +903,27 @@ impl Pool {
             return Some(Task::Tail(watch));
         }
         let mut drain = false;
+        let mut defer = false;
         if let Some(b) = self.budget {
             let used = core.chunks.ledger().totals().used();
             let free = b.usable.saturating_sub(used);
             let left = free.saturating_sub(s.reserved);
-            if s.training == Trainer::Alone {
-                return None;
-            }
-            // Share the pool if the trial fits beside current claims,
-            // one flush slot and the writer margin.
-            // Never wait for memory that only a writer or reader can free.
-            if s.training == Trainer::Idle
-                && let Some(&id) = s.train_check.first()
-                && free >= dictionaries::FIRST_ROOM
-                && left < dictionaries::FIRST_ROOM + b.slot + b.writer_margin
-                && let Some(space) = s.spaces.get(&id)
-                && dictionaries::starting(&space.context)
-                && dictionaries::due(
-                    &space.context,
-                    &space.catalog.pin(),
-                    space.silence.is_none(),
-                )
-                .is_some()
+            // Wait for promised build space before asking for a trial.
+            // A flush must still be able to claim the next piece.
+            if !s.training
+                && !s.train_check.is_empty()
+                && s.reserved != 0
+                && left < dictionaries::FIRST_ROOM + b.slot + core.rotation_budget()
             {
-                if s.reserved != 0 {
-                    #[cfg(test)]
-                    self.hooks.on_training_wait.run(());
-                    return None;
-                }
-                s.unpark();
-                s.training = Trainer::Alone;
-                s.train_check.pop_first();
-                s.reserved += b.slot;
-                return Some(Task::Train(id));
+                #[cfg(test)]
+                self.hooks.on_training_wait.run(());
+                defer = true;
             }
             scratch.limit_gather(b.cache);
             if left < b.slot && s.has_work() {
-                // Only wait for work already in flight, never for
-                // writers or for a reader to release a picture.
-                if s.reserved != 0 {
+                // Wait only for builds. A trainer already pays for its
+                // workspace and can lend its slot to the last builder.
+                if s.reserved > usize::from(s.training) * b.slot {
                     return None;
                 }
                 // With no sibling, let the output occupy the open
@@ -959,12 +932,12 @@ impl Pool {
                 let fixed = b.piece.max(crate::chunk::CHUNK_BYTES)
                     + scratch_bytes(core.target_block_compressed, core.memory_limit);
                 drain = !s.tables.is_empty();
-                if !drain && left < fixed {
+                if !drain && free < fixed {
                     s.mode = Mode::Parked;
                     self.done.notify_all();
                     return None;
                 }
-                scratch.limit_gather(b.cache.min(left.saturating_sub(fixed)));
+                scratch.limit_gather(b.cache.min(free.saturating_sub(fixed)));
             }
             s.unpark();
         }
@@ -972,8 +945,8 @@ impl Pool {
         // for flushes and merges, or when there is nothing else to do.
         let spare = s.planner.stop().is_none() && s.planner.running() + 1 < core.background_threads;
         let training = |s: &mut State| {
-            let id = (s.training == Trainer::Idle).then(|| s.train_check.pop_first())??;
-            s.training = Trainer::Shared;
+            let id = (!defer && !s.training).then(|| s.train_check.pop_first())??;
+            s.training = true;
             Some(Task::Train(id))
         };
         let piece = |s: &mut State| {
@@ -1123,7 +1096,7 @@ impl Pool {
                     s.planner.give_back(piece);
                 }
                 Some(Task::Train(id)) => {
-                    s.training = Trainer::Idle;
+                    s.training = false;
                     s.planner.set_hold_gather(id, false);
                 }
                 Some(Task::Tail(_)) => self.set_tail(&mut s, Tail::Off),
@@ -1143,22 +1116,27 @@ impl Pool {
         self.done.notify_all();
     }
 
+    /// A writer needs memory, or the only worker has a table to flush.
+    pub(super) fn training_blocked(&self, core: &Core) -> bool {
+        self.budget.is_some()
+            && (matches!(
+                self.relief.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ) || core.background_threads == 1 && core.cohorts.has_frozen())
+    }
+
     fn train_space(&self, core: &Core, id: u32) -> Result<(), CompactionError> {
         // Claim against one publication. A later flush must count towards
         // the next training even if this worker has yet to start sampling.
         let job = {
             let s = self.lock();
             s.spaces.get(&id).and_then(|space| {
-                // The trainer already holds one dispatch slot. Keep the
-                // others available even before their builds start charging.
-                let reserved = self.budget.map_or(0, |b| {
-                    if s.training == Trainer::Alone {
-                        debug_assert_eq!(s.reserved, b.slot);
-                        0
-                    } else {
-                        (s.reserved - b.slot).saturating_add(b.writer_margin)
-                    }
-                });
+                // Keep the trainer's own slot available to flush the
+                // next table. Other builds may have started since dispatch.
+                let reserved = s.reserved.saturating_add(core.rotation_budget());
+                if self.training_blocked(core) {
+                    return None;
+                }
                 core.claim_training(
                     space.catalog.pin(),
                     space.context.clone(),
@@ -1171,7 +1149,7 @@ impl Pool {
         let claimed = job.is_some();
         let changed = job.map_or(Ok(false), |job| core.train(job))?;
         let mut s = self.lock();
-        s.training = Trainer::Idle;
+        s.training = false;
         // Much can arrive during a training. Gathers then wait for the next.
         let again = s.spaces.get(&id).is_some_and(|space| {
             let still = space.silence.is_none();

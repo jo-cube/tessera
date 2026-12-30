@@ -11,8 +11,6 @@ pub(super) struct Budget {
     pub(super) piece: usize,
     pub(super) cache: usize,
     pub(super) slot: usize,
-    /// Room left to writers during ordinary dictionary training.
-    pub(super) writer_margin: usize,
 }
 
 impl Budget {
@@ -32,7 +30,6 @@ impl Budget {
             piece,
             cache,
             slot,
-            writer_margin: (limit / 8).min(64 << 20),
         }
     }
 }

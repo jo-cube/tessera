@@ -526,15 +526,18 @@ Under a limit the planner caps a gather's interval target at a quarter
 of the worker piece target. This lets a later fold release files as it
 advances without forcing small gathers to split into many files.
 
-Dictionary training normally leaves other workers their slots and writers
-`min(L / 8, 64 MiB)`. If a minimum trial fits alone but cannot also leave
-that margin, current reservations and one more slot, the first
-[training](#dictionary-training) runs alone after the current builds
-finish. Writers can fill the remaining table room, then wait for the
-usual flush or memory relief. If the trial wins,
-training keeps this priority until a trial sees enough input for a
-sample eight times the maximum dictionary size. A rejected first
-dictionary gets no such priority on later trials.
+[Dictionary training](#dictionary-training) leaves room for the current
+build reservations, one rotation and a slot to flush it. The trainer
+charges its workspace up front. When it holds the only reservation, a
+builder can use that slot to drain frozen tables or run with a smaller
+gather cache. Only other builds can delay this handoff.
+
+While writes continue, a trial that cannot fit its full sample and
+whole examples stays due. A publication or the quiet deadline can try
+again. Between stages the trainer checks for a writer seeking memory
+relief or a frozen table that needs the pool's only worker. Either
+interrupts the trial and restores the previous training history.
+Memory stays charged until the current stage returns.
 
 ## Checkpoints
 

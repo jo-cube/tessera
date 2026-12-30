@@ -281,9 +281,8 @@ on your workload.
 ### Waits
 
 Writers can wait for a writer stripe, room in the queue of
-frozen tables, an overlapping bulk write or memory relief. Flushes can
-continue during [early dictionary training](../ARCHITECTURE.md#wave-admission)
-when there is room for both. Under a tight limit they may have to wait.
+frozen tables, an overlapping bulk write or memory relief. Under a
+memory limit a flush can [use the trainer's slot](../ARCHITECTURE.md#wave-admission).
 A bulk write may have to drain earlier frozen tables, overlapping active
 keys and pending extensions of packed files. Readers can use the published inputs
 while new files are built. See [write visibility](../ARCHITECTURE.md#from-a-call-to-a-visible-write).

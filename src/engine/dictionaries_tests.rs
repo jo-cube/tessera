@@ -51,24 +51,30 @@ fn finish_training(engine: &Engine) {
 }
 
 #[test]
-fn writers_waiting_for_the_first_dictionary_resume_or_observe_shutdown() {
+fn memory_relief_interrupts_training_or_observes_shutdown() {
     use crate::ledger::Account;
     use crate::test_support::{HANG_GUARD, wait_until};
     enum Exit {
-        Trained,
+        Interrupted,
         Dropped,
         Closed,
         Panicked,
     }
-    for exit in [Exit::Trained, Exit::Dropped, Exit::Closed, Exit::Panicked] {
+    for exit in [
+        Exit::Interrupted,
+        Exit::Dropped,
+        Exit::Closed,
+        Exit::Panicked,
+    ] {
         let engine = Engine::in_memory(Options {
-            memory_limit: Some(32 << 20),
+            memory_limit: Some(64 << 20),
             background_threads: 2,
             ..Options::default()
         })
         .unwrap();
         let space = engine.keyspace("data").unwrap();
         let core = &engine.core;
+        core.waves.freeze_time();
         let panic = matches!(exit, Exit::Panicked);
         let trainer = core.hooks.before_dictionary.stop_then(1, move || {
             assert!(!panic, "training failed");
@@ -77,7 +83,7 @@ fn writers_waiting_for_the_first_dictionary_resume_or_observe_shutdown() {
         trainer.reached();
         // Fill the remaining writer room. Only the trainer can free it.
         let ledger = core.chunks.ledger();
-        let _pin = ledger.charge(Account::Retained, ledger.writer_limits().0 - ledger.used());
+        let pin = ledger.charge(Account::Retained, ledger.writer_limits().0 - ledger.used());
         let (send, wait) = std::sync::mpsc::channel();
         core.waves
             .hooks
@@ -119,7 +125,39 @@ fn writers_waiting_for_the_first_dictionary_resume_or_observe_shutdown() {
             }
         });
         wait_until(|| engine.engine_stats().build_workspace_bytes == 0);
+        if matches!(exit, Exit::Interrupted) {
+            assert!(due_of(&engine, &space).is_none());
+            drop(pin);
+            finish_training(&engine);
+            assert!(context_of(&engine, &space).active().is_some());
+        }
     }
+}
+
+#[test]
+fn a_single_worker_retries_training_after_flushing() {
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(64 << 20),
+        background_threads: 1,
+        ..Options::default()
+    })
+    .unwrap();
+    let space = engine.keyspace("data").unwrap();
+    let core = &engine.core;
+    core.waves.freeze_time();
+    let trainer = core.hooks.before_dictionary.stop();
+    fill(&engine, &space, 3, false);
+    trainer.reached();
+    let flush = core.hooks.before_flush_build.stop();
+    space.put(b"tail", b"after").unwrap();
+    assert_eq!(core.freeze_if(|_| true), Some(true));
+    trainer.release();
+    flush.reached();
+    assert!(due_of(&engine, &space).is_none());
+    flush.release();
+    finish_training(&engine);
+    assert!(context_of(&engine, &space).active().is_some());
+    assert_eq!(space.get(b"tail").unwrap().unwrap(), b"after");
 }
 
 #[test]
