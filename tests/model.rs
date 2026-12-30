@@ -579,15 +579,7 @@ impl Life<'_> {
             )
             .unwrap()
             .with_words(words);
-            {
-                let mut state = context.state.lock().unwrap();
-                state.active = Some(d);
-                state.trained = Some(crate::run::Trained {
-                    held: 1 << 30,
-                    due: 1 << 30,
-                    settled: true,
-                });
-            }
+            context.install_for_test(d);
             let changes: Vec<_> = values
                 .into_iter()
                 .enumerate()
@@ -762,7 +754,7 @@ fn fresh_rows(engine: &Engine, ks: &Keyspace, form: &RowForm) -> Vec<(Vec<u8>, V
         let context = engine.core.read_shared().keyspaces[&ks.id()]
             .dictionaries
             .clone();
-        context.state.lock().unwrap().active = Some(dict);
+        context.install_for_test(dict);
     }
     rows.insert(b"empty".to_vec(), vec![]);
     rows.insert(b"tiny".to_vec(), vec![0xff]);

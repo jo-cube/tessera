@@ -7,6 +7,20 @@ use crate::test_support::HANG_GUARD;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, mpsc};
 
+impl crate::run::DictionaryContext {
+    /// Tests of a particular encoding install the dictionary and its
+    /// training together, so the next flush cannot replace it.
+    pub(super) fn install_for_test(&self, dictionary: Arc<crate::run::SharedDictionary>) {
+        let mut state = self.state.lock().unwrap();
+        state.active = Some(dictionary);
+        state.trained = Some(crate::run::Trained {
+            held: 1 << 30,
+            due: 1 << 30,
+            settled: true,
+        });
+    }
+}
+
 enum Set<A, R> {
     Each(Arc<dyn Fn(A) -> R + Send + Sync>),
     Once(Box<dyn FnOnce(A) -> R + Send>),

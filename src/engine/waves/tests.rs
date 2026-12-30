@@ -975,7 +975,7 @@ fn packed_block_dictionary_trains_on_keys_and_refreshes_ordered_stripe() {
     e.core.hooks.after_build.once(move |piece| {
         assert_eq!(piece.kind, Kind::Fold);
         assert!(piece.of > 1);
-        context.state.lock().unwrap().active = Some(active);
+        context.install_for_test(active);
     });
     for value in [1, 2] {
         let mut batch = WriteBatch::new();
