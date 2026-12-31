@@ -211,6 +211,7 @@ fn an_ordinary_dictionary_is_reconsidered_without_room_for_whole_rows() {
             Arc::new(AtomicBool::new(true)),
             true,
             free - room,
+            true,
         )
         .unwrap();
     assert_eq!(job.sample, MIN_SAMPLE);
@@ -220,6 +221,43 @@ fn an_ordinary_dictionary_is_reconsidered_without_room_for_whole_rows() {
     assert!(!core.train(job).unwrap());
     assert_eq!(trainings.load(Ordering::Relaxed), before + 1);
     assert_eq!(context.active().unwrap().id, current.id);
+}
+
+#[test]
+fn a_quiet_store_can_compare_forms_before_the_block_sample_is_full() {
+    let limit = 96 << 20;
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(limit),
+        ..Options::default()
+    })
+    .unwrap();
+    let space = engine.ks();
+    let mut rows = WriteBatch::new();
+    for i in 0..24_000u32 {
+        rows.put(&space, &i.to_be_bytes(), &value(i, 1, false));
+    }
+    engine.ingest_sorted(&rows).unwrap();
+    finish_training(&engine);
+    let context = context_of(&engine, &space);
+    let core = &engine.core;
+    let free = limit - core.chunks.reserve_limit() - core.chunks.ledger().used();
+    let claim = |at_rest| {
+        context.state.lock().unwrap().trained = None;
+        core.claim_training(
+            core.waves.picture(space.id()).unwrap(),
+            context.clone(),
+            Arc::new(AtomicBool::new(true)),
+            true,
+            free - FIRST_ROOM,
+            at_rest,
+        )
+        .unwrap()
+    };
+    let busy = claim(false);
+    assert_eq!((busy.sample, busy.examples), (2 * MIN_SAMPLE, 0));
+    drop(busy);
+    let quiet = claim(true);
+    assert_eq!((quiet.sample, quiet.examples), (MIN_SAMPLE, MIN_SAMPLE));
 }
 
 /// Record bytes that must have arrived for the next training while writes go

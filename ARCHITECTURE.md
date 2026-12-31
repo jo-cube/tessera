@@ -355,6 +355,10 @@ files as soon as sampling finishes.
 
 Under a memory limit, the block sample and the allowance for whole rows
 each need at least 1 MiB, or all the available decoded data if smaller.
+While writes or builds continue, the block sample has first claim.
+Once writers pause and the last build releases its reservation, the
+trainer can use the writer allowance. It keeps a flush slot free and
+gives blocks and whole rows equal space if both minimum samples fit.
 If only the block sample fits, training can still adopt, refresh or
 retire an ordinary dictionary. A keyspace using words keeps its
 dictionaries and key ranges until both forms can be compared.
@@ -542,7 +546,7 @@ of the worker piece target. This lets a later fold release files as it
 advances without forcing small gathers to split into many files.
 
 [Dictionary training](#dictionary-training) leaves room for unfinished
-pieces, a flush slot and `min(L / 8, 64 MiB)` for writers. After publication, only
+pieces, a flush slot and, during writes or builds, `min(L / 8, 64 MiB)` for writers. After publication, only
 the bytes still held by a piece count against the training budget.
 The trainer charges its workspace up front. When it holds the only
 reservation, a builder can use that slot to drain frozen tables or run

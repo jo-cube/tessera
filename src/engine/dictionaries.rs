@@ -397,6 +397,7 @@ impl Core {
         live: Arc<AtomicBool>,
         still: bool,
         reserved: usize,
+        at_rest: bool,
     ) -> Option<Training> {
         if self.encoding.codec != crate::run::Codec::Zstd || !live.load(Ordering::Acquire) {
             return None;
@@ -425,7 +426,18 @@ impl Core {
         if self.memory_limit.is_some() && sample < minimum {
             return None;
         }
-        let sample = sample.max(minimum);
+        // With the writers' allowance available, give each form the
+        // same sample. Only the blocks need a second copy for flattening.
+        let sample = if at_rest {
+            let both = (available / 3).min(available.saturating_sub(scratch) / 2);
+            if both >= minimum {
+                sample.min(both)
+            } else {
+                sample
+            }
+        } else {
+            sample.max(minimum)
+        };
         // Leave room for whole records even if every block must be
         // expanded or sliced. Only charge the extra space when used.
         let base = sample.saturating_add(sample.max(scratch));

@@ -1124,8 +1124,19 @@ impl Pool {
             s.spaces.get(&id).and_then(|space| {
                 // A published piece can still hold its dispatch slot while
                 // dropping inputs. Its remaining bytes are already charged.
+                let at_rest = self.budget.is_some_and(|b| {
+                    s.reserved == b.slot
+                        && s.deadlines.is_empty()
+                        && s.tables.is_empty()
+                        && matches!(s.tail, Tail::Off)
+                });
                 let reserved = self.budget.map_or(0, |b| {
-                    (s.planner.running() * b.slot).saturating_add(b.training_reserve)
+                    if at_rest {
+                        // Keep a flush slot in case writes resume.
+                        b.slot
+                    } else {
+                        (s.planner.running() * b.slot).saturating_add(b.training_reserve)
+                    }
                 });
                 core.claim_training(
                     space.catalog.pin(),
@@ -1133,6 +1144,7 @@ impl Pool {
                     space.live.clone(),
                     space.silence.is_none(),
                     reserved,
+                    at_rest,
                 )
             })
         };
