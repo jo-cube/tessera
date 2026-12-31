@@ -66,15 +66,18 @@ have no equivalents.
 ### Gains and costs
 
 We compared in-memory stores on public data with default options. After
-packing finished, 0.8.0 needed 2.5× as much space for timetable departures,
-1.6× for adverse event reports, 1.2× for scholarly works and 1.1× for
-vulnerability records. Company facts took the same space. Random masks
-took 5% more with this release. With four writers, row acceptance was
-usually 1.2–2.5× faster, but 10–20% slower for large text documents.
-At rest, reads were about as fast or faster for many small structured
-records. They took 1.2–1.6× as long for departures, works and event
-reports. Alongside steady writes, reads were faster in almost every case.
-Loads usually used 1.2–1.8× as much CPU time and up to 4× for the largest
+packing finished, 0.8.0 needed 2.6× as much space for timetable departures,
+1.6× for adverse event reports and about 1.2× for both scholarly works
+and vulnerability records. Company facts took the same space. Random
+masks took 5% more with this release. With four writers, Tessera usually
+accepted 1.4–2.5× as many rows per second as 0.8.0. For large text
+documents, throughput was unchanged or up to 10% lower. With one writer,
+gains were smaller, reaching about 1.5× at most. At rest, reads were
+about as fast or faster for many small structured records. They took
+1.1–1.6× as long for departures, works, event reports and random masks.
+Alongside steady writes, reads were usually faster, but single reads of
+departures and random masks took 1.2–1.4× as long. Loads usually used
+1.2–1.7× as much CPU time as 0.8.0 and up to 4× for the largest
 documents. Peak memory during loading reached 1.5× that of 0.8.0.
 Packing finishes later because some work waits for a lull in writes.
 
