@@ -73,6 +73,10 @@ writers wait for workers to free space. A pause gives workers time to
 merge files, learn compression dictionaries and pack more data. They
 cannot free versions still held by a snapshot.
 
+Under a tight `memory_limit`, loading a second, unlike kind of record
+into the same keyspace can fail with `MemoryLimit` even if the packed
+data would fit, so [use separate keyspaces](#laying-out-data).
+
 - `InvalidInput` for a [record](#limits) means the key, value or full
   charge exceeds a limit, even on replacement. Splitting the batch
   cannot fix that record.
