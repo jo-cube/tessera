@@ -1,27 +1,32 @@
 # Architecture
 
-Tessera orders updates in two places. In a memtable, sequence numbers
-distinguish versions of a key. In published files, the order of the rows
-in the catalog determines which copy wins. A reader must see the same
-answer across the transition. A checkpoint must preserve both kinds of
+All writers share one ordered write buffer, the **active memtable**.
+Sequence numbers distinguish versions of a key within a table. Once
+workers turn a table into sorted files, the order of [catalog rows](#catalog)
+determines which copy wins. Readers must see the same answer across
+that change. A [checkpoint](#checkpoints) must preserve both kinds of
 order, even halfway through a rewrite.
 
 ## Data flow
 
 ```text
-write → active tables → frozen cohort ── ordered extension ──┐
-                                  └─ waiting rows → gather ─┤
-                                      ↺ merge               ↓
+write → active table → frozen table ── ordered extension ─────┐
+                                    └─ waiting rows → gather ┤
+                                         ↺ merge             ↓
 bulk write → private packed files ───────────────────→ packed stripes
-                                                        ↺ fold
+                                                         ↺ fold
 ```
 
 A file here is an immutable object in RAM. Only a checkpoint needs a
-filesystem. The [public handles](src/engine/handle.rs) share one
-[core](src/engine.rs) with one shared write table, a keyspace directory
-and a worker pool. Follow a write through [publication](#catalog), then
-look at [reads](#reads-and-caches), [memory](#memory-accounting) and
-[recovery](#checkpoints).
+filesystem. A **row** is a set of files with disjoint key ranges.
+[Waiting rows](#waiting-runs) separate keys from value pages. A **merge**
+combines keys and a **gather** packs the surviving records together.
+A packed row is a **stripe**. A **fold** combines stripes or rewrites one.
+
+The [public handles](src/engine/handle.rs) share a [core](src/engine.rs)
+with the write buffer, a keyspace directory and a [worker pool](#workers).
+See [reads](#reads-and-caches) for how readers keep files alive and
+[memory accounting](#memory-accounting) for how the engine charges them.
 
 ## From a call to a visible write
 
@@ -35,18 +40,19 @@ Reusing the name creates a distinct keyspace.
 1. Validate the engine and [batch](src/engine/batch.rs). Count each
    operation at the full [record charge](docs/guide.md#limits). A large
    batch can take the [bulk path](#bulk-publication).
-   The independent operations of `write_each` use the same insertion
-   path in groups that fit the rotation target, in input order.
-2. Take one writer stripe, chosen by thread. Check closure, worker health,
+   [`write_each`](docs/guide.md#retrying-independent-operations) always
+   takes the table path, one group at a time.
+2. Take one of 16 locks, called writer stripes. A thread uses the same
+   stripe regardless of key. Check closure, worker health,
    keyspace liveness, overlapping ingestion and [memory](#wave-admission).
    Release the stripe before waiting for relief, a rotation or the bulk
    gate. Recheck on each retry.
 3. Reserve the group's bytes and consecutive row numbers together. Copy
    each key and value into [pooled pages](src/memtable/shared/arena.rs).
-   Each stripe fills one open page. Readers borrow sealed bytes directly
-   and take a short read lock to inspect an open page. All stripes
-   together have at most one chunk open. Records too large to share a
-   page with a peer use exact allocations.
+   Each writer stripe fills one open page. Readers borrow sealed bytes directly
+   and take a short read lock to inspect an open page. The open pages
+   together hold at most one [chunk](src/chunk.rs) worth of bytes. A
+   record larger than half a page uses an exact allocation.
 4. Each [radix tree](src/memtable/shared.rs) edge names a fork or a row.
    A writer changes one edge per insertion. A failed compare and exchange
    resumes at that edge. Growing a parent above an edge preserves the
@@ -54,14 +60,16 @@ Reusing the name creates a distinct keyspace.
 
 ### Visibility
 
-The last row of a group holds its stamp. After all links are in place,
-the writer marks this row ready and adds the group length to the engine
-clock. It tries to install the resulting number in the empty stamp.
-A reader that finds a ready group without a stamp makes the same offer.
-Only one offer wins. The rest leave gaps. A stalled writer holds up
-neither a reader nor publication by other writers. The clock stops at
-2^63. Concurrent offers can overshoot internally, but no reader sees a
-higher number and no group can use part of its interval.
+The last record of a group holds its publication number, or stamp.
+After linking every record, the writer marks the last one ready and adds
+the group length to the engine clock. It tries to install the result in
+the empty stamp. A reader that finds a ready group without a stamp
+makes the same offer.
+Only one offer wins. The rest leave gaps. A group can publish while an
+earlier writer is still working. The clock stops at 2^63. A write that
+runs out of numbers before it can publish panics. Concurrent offers can
+overshoot internally, but readers see at most 2^63. No group can use
+part of its interval.
 
 A snapshot takes one clock reading. A group still linking cannot get a
 number that low. An earlier offer can still win, so a reader resolves
@@ -84,27 +92,30 @@ writer stripes. Sorting unsorted input by stored key and then by descending
 operation index lets it keep the final operation per key. Sorted input can
 avoid staging keys until overlap checks need them.
 
-Before publication, older frozen cohorts must finish, even disjoint ones
-that could be extending a stripe. An active copy of a batch key would
-hide the new file. If draining once leaves an overlap, a gate keeps
-writers from replacing those keys again. The final drain can hold back
-freezes. Memory relief releases the gates and requires fresh checks.
+Before publication, older [frozen tables](#rotation-and-flush) must
+finish, even disjoint ones that could be extending a stripe. An active
+copy of a batch key would hide the new file. If draining once leaves an
+overlap, a gate keeps writers from replacing those keys again. The final
+drain can hold back freezes. Memory relief releases the gates and requires fresh checks.
 
 [Pool::ingest](src/engine/waves.rs) checks for failure under the scheduler
 lock before allocating one sequence for the batch. It installs the affected
-pictures together, changes the directory version and advances the clock under the picture map lock. It advances the published sequence
-only if the preceding sequence was already covered. Otherwise an earlier
-unrelated write could still be in an active table.
+[catalog pictures](#catalog) together, changes the directory version
+and advances the clock under the picture map lock. It extends the sequence
+covered by files only if the preceding sequence was already covered.
+An earlier unrelated write could still be in the active table.
 
 ## From tables to files
 
 ### Rotation and flush
 
-When the next reservation would exceed the target, `Core::freeze_cohort`
-takes all writer stripes, seals the active pages and installs an empty
-successor. The [queue](src/engine/cohorts.rs) keeps frozen tables visible,
-oldest cohort first. Normal rotation permits two
-frozen cohorts. Recovery can start with more. A table waiting for publication
+When a reservation would overflow a nonempty table or exceed its
+[rotation target](docs/options.md#memtable_size), the writer takes all
+writer stripes. `Core::freeze_cohort` seals the active pages and installs
+an empty successor. Each frozen table and its per-keyspace byte counts
+form a **cohort**. The [queue](src/engine/cohorts.rs) keeps frozen tables
+visible, oldest first. Normal rotation permits two frozen cohorts.
+Recovery can start with more. A table waiting for publication
 and a published table still being released have separate progress markers.
 
 If a rotation fills the queue and the waiting-file ceiling prevents the
@@ -119,7 +130,7 @@ writer to advance the gather.
 
 The first [flush worker](src/engine/waves/flush.rs) chooses slices outside
 the scheduler lock. In cohort order it records each keyspace's high key,
-including deletions. An input wholly above that high key can extend
+including deletions. An input wholly above the previous high key can extend
 packed data. With no previous high key, the worker samples write sequences
 in key order to predict an append. That prediction affects the destination,
 never the order of updates. Each slice walks the frozen tree, strips keyspace
@@ -138,16 +149,17 @@ with separately encoded values. Small values can fit directly in an
 address field. Otherwise a reference selects a source, page and slot.
 Deletes and empty values use no page. [Value pages](src/run/waiting/values.rs)
 hold up to 64 slots. A dictionary lets the flush aim for 4 KiB. Without
-one, it starts at 32 KiB to give the compressor more history. A page
-that Zstandard cannot shrink brings the next target down to 4 KiB until
-compression pays again. Fixed-width values can use shorter pages and a
-large value can occupy a page alone.
+one, it starts at 32 KiB to give the compressor more history. If a page
+fails to shrink, the next compression target drops to 4 KiB until a page
+shrinks again. Fixed-width values can use shorter pages. A large value
+can occupy a page alone.
+
 With a [word dictionary](#dictionary-training), flush packs the values
 before cutting pages. Readers keep the key until the value is decoded,
 since a field can reuse its digits. The keys keep original lengths.
 Slots 1 through 63 use a directory of packed ends, leaving slot 0 for
-a large value alone.
-Inline values, empty values and deletes keep their usual representation.
+a large value alone. Inline values, empty values and deletes keep their
+usual representation.
 
 A **merge** combines eight available neighbouring rows at the same merge
 level, for up to two levels. It assigns new local source numbers to
@@ -162,11 +174,11 @@ Waiting inputs arrive oldest first, so the last input wins a tie.
 
 ### Runs
 
-A packed row, or **stripe**, holds disjoint [runs](src/run/mod.rs). Each
-run holds strictly increasing user keys, each with a value or tombstone.
-The index stores an upper separator for each block, strictly below the
-next block's first key. Only the first separator reaching a lookup key
-can identify a matching block.
+A packed stripe holds disjoint [runs](src/run/mod.rs). Each
+run holds strictly increasing user keys, each with a value or a deletion
+marker (tombstone). The index stores an upper separator for each block,
+strictly below the next block's first key. Only the first separator
+reaching a lookup key can identify a matching block.
 
 The [builder](src/run/builder.rs) measures compressed output, can recut
 its first substantial block and adapts later cuts to the observed ratio.
@@ -214,8 +226,8 @@ offset in each short column. A jump can recover the offset from a
 restart. No field can refer outside its block or the current key. Deletes
 use ordinary blocks.
 
-A **fold** combines packed stripes. [Packed inputs](src/run/merge.rs)
-arrive newest first, so the first equal key wins. When rewriting one
+During a fold, [packed inputs](src/run/merge.rs) arrive newest first,
+so the first equal key wins. When rewriting one
 stripe, the [fold builder](src/engine/catalog/build.rs) can reuse whole
 interior files. When combining several at the bottom it can copy an
 oversized single-record frame if its encoding and dictionary still fit.
@@ -239,10 +251,10 @@ decode. See [the run format](src/run/mod.rs) for the frame and index layout.
 
 The [catalog](src/engine/catalog.rs) exposes one immutable **picture**
 per keyspace with published data. It orders rows from oldest to newest.
-A row holds files with disjoint key ranges. Several rows may hold the
-same key. An ordered extension may go below waiting rows only when its
-keys are above their high keys. Overlapping bulk input seals earlier
-waiting work and takes its place as an already gathered part.
+Several rows may hold the same key. An ordered extension may go below
+waiting rows only when its keys are above their high keys. Overlapping
+bulk input seals earlier waiting work and takes its place as an already
+gathered part.
 
 ### Publishing an interval
 
@@ -287,6 +299,9 @@ started can finish. Without a memory limit, a gather opened at the waiting
 ceiling targets smaller intervals so more workers can finish the oldest
 reservation together. The wave's table count is the largest contribution
 from any one keyspace. Its cost and record thresholds span keyspaces.
+With a memory limit, the [gather cache](#wave-admission) caps the table
+count at one page slot per table, with at least one table allowed.
+Larger records can trigger an earlier gather.
 
 Normally a wave can reserve an eighth of the raw weight of stripes and
 waiting records, with a floor of one table before the configured caps.
@@ -324,52 +339,79 @@ Neither mechanism makes writes durable.
 
 ### Dictionary training
 
+With Zstandard, Tessera compares two ways to encode values. **Ordinary
+blocks** can share fields across records using [columns](#runs). **Word blocks**
+replace common text and number formats within each value with short
+codes. An ordinary block can use a shared compression
+dictionary or none. A word block needs both a word list and a compression
+dictionary. A keyspace can use either form throughout or switch at key
+boundaries. The worker can compare them in the same training run.
+
+#### When to train
+
 One worker at a time [trains](src/engine/dictionaries.rs) for a live
-keyspace using Zstandard. It [samples](src/engine/catalog/sampling.rs)
-packed and waiting data in bounded chunks. It holds out the first place
-and every tenth thereafter for scoring, then mixes the training chunks. This spreads files and key ranges across the prefix
-FastCover trains on and the tail it uses to compare results.
+keyspace. Without an active dictionary, a keyspace needs at least 1 MiB
+of stored data to qualify. The worker counts input weight, including
+bytes reconstructed from shared fields. Its target sample is one
+sixteenth of that weight, clamped to 1–32 MiB and capped at the input
+weight. Another trial is due when incoming bytes reach the larger of
+the previous input weight and sixteen times its target sample.
 
-The ordinary comparison includes a share of [dictionary and prepared table
-memory](src/run/dictionary.rs). A candidate must beat plain encoding by
-more than 2% and still beat the current choice after raising the
-candidate's estimate and lowering the current one by 2% each. The engine
-can also retire an active dictionary.
+A pause also allows a trial after growth of at least a quarter. Growth
+uses stored bytes when both forms are in use and input weight otherwise.
+A trial on waiting files or multiple stripes earns another comparison
+once the data forms one packed stripe with no job in progress. A fresh
+arrival during that comparison cancels it. A pending trial can defer a
+gather unless flush pressure requires progress. On recovery, a keyspace
+with an active dictionary uses the recovered files as its baseline.
 
-The sample budget and the turnover threshold use original lengths,
-including bytes reconstructed when reading a value. The worker takes
-at most the available decoded bytes. The compact target is a sixteenth
-of stored bytes. During growth the worker tries at least the incumbent's
-size, subject to a ceiling of one eighth of the sample and the dictionary
-size limits. On a single packed stripe it tries the ceiling even when the
-files have shrunk. If the compact target is smaller, it also tries that
-size and the minimum for ordinary dictionaries. It trains once per
-distinct size and chooses the lowest qualifying memory cost.
+#### Sampling and memory
 
-The worker samples an ordinary block directly, including any column or
-series encoding. A large singleton can supply several bounded slices.
-For waiting records and word blocks, the [run builder](src/run/builder.rs)
-packs a sample of adjacent rows without a dictionary. The worker takes
-the blocks the builder chose, before frame compression. It releases the
-files as soon as sampling finishes.
+The worker [samples](src/engine/catalog/sampling.rs) adjacent records
+from packed and waiting data in proportion to input weight. The first
+sampled group and every tenth thereafter are held out for scoring. The
+worker mixes the remaining chunks so Zstandard's FastCover trainer sees
+different files and ranges in both training and evaluation.
+
+The block sample cannot exceed the available decoded bytes. The worker
+takes ordinary blocks directly, including any columns. Large single
+records can supply several slices. For waiting records and word blocks, the
+[builder](src/run/builder.rs) packs neighbouring records without a
+dictionary. The worker samples the result before compression and releases
+the files when sampling finishes.
 
 Under a memory limit, the block sample and the allowance for whole rows
-each need at least 1 MiB, or all the available decoded data if smaller.
-While writes or builds continue, the block sample has first claim.
-Once writers pause and the last build releases its reservation, the
-trainer can use the writer allowance. It keeps a flush slot free and
-gives blocks and whole rows equal space if both minimum samples fit.
-Each keyspace that lacked room during other work gets one more check
-then. A shortened trial runs again only if more whole rows fit or the
-usual growth, turnover or packing rules call for it.
-If only the block sample fits, training can still adopt, refresh or
-retire an ordinary dictionary. A keyspace using words keeps its
-dictionaries and key ranges until both forms can be compared.
+each need at least 1 MiB or the sample target if smaller. During writes
+or builds the block sample has first claim. When the pool has no other
+reservations, pending tables, writer deadlines or active-table watch,
+the trainer can use the [writer allowance](#wave-admission). It divides
+space equally if both minimum samples fit. The pool rechecks trials
+that lacked room. A shortened trial runs again only if more whole rows
+fit or the usual triggers apply.
 
-Whole examples use a separate allowance, including keys and offsets.
-A quarter is reserved for held-out rows. These places can extend into
-following blocks up to a raw block's worth of neighbours. None of those
-neighbours supply training text. A pilot [word table](src/run/words.rs)
+With blocks alone, training can still adopt, refresh or retire an
+ordinary dictionary. A keyspace already using words keeps its choices
+until both forms can be compared.
+
+#### Choosing dictionaries
+
+The ordinary trial charges each candidate for its share of
+[dictionary and prepared table memory](src/run/dictionary.rs). It must
+save more than 2% over plain encoding. To replace a dictionary the trial
+must also win after raising its estimate and lowering the current cost
+by 2% each.
+
+The compact dictionary target is a sixteenth of stored bytes. During
+growth the worker tries at least the current dictionary size, subject
+to a ceiling of one eighth of the block sample budget. Sizes stay between
+16 and 512 KiB. On one settled stripe it tries the ceiling. If the
+compact target is smaller, it also tries that target and the minimum
+for ordinary dictionaries. Each distinct size gets one trial.
+
+Whole records have a separate allowance for keys, values and offsets.
+A quarter goes to held-out rows. A group can extend into following blocks
+to collect neighbours for comparison. These groups supply no training
+text. A pilot [word table](src/run/words.rs)
 must shrink a held-out value before the worker learns from the full
 training examples.
 
@@ -389,27 +431,33 @@ covers frequent eight-byte strings. A string scores once per window and
 stops scoring after selection. Even a section with no new matches leaves
 room for later sections. One dictionary ID covers both tables.
 
-To compare layouts, the worker packs the same held-out rows for each
-choice, ending the open block and restarting column probes between
-places. It counts stored bytes including a proportional share of the
-serialized dictionary. The same 2% allowance applies to both layouts
-and to extensions of a word list. An incumbent must earn its place
-against ordinary encoding during growth. On a packed stripe refresh
-the challenger must cover the allowance on both estimates.
+#### Choosing key ranges
+
+The worker sorts held-out groups by key, trimming overlaps. It packs
+the same rows for each layout, ending the open block and restarting
+column probes between groups. It counts stored bytes including a
+proportional share of the serialized dictionary. The same 2% allowance
+applies to both layouts and to extensions of a word list. During growth,
+the current word list must still beat ordinary encoding. On a packed
+stripe refresh, a replacement must cover the allowance on both estimates.
 Word blocks have a [smaller target](docs/options.md#block_size).
 
-The same trials give the cost of each place in key order. The worker
+The trials give the cost of each group in key order. The worker
 keeps the cheapest sequence ending in each form, charging 2% of the
 better single form's total for each switch. Using both forms must still
 save 2% after paying for both dictionaries. A switch uses the shortest
-prefix of the next place that separates it from the preceding place.
+prefix of the next group that separates it from the preceding group.
 The worker also scores keeping the current cuts. They have already
 paid the switching cost, but both dictionaries must still earn their
 place. Moving the cuts must cover the replacement margin. Flushes,
-sorted batches, gathers and folds start a new file at each switch. A file
+bulk batches, gathers and folds start a file at each switch. A file
 crossing a cut or using the wrong dictionary for its range counts as
 stale. A running job publishes its original interval even if the cuts
-change, then the pool checks the resulting stripe.
+change, then the pool checks the resulting stripe. A bulk write also
+checks for stale files at publication. Old files retain their dictionaries
+until the last reference drops.
+
+#### Reading and reusing words
 
 Each value stands alone. A word supplies the text before a number and
 its spelling rule, or the remaining text. An unknown word travels inline.
@@ -427,22 +475,6 @@ is a shorter prefix, it replaces newly known inline spellings with their
 codes and repacks values kept whole. Other list changes require reconstructing
 every winning value. Whole frames still require the same dictionary ID.
 Readers reconstruct just the selected values into reusable scratch.
-Recovery checks the spellings, references, counts and original lengths
-without reserving the claimed output size. Later reads rely on the frame
-checksum and the checked representation.
-
-Growth or turnover can trigger a new trial. At a pause, a quarter more
-input earns another look. Once both forms are in use, this growth check
-uses stored bytes, since a new range can dominate space while accounting
-for little input. A pause can defer gathers for
-a fresh sample, unless flush pressure requires progress. A trial that
-saw waiting files or several stripes gets one more comparison when the
-files form a single packed stripe. A new publication during that comparison
-cancels the result. Recovery
-counts growth from the picture in the checkpoint. A new choice affects
-later builds. A bulk batch that finishes after a change flags files
-using an earlier dictionary for the same refresh as existing stripes. Old files retain their own
-dictionaries until the last reference drops.
 
 ## Reads and caches
 
@@ -488,9 +520,9 @@ after pinning and can continue, as can snapshots.
 
 The [ledger](src/ledger.rs) tracks charges by owner. An active table
 charges allocated index pages and buys arena [credit](src/memtable/credit.rs)
-in 64 KiB steps. Freezing returns
-unused credit. Publication moves the exact table charge to retained
-memory until the last reference drops. Build output moves to run storage.
+in 64 KiB steps. Freezing returns unused credit. Publication moves the
+table charge to retained memory until the last reference drops. Build
+output moves to run storage.
 A concurrent sample can count a transfer twice. Directory charges cover
 live keyspace entries and their shared state, planner map capacity and
 immutable catalog pages. Each packed run pays once for its shared header.
@@ -505,7 +537,7 @@ precise sum. With a limit, idle reader buffers across threads can keep up
 to one sixteenth of the ordinary writer ceiling.
 
 Spare buffers, active readers, checkpoint buffers, thread stacks
-and allocator overhead also affect [resident memory](docs/performance.md#sizing-a-store).
+and allocator overhead also affect [resident memory](docs/performance.md#process-memory).
 
 ### Wave admission
 
@@ -549,27 +581,30 @@ of the worker piece target. This lets a later fold release files as it
 advances without forcing small gathers to split into many files.
 
 [Dictionary training](#dictionary-training) leaves room for unfinished
-pieces, a flush slot and, during writes or builds, `min(L / 8, 64 MiB)` for writers. After publication, only
-the bytes still held by a piece count against the training budget.
+pieces and a flush slot. During writes or builds it also reserves
+`min(L / 8, 64 MiB)` for writers. Once a piece publishes, only the
+bytes it still holds count against the training budget.
 The trainer charges its workspace up front. When it holds the only
 reservation, a builder can use that slot to drain frozen tables or run
 with a smaller gather cache. Only other builds can delay this handoff.
 
 ## Checkpoints
 
-The [manifest](src/engine/checkpoint/manifest.rs) is version 10,
-[packed runs](src/run/mod.rs) version 9 and [tables](src/engine/checkpoint/tables.rs)
-version 3. Dictionary files (`TSRDICT3`) store the ordered word spellings
-after the compression dictionary under the same checksum. Recovery
+`CURRENT` is version 2, the [manifest](src/engine/checkpoint/manifest.rs)
+version 10, [packed runs](src/run/mod.rs) version 9 and
+[tables](src/engine/checkpoint/tables.rs) version 3. Dictionary files
+(`TSRDICT3`) store the ordered word spellings after the compression
+dictionary under the same checksum. Recovery
 rebuilds the lookup tables. When a keyspace uses both forms, an optional
 manifest flag adds the other dictionary ID and the keys where the form
 switches. Files alone cannot locate a switch in a gap or distinguish
-an older dictionary from one still in use during a fold. See [directory layout and recovery decisions](docs/guide.md#opening-and-backups)
+an older dictionary from one still in use during a fold. See
+[directory layout and recovery decisions](docs/guide.md#opening-and-backups)
 and [migration](docs/releases.md#moving-to-a-new-format).
 
 1. [Serialize checkpoints](src/engine/handle.rs) and read the committed
    manifest, if present. The [writer](src/engine/checkpoint/write.rs)
-   pins published pictures, schedules, frozen cohorts and active views
+   pins published pictures, schedules, frozen cohorts and the active table
    under all writer stripes and shared metadata at one sequence ceiling.
    It releases those locks before file I/O.
 2. Check the saved [schedule](src/engine/waves/persist.rs) against the
@@ -580,8 +615,9 @@ and [migration](docs/releases.md#moving-to-a-new-format).
    packed and waiting files concurrently. It joins every writer before
    syncing the data directory and records results in catalog order.
 3. For each unflushed cohort, carry forward its previous table files
-   if all have the recorded lengths. Add a file for newer live records
-   if needed. Otherwise rewrite the cohort from its pinned views. Once
+   if all have the recorded lengths. Add a file for later changes
+   if needed, including deletion markers. If a file is missing or its
+   length differs, rewrite the cohort from its pinned table. Once
    published, its files in the catalog take the place of these tables.
 4. Sync new data and the data directory, encode and decode the manifest,
    then sync it and the directories leading to it. Write the generation
@@ -590,20 +626,24 @@ and [migration](docs/releases.md#moving-to-a-new-format).
    Only then try to reclaim files outside the new and previous generations. See
    [commit outcomes](docs/guide.md#durability-checkpoints-and-recovery).
 
-[Recovery](src/engine/checkpoint/recover.rs) checks the manifest version
-before interpreting the rest of the header. It loads dictionaries and
-opens each [packed run](src/run/reader/checkpoint.rs) once per backing.
+[Recovery](src/engine/checkpoint/recover.rs) checks the length, version and
+checksum of `CURRENT` before following its generation. It checks the
+manifest version before interpreting the rest of the header. It verifies
+file checksums, loads dictionaries and opens each
+[packed run](src/run/reader/checkpoint.rs) once per backing.
 The frames, index and footer are stored verbatim. Logical size, payload,
 largest block, sample weight, raw bytes and column expansion follow,
-then the tombstone flag and the width and bytes of the
-[settled block counts](src/run/settled.rs).
+then the tombstone flag, the width and bytes of the
+[settled block counts](src/run/settled.rs) and the original run length.
 [Waiting files](src/run/waiting/persist.rs) already contain the weights,
-restart index and page directories. Recovery reads them in parallel and
-links key streams to pages in manifest order.
+restart index and page directories. Recovery can read files in parallel
+[without a memory limit](docs/options.md#background_threads). It links
+key streams to pages in manifest order.
 
-In unit tests each checkpoint also goes through the full record walk.
-It checks keys, filters, word lengths, overlapping page copies and the
-stored counts against the decoded records.
+Opening checks file structure and uses the saved indexes, filters and
+counts without decoding every record. Reads check frame checksums on
+access. Unit tests also walk the records to check keys, filters, word
+lengths, overlapping page copies and stored counts.
 
 Recovery rejects a clock beyond the [last sequence number](#visibility).
 It resumes above the saved clock, including unused numbers, and
