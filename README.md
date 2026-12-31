@@ -26,9 +26,10 @@ tessera = { git = "https://github.com/jo-cube/tessera.git", tag = "v0.8.0" }
 
 Requires Rust 1.89+ and a C compiler for bundled Zstandard. See the
 [MIT license](LICENSE) and [supported platforms](docs/releases.md#supported-platforms).
-**Upgrading to 0.8.0 from 0.7.0 or earlier requires a fresh directory.**
-Follow the [migration procedure](docs/releases.md#moving-to-a-new-format)
-before switching versions.
+Use the documentation at your chosen Git tag.
+**Upgrading a store past 0.8.0 requires a fresh directory.**
+Read the [compatibility notes](CHANGELOG.md#compatibility-with-080)
+and [migration procedure](docs/releases.md#moving-to-a-new-format) first.
 
 ## Quick start
 
@@ -65,11 +66,12 @@ See also [materialized views](examples/materialized_view.rs),
 
 ## Planning a deployment
 
-Allow RAM for writes, readers and background builds alongside the compressed
-data. Use the [sizing procedure](docs/performance.md) to estimate peak use.
-For recovery, keep a replayable input or a separate backup. See
-[checkpoint outcomes](docs/guide.md#durability-checkpoints-and-recovery)
-and [platform and storage limits](docs/releases.md#limitations).
+[Choose key order and batch sizes](docs/guide.md#laying-out-data) for
+the queries you run most. [Measure peak memory](docs/performance.md#sizing-a-store)
+during loading and recovery. Keep a separate backup and enough input to
+replay writes since the [last checkpoint](docs/guide.md#durability-checkpoints-and-recovery),
+including writes that overlapped it. Check the
+[platform and storage limits](docs/releases.md#limitations).
 
 ## Where to go next
 
