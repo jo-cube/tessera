@@ -359,6 +359,9 @@ While writes or builds continue, the block sample has first claim.
 Once writers pause and the last build releases its reservation, the
 trainer can use the writer allowance. It keeps a flush slot free and
 gives blocks and whole rows equal space if both minimum samples fit.
+Each keyspace that lacked room during other work gets one more check
+then. A shortened trial runs again only if more whole rows fit or the
+usual growth, turnover or packing rules call for it.
 If only the block sample fits, training can still adopt, refresh or
 retire an ordinary dictionary. A keyspace using words keeps its
 dictionaries and key ranges until both forms can be compared.

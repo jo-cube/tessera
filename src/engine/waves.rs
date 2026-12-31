@@ -87,6 +87,7 @@ impl Pool {
                     deadlines: std::collections::BTreeSet::new(),
                     tidies: std::collections::BTreeSet::new(),
                     train_check: std::collections::BTreeSet::new(),
+                    deferred: BTreeMap::new(),
                     training: false,
                     issued: 0,
                     reserved: 0,
@@ -175,6 +176,8 @@ struct State {
     tidies: std::collections::BTreeSet<(Instant, u32)>,
     /// Keyspaces to ask whether a dictionary training is due, one at a time.
     train_check: std::collections::BTreeSet<u32>,
+    /// One more look per keyspace when the pool has its writer room back.
+    deferred: BTreeMap<u32, usize>,
     training: bool,
     /// Bytes requested since the pacing gather was chosen.
     issued: usize,
@@ -399,16 +402,33 @@ impl State {
         }
     }
 
+    fn at_rest(&self, own: usize) -> bool {
+        self.reserved == own
+            && self.deadlines.is_empty()
+            && self.tables.is_empty()
+            && matches!(self.tail, Tail::Off)
+    }
+
+    fn next_training(&self) -> Option<u32> {
+        self.train_check.first().copied().or_else(|| {
+            if self.at_rest(0) {
+                self.deferred.keys().next().copied()
+            } else {
+                None
+            }
+        })
+    }
+
     fn is_idle(&self) -> bool {
         self.reserved == 0
             && !matches!(self.tail, Tail::Checking)
             && (self.parked()
-                || self.planner.idle() && !self.training && self.train_check.is_empty())
+                || self.planner.idle() && !self.training && self.next_training().is_none())
     }
 
     /// Whether a worker could begin something, memory permitting.
     fn has_work(&self) -> bool {
-        self.planner.ready() || !self.training && !self.train_check.is_empty()
+        self.planner.ready() || !self.training && self.next_training().is_some()
     }
 
     /// Whether a deadline comes before anyone wakes up.
@@ -762,6 +782,7 @@ impl Pool {
         s.refresh_directory();
         self.advance_writers(&s);
         s.train_check.remove(&id);
+        s.deferred.remove(&id);
         if let Some((at, _)) = space.tidy {
             s.tidies.remove(&(at, id));
         }
@@ -945,7 +966,8 @@ impl Pool {
         // for flushes and merges, or when there is nothing else to do.
         let spare = s.planner.stop().is_none() && s.planner.running() + 1 < core.background_threads;
         let training = |s: &mut State| {
-            let id = (!defer && !s.training).then(|| s.train_check.pop_first())??;
+            let id = (!defer && !s.training).then(|| s.next_training())??;
+            s.train_check.remove(&id);
             s.training = true;
             Some(Task::Train(id))
         };
@@ -1119,17 +1141,17 @@ impl Pool {
     fn train_space(&self, core: &Core, id: u32) -> Result<(), CompactionError> {
         // Claim against one publication. A later flush must count towards
         // the next training even if this worker has yet to start sampling.
-        let job = {
-            let s = self.lock();
-            s.spaces.get(&id).and_then(|space| {
+        let (job, at_rest) = {
+            let mut s = self.lock();
+            let at_rest = self.budget.is_some_and(|b| s.at_rest(b.slot));
+            let retry = if at_rest {
+                s.deferred.remove(&id)
+            } else {
+                None
+            };
+            let job = s.spaces.get(&id).and_then(|space| {
                 // A published piece can still hold its dispatch slot while
                 // dropping inputs. Its remaining bytes are already charged.
-                let at_rest = self.budget.is_some_and(|b| {
-                    s.reserved == b.slot
-                        && s.deadlines.is_empty()
-                        && s.tables.is_empty()
-                        && matches!(s.tail, Tail::Off)
-                });
                 let reserved = self.budget.map_or(0, |b| {
                     if at_rest {
                         // Keep a flush slot in case writes resume.
@@ -1143,20 +1165,36 @@ impl Pool {
                     space.context.clone(),
                     space.live.clone(),
                     space.silence.is_none(),
-                    reserved,
-                    at_rest,
+                    dictionaries::TrainingRoom {
+                        reserved,
+                        at_rest,
+                        retry,
+                    },
                 )
-            })
+            });
+            (job, at_rest)
         };
         let claimed = job.is_some();
+        let short = job.as_ref().and_then(|job| job.short);
         let changed = job.map_or(Ok(false), |job| core.train(job))?;
         let mut s = self.lock();
         s.training = false;
         // Much can arrive during a training. Gathers then wait for the next.
-        let again = s.spaces.get(&id).is_some_and(|space| {
+        let due = s.spaces.get(&id).is_some_and(|space| {
             let still = space.silence.is_none();
-            claimed && dictionaries::due(&space.context, &space.catalog.pin(), still).is_some()
+            (claimed || self.budget.is_some() && !at_rest)
+                && dictionaries::due(&space.context, &space.catalog.pin(), still).is_some()
         });
+        if !at_rest && self.budget.is_some() && s.spaces.contains_key(&id) {
+            if let Some(bytes) = short {
+                s.deferred.insert(id, bytes);
+            } else if claimed {
+                s.deferred.remove(&id);
+            } else if due {
+                s.deferred.insert(id, 0);
+            }
+        }
+        let again = claimed && due;
         if again {
             s.train_check.insert(id);
         }

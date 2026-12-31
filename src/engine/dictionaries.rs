@@ -373,6 +373,13 @@ fn trained_on(holding: catalog::Holding, arrived: u64, active: &Dictionaries) ->
     }
 }
 
+pub(super) struct TrainingRoom {
+    pub(super) reserved: usize,
+    pub(super) at_rest: bool,
+    /// Whole-row allowance on a trial cut short by other work.
+    pub(super) retry: Option<usize>,
+}
+
 /// A claimed attempt, owned so that any worker can run it. Dropping it, run
 /// or not, releases its build admission.
 pub(super) struct Training {
@@ -385,6 +392,7 @@ pub(super) struct Training {
     previous: Option<Trained>,
     sample: usize,
     examples: usize,
+    pub(super) short: Option<usize>,
     _charge: crate::ledger::Charge,
 }
 
@@ -396,13 +404,13 @@ impl Core {
         context: Arc<DictionaryContext>,
         live: Arc<AtomicBool>,
         still: bool,
-        reserved: usize,
-        at_rest: bool,
+        room: TrainingRoom,
     ) -> Option<Training> {
         if self.encoding.codec != crate::run::Codec::Zstd || !live.load(Ordering::Acquire) {
             return None;
         }
-        let holding = due(&context, &picture, still)?;
+        let earned = due(&context, &picture, still);
+        let holding = earned.or_else(|| room.retry.map(|_| picture.holding()))?;
         let cap = self.memory_limit.map_or_else(
             || self.chunks.ledger().training_cap(),
             |limit| {
@@ -411,7 +419,7 @@ impl Core {
                 // runs. Use spare writer room before the store fills.
                 usable
                     .saturating_sub(self.chunks.ledger().totals().used())
-                    .saturating_sub(reserved)
+                    .saturating_sub(room.reserved)
             },
         );
         // Sampling needs one decoded block, flattening needs a second
@@ -428,7 +436,7 @@ impl Core {
         }
         // With the writers' allowance available, give each form the
         // same sample. Only the blocks need a second copy for flattening.
-        let sample = if at_rest {
+        let sample = if room.at_rest {
             let both = (available / 3).min(available.saturating_sub(scratch) / 2);
             if both >= minimum {
                 sample.min(both)
@@ -448,6 +456,9 @@ impl Core {
             if examples < minimum {
                 examples = 0;
             }
+        }
+        if earned.is_none() && room.retry.is_some_and(|prior| examples <= prior) {
+            return None;
         }
         let charge = self.chunks.ledger().charge(
             crate::ledger::Account::BuildWorkspace,
@@ -472,6 +483,7 @@ impl Core {
             holding,
             sample,
             examples,
+            short: (self.memory_limit.is_some() && examples < desired).then_some(examples),
             _charge: charge,
         })
     }
@@ -492,6 +504,7 @@ impl Core {
             sample: limit,
             examples,
             _charge: mut charge,
+            ..
         } = job;
         // This trial is earned by packing, without requiring more input.
         let refresh = holding.settled && previous.is_some_and(|last| !last.settled);

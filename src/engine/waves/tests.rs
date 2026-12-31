@@ -1372,6 +1372,66 @@ fn a_sleeping_worker_keeps_the_time_for_a_busy_one() {
 }
 
 #[test]
+fn quiet_keyspaces_retry_short_trials_once_after_other_writers_pause() {
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(64 << 20),
+        background_threads: 1,
+        ..Options::default()
+    })
+    .unwrap();
+    let core = &engine.core;
+    let pool = &core.waves;
+    pool.freeze_time();
+    let spaces = [engine.ks(), engine.keyspace("second").unwrap()];
+    let mut rows = WriteBatch::new();
+    let mut rng = crate::test_support::Rng(77);
+    for space in &spaces {
+        for i in 0..2048u32 {
+            let bytes: Vec<_> = (0..1024).map(|_| rng.next() as u8).collect();
+            rows.put(space, &i.to_be_bytes(), &bytes);
+        }
+    }
+    engine.ingest_sorted(&rows).unwrap();
+    pool.tidy(core);
+
+    // While another keyspace is writing, leave room for blocks alone.
+    let writer = engine.keyspace("writing").unwrap();
+    let ledger = core.chunks.ledger();
+    let budget = pool.budget.unwrap();
+    let count = || core.resources.dictionary_trainings.load(Ordering::Relaxed);
+    let before = count();
+    let pin = {
+        let shared = core.read_shared();
+        let mut s = pool.lock();
+        let id = writer.id();
+        s.writing(
+            core,
+            id,
+            &shared.keyspaces[&id],
+            Instant::now(),
+            Writers::Light,
+        );
+        for space in &spaces {
+            let id = space.id();
+            s.spaces[&id].context.state.lock().unwrap().trained = None;
+            s.train_check.insert(id);
+        }
+        let room = budget.training_reserve + dictionaries::FIRST_ROOM - (512 << 10);
+        ledger.charge(Account::Retained, budget.usable - ledger.used() - room)
+    };
+    pool.work.notify_one();
+    crate::test_support::wait_until(|| pool.lock().is_idle());
+    assert_eq!(count(), before + 2);
+    assert_eq!(pool.lock().deferred.len(), 2);
+    drop(pin);
+    pool.tidy(core);
+    assert_eq!(count(), before + 4);
+    assert!(pool.lock().deferred.is_empty());
+    pool.tidy(core);
+    assert_eq!(count(), before + 4);
+}
+
+#[test]
 fn dictionary_training_waits_for_writer_room_beside_a_flush() {
     for (limit, writers) in [(64 << 20, 8 << 20), (1 << 30, 64 << 20)] {
         let core = Core::new(&Options {

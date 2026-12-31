@@ -210,8 +210,11 @@ fn an_ordinary_dictionary_is_reconsidered_without_room_for_whole_rows() {
             context.clone(),
             Arc::new(AtomicBool::new(true)),
             true,
-            free - room,
-            true,
+            TrainingRoom {
+                reserved: free - room,
+                at_rest: true,
+                retry: None,
+            },
         )
         .unwrap();
     assert_eq!(job.sample, MIN_SAMPLE);
@@ -248,8 +251,11 @@ fn a_quiet_store_can_compare_forms_before_the_block_sample_is_full() {
             context.clone(),
             Arc::new(AtomicBool::new(true)),
             true,
-            free - FIRST_ROOM,
-            at_rest,
+            TrainingRoom {
+                reserved: free - FIRST_ROOM,
+                at_rest,
+                retry: None,
+            },
         )
         .unwrap()
     };
