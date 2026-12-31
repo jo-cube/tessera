@@ -1,11 +1,11 @@
 # Options reference
 
 Start from `Options::default()` and set only the fields you want to change.
-Engine options are fixed when `Engine::open` or `Engine::in_memory` runs and validated
-before any worker starts or file is touched. Out-of-range values fail with
-`ErrorKind::Config`. On reopen you can change any engine option. Allow
-enough memory for [recovery](guide.md#memory-and-admission). The separate
-[keyspace options](#keyspace-options) persist in the checkpoint.
+An engine keeps the options passed to `Engine::open`, `Engine::open_existing`
+or `Engine::in_memory`. It validates them before touching files or starting
+workers. Out-of-range values give `ErrorKind::Config`. You can change any
+engine option when reopening. [Keyspace options](#keyspace-options) persist
+in the checkpoint.
 
 | Option | Default | Valid range | Primary trade-off |
 | --- | --- | --- | --- |
@@ -21,55 +21,53 @@ enough memory for [recovery](guide.md#memory-and-admission). The separate
 
 ### `memory_limit`
 
-A shared budget for admitting writes across all keyspaces. Set it high
-enough for the live files, active writes, worker scratch and any versions
-your readers pin. A smaller budget reduces the size of rotations and can
-make writers wait more often. The engine can temporarily exceed the budget.
-See [memory and admission](guide.md#memory-and-admission) for the writer
-ceiling, which deletes can still fit and what to do if a request fails.
+A shared budget for [writer admission and recovery](guide.md#memory-and-admission).
+See [sizing a store](performance.md#sizing-a-store) to choose a limit.
 
-For example, a 2 MiB limit accepts the default 64 MiB `memtable_size`.
-The engine rotates earlier. A 2 MiB value passes the record size check
-but still fails admission with `MemoryLimit`. Each [cache](guide.md#caches)
-has an effective capacity setting of at most 128 KiB here. An entry may
-still exceed the per-entry budget of its cache shard.
+For example, a 2 MiB limit accepts the default 64 MiB `memtable_size`
+and rotates the buffer earlier. A 2 MiB value passes the record size
+check but still fails admission with `MemoryLimit`. Each [cache](guide.md#caches)
+has an effective capacity of at most 128 KiB here.
 
 ### `memtable_size`
 
-The engine rotates the active table based on the sum of record charges,
-including replacements. It rotates before the charge would exceed the
-32-bit table capacity even with a larger target.
-With a limit, the target is `min(memtable_size, memory_limit / 24)`.
-This is a trigger. An individual write can exceed it. Validation still
-compares each [record charge](guide.md#limits) with `memtable_size`, even
-for a replacement or a bulk load. A value of exactly `MAX_VALUE_LEN`
-therefore needs a larger table than the default, even with an empty key.
+The active write buffer (memtable) fills by [record charge](guide.md#limits),
+including replacements. When a write would take a nonempty buffer past
+the target, the engine freezes it and starts another. A memory limit
+lowers the target to `min(memtable_size, memory_limit / 24)`. A single
+write can exceed the target. The buffer holds at most `u32::MAX` charged
+bytes.
 
-This setting also influences
-[bulk ingestion](guide.md#bulk-loading-and-write-heavy-tuning).
+Each record must fit `memtable_size`, even on replacement or during a
+[bulk load](guide.md#bulk-loading-and-write-heavy-tuning). A value of exactly
+`MAX_VALUE_LEN` needs a larger table than the default even with an empty key.
 
 ### `background_threads`
 
-One pool flushes frozen tables, merges waiting keys, gathers values, folds
-packed stripes and trains dictionaries. Independent jobs can run
-concurrently when there is room for their outputs and scratch space. Recovery validates
-files on one thread with a memory limit. Otherwise its thread budget is
-`max(background_threads, min(available_cpus, 4))`. The worker count has
-no configured upper bound. A checkpoint can use up to `background_threads`
-threads, including the caller, for independent packed and waiting files.
-With a memory limit the caller writes all files. If a pool worker cannot start,
-opening fails with `ErrorKind::Io`. Failure to start an extra recovery
-thread leaves the work to the remaining threads.
+A [worker pool](../ARCHITECTURE.md#workers) flushes frozen tables, merges
+files and trains compression dictionaries. More workers help when jobs
+can run independently and their scratch space and outputs fit together.
+There is no configured upper bound. If a pool worker cannot start, opening
+fails with `ErrorKind::Io`.
+
+Checkpoints can write independent files on up to `background_threads`
+threads, including the caller. Recovery can use up to
+`max(background_threads, min(available_cpus, 4))` threads. If an extra
+thread cannot start, the others finish the work. With a memory limit,
+the caller alone writes or recovers the files.
 
 ### `compression`
 
-This setting applies to newly encoded packed blocks and waiting value
-pages. Waiting keys have their own encoding. Existing files and frames
-copied intact during compaction keep their encoding.
+This setting applies when Tessera encodes [packed blocks](../ARCHITECTURE.md#runs)
+and [waiting value pages](../ARCHITECTURE.md#waiting-runs). Waiting keys
+have their own encoding. Existing files and blocks copied intact during
+merges keep their encoding.
 
 - `Zstd` normally uses level 3 for packed blocks and level 1 for waiting
   pages. With a [trained dictionary](../ARCHITECTURE.md#dictionary-training),
   waiting pages can use its level 3 tables if preparing level 1 fails.
+  Training compares encodings on sample records and can choose different
+  dictionaries for different key ranges.
 - `ZstdFastDecode` requests uncompressed literals in Zstandard frames.
   Compare stored bytes and decode work with your own data.
 - `Uncompressed` uses raw blocks and pages and skips training. Old
@@ -77,16 +75,17 @@ copied intact during compaction keep their encoding.
 
 ### `block_size`
 
-A stored-size target for compressed packed blocks. Measure decoded bytes
-per read and space for the index together. The normal raw cap is 64 times
-the target. A [word dictionary](../ARCHITECTURE.md#dictionary-training)
-uses half the stored target, rounded up, before applying the raw cap.
+A stored-size target for compressed packed blocks. Measure read latency,
+compressed bytes read and index size together. The normal limit before
+compression is 64 times the target. A [word dictionary](../ARCHITECTURE.md#dictionary-training)
+uses half the stored target, rounded up, before applying that limit.
 For values that share text the cap counts the decoded block
 before a reader reconstructs individual values.
 With a dictionary, [the builder](../ARCHITECTURE.md#runs) may cut blocks
 earlier to reduce the bytes decoded for a single value.
 [Workers building prefix-filtered files](../ARCHITECTURE.md#packed-files-and-filters)
-use a raw cap of 24 times the target for compressed blocks. A single oversized record can occupy a block alone.
+use a raw cap of 24 times the target for compressed blocks. A single
+oversized record can occupy a block alone.
 Uncompressed blocks target 16 KiB raw. Waiting value pages have their own
 size policy. The target also affects workspace estimates.
 
@@ -105,37 +104,37 @@ single-key gets, including snapshot gets.
 `Engine::keyspace_with(name, KeyspaceOptions)` configures options saved per
 keyspace in checkpoints. Plain `Engine::keyspace(name)` creates a new keyspace
 with defaults and keeps an existing keyspace's options unchanged.
+[Read the settings](guide.md#keyspaces-and-scans) with `Keyspace::options()`.
+Prefix lengths and segment counts above `u32::MAX` are stored at that limit.
 
 #### `KeyspaceOptions::prefix_filter`
 
-Which prefix of a key the keyspace indexes in its runs' prefix Bloom filters
-(default `PrefixFilter::None`, off).
+Select the leading bytes a file can index in a Bloom filter. A filter can
+rule out a file, but a positive result still requires a search.
 
 - `PrefixFilter::None` (default) disables prefix filters.
 - `PrefixFilter::Prefix(n)` indexes the first `n` bytes of each key.
   Zero yields the same prefix for every key. Lengths above the key limit
   match nothing.
-- `PrefixFilter::Segments { delim, count }`: index the bytes before the
-  `count`-th occurrence of `delim` (`count >= 1`; `count == 0` fails with
-  `ErrorKind::InvalidInput`).
-- `PrefixFilter::SegmentsUpTo { delim, count }`: index every leading segment
-  prefix from 1 through `count` occurrences of `delim` (up to 64 depths,
-  `count >= 1`, zero fails with `ErrorKind::InvalidInput`). Larger counts
-  are accepted. Only the first 64 depths can contribute to the filter.
+- `PrefixFilter::Segments { delim, count }` indexes the bytes before the
+  `count`-th occurrence of `delim`.
+- `PrefixFilter::SegmentsUpTo { delim, count }` indexes every leading
+  segment prefix through `count` occurrences of `delim`. Counts above
+  64 are accepted, but only the first 64 depths can contribute.
 
+Both segment rules reject a zero count with `ErrorKind::InvalidInput`.
 Use the [scan examples](guide.md#keyspaces-and-scans) to pick a
 depth. A constant leading segment such as `item/` adds one to each depth
 without distinguishing any items.
 
-Waiting files and newer packed files can build a filter for the prefixes
-that occur. Each filter uses 10 bits per distinct prefix, rounded up to a
-64-byte block. Files built over the oldest data apply a density test at
+Waiting and packed files can build a filter for the prefixes that occur.
+Each filter uses 10 bits per distinct prefix, rounded up to a 64-byte
+block. Files built over the oldest data apply a density test at
 each depth. They keep it only when the file has at least 16 records per
 distinct prefix on average. A build can also omit hashes that exceed its
 budget. With `SegmentsUpTo`, the scan probes the deepest retained prefix
 shared by the bounds. A negative result skips the file before decoding a
 block. Keys that lack the requested prefix add nothing to its filter.
 
-A different rule passed to `keyspace_with` applies to
-future builds and scans. Existing files keep their filters for verification.
-Scans ignore filters built with a different rule.
+A different rule passed to `keyspace_with` applies to future builds and
+scans. Scans ignore filters built with a different rule.
