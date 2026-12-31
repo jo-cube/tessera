@@ -330,10 +330,6 @@ packed and waiting data in bounded chunks. It holds out the first place
 and every tenth thereafter for scoring, then mixes the training chunks. This spreads files and key ranges across the prefix
 FastCover trains on and the tail it uses to compare results.
 
-Training compares both forms whenever it has whole examples. If the
-memory limit leaves too little room, the current dictionaries and key
-ranges stay in force.
-
 The ordinary comparison includes a share of [dictionary and prepared table
 memory](src/run/dictionary.rs). A candidate must beat plain encoding by
 more than 2% and still beat the current choice after raising the
@@ -359,7 +355,9 @@ files as soon as sampling finishes.
 
 Under a memory limit, the block sample and the allowance for whole rows
 each need at least 1 MiB, or all the available decoded data if smaller.
-If only the block sample fits, training skips the comparison between forms.
+If only the block sample fits, training can still adopt, refresh or
+retire an ordinary dictionary. A keyspace using words keeps its
+dictionaries and key ranges until both forms can be compared.
 
 Whole examples use a separate allowance, including keys and offsets.
 A quarter is reserved for held-out rows. These places can extend into

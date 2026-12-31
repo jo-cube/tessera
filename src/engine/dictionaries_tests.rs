@@ -185,7 +185,7 @@ fn training_adopts_useful_tables_and_rejects_noise() {
 }
 
 #[test]
-fn too_little_room_for_whole_rows_keeps_the_ordinary_dictionary() {
+fn an_ordinary_dictionary_is_reconsidered_without_room_for_whole_rows() {
     let limit = 64 << 20;
     let engine = Engine::in_memory(Options {
         memory_limit: Some(limit),
@@ -215,7 +215,10 @@ fn too_little_room_for_whole_rows_keeps_the_ordinary_dictionary() {
         .unwrap();
     assert_eq!(job.sample, MIN_SAMPLE);
     assert_eq!(job.examples, 0);
+    let trainings = &core.resources.dictionary_trainings;
+    let before = trainings.load(Ordering::Relaxed);
     assert!(!core.train(job).unwrap());
+    assert_eq!(trainings.load(Ordering::Relaxed), before + 1);
     assert_eq!(context.active().unwrap().id, current.id);
 }
 

@@ -501,7 +501,7 @@ impl Core {
             return Ok(false);
         }
         let incumbent = context.current();
-        if examples == 0 && incumbent.iter().next().is_some() {
+        if examples == 0 && incumbent.iter().any(|d| d.words.is_some()) {
             return Ok(false);
         }
         let mut sample = Sample::default();
