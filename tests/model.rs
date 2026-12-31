@@ -1066,3 +1066,71 @@ fn long_a_store_holds_what_was_written_through_panics_crashes_and_other_options(
     }
     assert_reached(&reached);
 }
+
+#[test]
+fn a_cut_moves_during_a_fold_and_survives_reopening() {
+    let scratch = Scratch::new("moving-cut");
+    let options = Options {
+        background_threads: 1,
+        ..Options::default()
+    };
+    let engine = Engine::in_memory(options).unwrap();
+    let ks = engine.ks();
+    let rows = fresh_rows(&engine, &ks, &RowForm::Mixed);
+    let mut batch = WriteBatch::new();
+    for (key, value) in &rows {
+        batch.put(&ks, key, value);
+    }
+    let pool = &engine.core.waves;
+    pool.freeze_time();
+    engine.ingest_sorted(&batch).unwrap();
+    let context = engine.core.read_shared().keyspaces[&ks.id()]
+        .dictionaries
+        .clone();
+    let clean = |active: &crate::run::Dictionaries| {
+        let pic = pool.picture(ks.id()).unwrap();
+        assert!(
+            pic.stale_dict_stripes(active)
+                .iter()
+                .all(|&(_, bytes)| bytes == 0)
+        );
+    };
+    clean(&context.current());
+    let active = crate::run::Dictionaries::alternating(
+        None,
+        context.current().iter().next().cloned(),
+        vec![b"2001".to_vec()],
+    )
+    .unwrap();
+    let built = engine.core.hooks.after_build.stop();
+    engine.ingest_sorted(&batch).unwrap();
+    thread::scope(|s| {
+        s.spawn(|| pool.tidy(&engine.core));
+        built.reached();
+        context.state.lock().unwrap().current = active.clone();
+        engine
+            .keyspace_with(
+                ks.name(),
+                KeyspaceOptions::default().prefix_filter(PrefixFilter::Prefix(1)),
+            )
+            .unwrap();
+        check_rows(&mut engine.reader(), &ks, &rows);
+        built.release();
+    });
+    clean(&active);
+    check_rows(&mut engine.reader(), &ks, &rows);
+    engine.checkpoint_to(&scratch.0).unwrap();
+    drop(ks);
+    engine.close().unwrap();
+    let reopened = Engine::open(&scratch.0, options).unwrap();
+    let ks = reopened.ks();
+    reopened.core.waves.tidy(&reopened.core);
+    assert!(
+        reopened.core.read_shared().keyspaces[&ks.id()]
+            .dictionaries
+            .current()
+            .same(&active)
+    );
+    check_rows(&mut reopened.reader(), &ks, &rows);
+    assert_eq!(reopened.checkpoint_to(&scratch.0).unwrap().runs_written, 0);
+}

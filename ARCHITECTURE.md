@@ -398,11 +398,13 @@ keeps the cheapest sequence ending in each form, charging 2% of the
 better single form's total for each switch. Using both forms must still
 save 2% after paying for both dictionaries. A switch uses the shortest
 prefix of the next place that separates it from the preceding place.
-The worker scores existing cuts too and keeps them within the replacement
-margin. Flushes, sorted batches, gathers and folds start a new file at
-each switch. A file crossing a cut or using the wrong dictionary for its
-range counts as stale. A running job publishes its original interval
-even if the cuts change, then the pool checks the resulting stripe.
+The worker also scores keeping the current cuts. They have already
+paid the switching cost, but both dictionaries must still earn their
+place. Moving the cuts must cover the replacement margin. Flushes,
+sorted batches, gathers and folds start a new file at each switch. A file
+crossing a cut or using the wrong dictionary for its range counts as
+stale. A running job publishes its original interval even if the cuts
+change, then the pool checks the resulting stripe.
 
 Each value stands alone. A word supplies the text before a number and
 its spelling rule, or the remaining text. An unknown word travels inline.
@@ -424,7 +426,10 @@ Recovery checks the spellings, references, counts and original lengths
 without reserving the claimed output size. Later reads rely on the frame
 checksum and the checked representation.
 
-Growth or turnover can trigger a new trial. A pause can defer gathers for
+Growth or turnover can trigger a new trial. At a pause, a quarter more
+input earns another look. Once both forms are in use, this growth check
+uses stored bytes, since a new range can dominate space while accounting
+for little input. A pause can defer gathers for
 a fresh sample, unless flush pressure requires progress. A trial that
 saw waiting files or several stripes gets one more comparison when the
 files form a single packed stripe. A new publication during that comparison

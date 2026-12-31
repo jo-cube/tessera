@@ -22,7 +22,7 @@ pub(crate) const SAMPLE_CHUNK: usize = 16 << 10;
 /// What the last training of a keyspace saw.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Trained {
-    /// Bytes the keyspace held, of which the sample was an even part.
+    /// Size at the last trial, for measuring growth when writers pause.
     pub(crate) held: u64,
     /// Bytes that must have arrived for another training while writes go on.
     pub(crate) due: u64,

@@ -1343,4 +1343,17 @@ fn separated_places_share_two_forms_and_keep_a_cut_across_a_gap() {
         old.ranges.as_ref().unwrap().cuts
     );
     assert!(rows.ranges(&plain, &plain, &old).is_none());
+
+    // A small saving pays for keeping the existing ranges, but would
+    // not justify cutting the same files for the first time.
+    let plain = trial(vec![10., 10., 11., 11., 10.]);
+    let words = trial(vec![11., 11., 10., 10., 11.]);
+    assert!(
+        rows.ranges(&plain, &words, &Dictionaries::default())
+            .is_none()
+    );
+    assert_eq!(
+        rows.ranges(&plain, &words, &old).unwrap().2,
+        old.ranges.unwrap().cuts
+    );
 }

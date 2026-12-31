@@ -333,7 +333,19 @@ pub(super) fn due(
     let Some(last) = trained else {
         return Some(holding);
     };
-    (full || packed || holding.input() >= last.held + last.held.div_ceil(4)).then_some(holding)
+    (full || packed || growth_basis(holding, &state.current) >= last.held + last.held.div_ceil(4))
+        .then_some(holding)
+}
+
+/// In a mixed keyspace a small new range can cost more than all
+/// earlier ranges put together. Judge growth at rest by that cost.
+/// Turnover during writes still pays for training in input bytes.
+fn growth_basis(holding: catalog::Holding, active: &Dictionaries) -> u64 {
+    if active.ranges.is_some() {
+        holding.stored as u64
+    } else {
+        holding.input()
+    }
 }
 
 /// Use the recovered picture as the baseline, before the first new
@@ -341,17 +353,21 @@ pub(super) fn due(
 pub(super) fn recovered(context: &DictionaryContext, picture: &catalog::Picture) {
     let mut state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
     if state.current.iter().next().is_some() {
-        state.trained = Some(trained_on(picture.holding(), context.arrived()));
+        state.trained = Some(trained_on(
+            picture.holding(),
+            context.arrived(),
+            &state.current,
+        ));
     }
 }
 
 /// Training costs several times as much per byte as encoding. Waiting for
 /// many times the sample keeps it a small part of the work of writing.
-fn trained_on(holding: catalog::Holding, arrived: u64) -> Trained {
+fn trained_on(holding: catalog::Holding, arrived: u64, active: &Dictionaries) -> Trained {
     let held = holding.input();
     let sampled = SAMPLED_SHARE * sample_len(held) as u64;
     Trained {
-        held,
+        held: growth_basis(holding, active),
         due: arrived + held.max(sampled),
         settled: holding.settled,
     }
@@ -430,12 +446,11 @@ impl Core {
             },
         );
         let arrived = context.arrived();
-        let previous = context
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .trained
-            .replace(trained_on(holding, arrived));
+        let previous = {
+            let mut state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let trial = trained_on(holding, arrived, &state.current);
+            state.trained.replace(trial)
+        };
         Some(Training {
             arrived,
             previous,
@@ -620,6 +635,8 @@ impl Core {
                 .dictionary_adoptions
                 .fetch_add(1, Ordering::Relaxed);
         }
+        // A change between one and two forms changes the growth measure.
+        state.trained = Some(trained_on(holding, arrived, &active));
         state.current = active;
         Ok(true)
     }
@@ -711,12 +728,9 @@ impl Examples {
         let mut word = cost[1] < cost[0];
         let own = plain.dictionary + words.dictionary;
         let price = cost[usize::from(word)] + own;
-        if price > best * (1.0 - ADOPTION_GAIN) {
-            return None;
-        }
         let key = |i: usize| self.held[self.places[i].start].row(&self.data).0;
-        // Re-score the existing cuts even when a dictionary changed. Moving
-        // them for sampling noise would make otherwise fresh files stale.
+        // Existing cuts have already paid for the switch. Charge both
+        // dictionaries, but avoid rewriting fresh files for sampling noise.
         if let Some(ranges) = &current.ranges {
             let kept = plain
                 .places
@@ -731,12 +745,14 @@ impl Examples {
                     }
                 })
                 .sum::<f64>()
-                + own
-                + step * ranges.cuts.len() as f64;
+                + own;
             if price >= replacement_limit(kept) && kept <= best * (1.0 - ADOPTION_GAIN) {
                 let first = current.first.as_ref().is_some_and(|d| d.words.is_some());
                 return Some((kept, first, ranges.cuts.clone()));
             }
+        }
+        if price > best * (1.0 - ADOPTION_GAIN) {
+            return None;
         }
         let mut cuts = Vec::new();
         for i in (1..path.len()).rev() {
