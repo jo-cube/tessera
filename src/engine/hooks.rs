@@ -12,7 +12,7 @@ impl crate::run::DictionaryContext {
     /// training together, so the next flush cannot replace it.
     pub(super) fn install_for_test(&self, dictionary: Arc<crate::run::SharedDictionary>) {
         let mut state = self.state.lock().unwrap();
-        state.active = Some(dictionary);
+        state.current = crate::run::Dictionaries::single(Some(dictionary));
         state.trained = Some(crate::run::Trained {
             held: 1 << 30,
             due: 1 << 30,

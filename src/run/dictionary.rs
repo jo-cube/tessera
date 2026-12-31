@@ -32,10 +32,94 @@ pub(crate) struct Trained {
 
 #[derive(Default, Debug)]
 pub(crate) struct DictionaryState {
-    pub(crate) active: Option<Arc<SharedDictionary>>,
+    pub(crate) current: Dictionaries,
     pub(crate) trained: Option<Trained>,
     /// Compare both forms until a full packed sample sets this threshold.
     pub(crate) compare_at: u64,
+}
+
+/// One snapshot per build. The first range starts at the empty key.
+/// Each cut switches forms, including when ordinary blocks have no dictionary.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct Dictionaries {
+    pub(crate) first: Option<Arc<SharedDictionary>>,
+    pub(crate) ranges: Option<Arc<Ranges>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Ranges {
+    pub(crate) other: Option<Arc<SharedDictionary>>,
+    pub(crate) cuts: Vec<Vec<u8>>,
+    _charge: Charge,
+}
+
+impl Dictionaries {
+    pub(crate) fn single(first: Option<Arc<SharedDictionary>>) -> Self {
+        Self {
+            first,
+            ranges: None,
+        }
+    }
+
+    pub(crate) fn alternating(
+        first: Option<Arc<SharedDictionary>>,
+        other: Option<Arc<SharedDictionary>>,
+        cuts: Vec<Vec<u8>>,
+    ) -> Option<Self> {
+        let words =
+            |d: &Option<Arc<SharedDictionary>>| d.as_ref().is_some_and(|d| d.words.is_some());
+        if words(&first) == words(&other)
+            || cuts.first().is_none_or(Vec::is_empty)
+            || !cuts.is_sorted_by(|a, b| a < b)
+        {
+            return None;
+        }
+        let ledger = first.as_ref().or(other.as_ref())?.charge.ledger();
+        let bytes = size_of::<Ranges>()
+            + cuts.capacity() * size_of::<Vec<u8>>()
+            + cuts.iter().map(Vec::capacity).sum::<usize>();
+        let ranges = Arc::new(Ranges {
+            _charge: ledger.charge(Account::Dictionaries, bytes),
+            other,
+            cuts,
+        });
+        Some(Self {
+            first,
+            ranges: Some(ranges),
+        })
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Arc<SharedDictionary>> {
+        self.first
+            .iter()
+            .chain(self.ranges.iter().filter_map(|r| r.other.as_ref()))
+    }
+
+    /// Dictionary for this key and the exclusive end of its range.
+    pub(crate) fn at(&self, key: &[u8]) -> (Option<&Arc<SharedDictionary>>, Option<&[u8]>) {
+        let Some(ranges) = &self.ranges else {
+            return (self.first.as_ref(), None);
+        };
+        let i = ranges.cuts.partition_point(|k| k.as_slice() <= key);
+        let dict = if i.is_multiple_of(2) {
+            &self.first
+        } else {
+            &ranges.other
+        };
+        (dict.as_ref(), ranges.cuts.get(i).map(Vec::as_slice))
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        let id = |d: &Option<Arc<SharedDictionary>>| d.as_ref().map(|d| d.id);
+        id(&self.first) == id(&other.first)
+            && match (&self.ranges, &other.ranges) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    Arc::ptr_eq(a, b) || (id(&a.other) == id(&b.other) && a.cuts == b.cuts)
+                }
+                _ => false,
+            }
+    }
 }
 
 #[derive(Default, Debug)]
@@ -55,11 +139,16 @@ impl PartialEq for DictionaryContext {
 impl Eq for DictionaryContext {}
 
 impl DictionaryContext {
+    #[cfg(test)]
     pub(crate) fn active(&self) -> Option<Arc<SharedDictionary>> {
+        self.current().first
+    }
+
+    pub(crate) fn current(&self) -> Dictionaries {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .active
+            .current
             .clone()
     }
 

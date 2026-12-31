@@ -459,9 +459,7 @@ impl Picture {
                 bytes += d.stored_len();
             }
         };
-        if let Some(active) = space.dictionaries.active() {
-            count(&active);
-        }
+        space.dictionaries.current().iter().for_each(&mut count);
         for (_, file) in self.files() {
             match &file.data {
                 Data::Waiting(keys) => keys.dictionaries().for_each(&mut count),

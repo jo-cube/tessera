@@ -482,8 +482,8 @@ impl State {
         let Some(space) = self.spaces.get(&id) else {
             return;
         };
-        let active = space.context.active().map(|d| d.id);
-        let stale = space.catalog.pin().stale_dict_stripes(active);
+        let active = space.context.current();
+        let stale = space.catalog.pin().stale_dict_stripes(&active);
         self.planner.set_stale(id, &stale);
     }
 }
@@ -655,9 +655,9 @@ impl Pool {
             let size = batch.report(id).0.size;
             let stale = if core.encoding.codec == Codec::Zstd {
                 space.context.arrive(size);
-                let active = space.context.active().map(|d| d.id);
+                let active = space.context.current();
                 s.train_check.insert(id);
-                batch.has_stale_run(active)
+                batch.has_stale_run(&active)
             } else {
                 false
             };
@@ -1202,14 +1202,13 @@ impl Pool {
         let space = &s.spaces[&id];
         let work = space.catalog.take(piece).map_err(catalog_error)?;
         let bottom = work.is_bottom();
-        let dictionary = space.context.active();
+        let captured = space.context.current();
         let prefix = space.prefix_rule();
-        let captured = dictionary.as_ref().map(|d| d.id);
         drop(s);
         drop(old);
         let output = work
-            .build_with(&core.chunks, scratch, prefix, || {
-                packed(core, dictionary.as_ref(), bottom, prefix)
+            .build_with(&core.chunks, scratch, prefix, &captured, |dictionary| {
+                packed(core, dictionary, bottom, prefix)
             })
             .map_err(data_error)?;
         #[cfg(any(test, feature = "diagnostics"))]
@@ -1230,8 +1229,7 @@ impl Pool {
             self.show(id, &space.catalog);
             // Pin step 5. Invalidate a cached picture after the swap.
             core.gates.dir_version.fetch_add(1, Ordering::Release);
-            let dict_raced =
-                piece.kind != Kind::Merge && space.context.active().map(|d| d.id) != captured;
+            let dict_raced = piece.kind != Kind::Merge && !space.context.current().same(&captured);
             #[cfg(any(test, feature = "diagnostics"))]
             {
                 #[cfg(feature = "diagnostics")]

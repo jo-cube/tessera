@@ -209,25 +209,29 @@ impl Core {
         let mut records = records.peekable();
         // Each pass builds one run, with the dictionary and prefix filter in
         // force when it begins.
-        while let Some(&(keyspace, ..)) = records.peek() {
+        while let Some(&(keyspace, first, _)) = records.peek() {
             let context = self
                 .read_shared()
                 .keyspace(keyspace)
                 .ok()
-                .map(|space| (space.dictionaries.active(), space.prefix_filter()));
+                .map(|space| (space.dictionaries.current(), space.prefix_filter()));
             let mut builder =
                 RunBuilder::in_pool(self.encoding, self.target_block_compressed, &self.chunks);
-            if let Some((dictionary, prefix_filter)) = &context {
-                builder.set_dictionary(dictionary.as_ref());
+            let end = context.as_ref().and_then(|(active, prefix_filter)| {
+                let (dictionary, end) = active.at(first);
+                builder.set_dictionary(dictionary);
                 builder.prefix_filter(*prefix_filter, false);
-            }
+                end
+            });
             let mut target = self.target_run_len;
             if let Some(limit) = self.memory_limit {
                 builder.limit_filter_build_bytes(0);
                 target = target.min(limit / 64);
             }
             let mut bytes = 0;
-            while let Some((_, key, value)) = records.next_if(|record| record.0 == keyspace) {
+            while let Some((_, key, value)) =
+                records.next_if(|record| record.0 == keyspace && end.is_none_or(|k| record.1 < k))
+            {
                 let record = crate::run::input_len(key, value);
                 if bytes == 0 || record > target {
                     self.ingest_room(target.saturating_add(record.saturating_mul(3)))?;

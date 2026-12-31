@@ -14,7 +14,7 @@ enum Destination {
 struct Target {
     raised: Option<Vec<u8>>,
     destination: Destination,
-    dictionary: Option<Arc<SharedDictionary>>,
+    active: crate::run::Dictionaries,
     prefix: crate::PrefixFilter,
 }
 
@@ -96,14 +96,13 @@ impl Bounds {
                     space.high = Some(last.clone());
                     last
                 });
-            let dictionary = space.context.active();
             spaces.insert(
                 id,
                 Target {
                     raised,
                     destination,
                     prefix: space.prefix_rule(),
-                    dictionary,
+                    active: space.context.current(),
                 },
             );
         }
@@ -207,14 +206,31 @@ impl Plan {
         let Some(target) = self.spaces.get(&id) else {
             return Ok(());
         };
-        let dictionary = target.dictionary.as_ref();
         let keep = matches!(
             target.destination,
             Destination::Waiting {
                 drop_tombstones: false
             }
         );
-        let rows = rows.filter(|r| keep || !matches!(r.value, Value::Tombstone));
+        let mut rows = rows
+            .filter(|r| keep || !matches!(r.value, Value::Tombstone))
+            .peekable();
+        while let Some(first) = rows.peek() {
+            let (dictionary, end) = target.active.at(first.key);
+            let part = std::iter::from_fn(|| rows.next_if(|r| end.is_none_or(|k| r.key < k)));
+            Self::encode_range(core, id, target, dictionary, part, slice)?;
+        }
+        Ok(())
+    }
+
+    fn encode_range<'a>(
+        core: &Core,
+        id: u32,
+        target: &Target,
+        dictionary: Option<&Arc<SharedDictionary>>,
+        rows: impl Iterator<Item = Record<'a>>,
+        slice: &mut Files,
+    ) -> Result<(), waiting::Error> {
         if let Destination::Packed { bottom } = target.destination {
             let mut builder = packed(core, dictionary, bottom, target.prefix);
             let mut bytes = 0;
@@ -268,7 +284,12 @@ impl Plan {
         let target = &self.spaces[&held.space];
         // Estimate the space for surviving values. Deletion markers break
         // up groups of similar neighbours until the bottom removes them.
-        let mut out = packed(core, target.dictionary.as_ref(), false, target.prefix);
+        let mut out = packed(
+            core,
+            target.active.at(keys.range()?.0).0,
+            false,
+            target.prefix,
+        );
         let mut values = waiting::Values::scan();
         let mut pos = waiting::Position::seek(keys, &[]).ok()??;
         let mut size = 0;
@@ -358,7 +379,7 @@ fn a_packing_estimate_distinguishes_markers_from_small_random_values() {
                         drop_tombstones: false,
                     },
                     raised: None,
-                    dictionary: None,
+                    active: Default::default(),
                     prefix: crate::PrefixFilter::None,
                 },
             )]),

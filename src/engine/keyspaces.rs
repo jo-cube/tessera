@@ -284,7 +284,11 @@ pub(super) struct KeyspaceState {
 
 impl KeyspaceState {
     pub(super) fn dictionary_storage(&self) -> usize {
-        self.dictionaries.active().map_or(0, |d| d.stored_len())
+        self.dictionaries
+            .current()
+            .iter()
+            .map(|d| d.stored_len())
+            .sum()
     }
 
     pub(super) fn prefix_filter(&self) -> PrefixFilter {

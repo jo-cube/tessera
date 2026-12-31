@@ -281,9 +281,13 @@ impl Case<'_> {
         let work = self.catalog.take(piece).unwrap();
         let bottom = work.is_bottom();
         let output = work
-            .build_with(self.pool, &mut buffers.work, self.policy.prefix, || {
-                self.policy.builder(self.pool, bottom)
-            })
+            .build_with(
+                self.pool,
+                &mut buffers.work,
+                self.policy.prefix,
+                &Default::default(),
+                |_| self.policy.builder(self.pool, bottom),
+            )
             .unwrap();
         if self.rng.below(8) == 0 {
             return;

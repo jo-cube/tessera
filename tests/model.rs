@@ -579,7 +579,14 @@ impl Life<'_> {
             )
             .unwrap()
             .with_words(words);
-            context.install_for_test(d);
+            context.install_for_test(d.clone());
+            if round != 0 {
+                // Move both cuts through an existing file while snapshots
+                // retain the previous encoding of the same keys.
+                let cuts = [64 + round, 192 - round].map(|i| format!("card/{i:04}").into_bytes());
+                context.state.lock().unwrap().current =
+                    crate::run::Dictionaries::alternating(Some(d), None, cuts.into()).unwrap();
+            }
             let changes: Vec<_> = values
                 .into_iter()
                 .enumerate()
@@ -608,6 +615,16 @@ impl Life<'_> {
                     .iter()
                     .any(|r| r.dictionary().is_some_and(|d| d.words.is_some()))
             );
+            if round != 0 {
+                let runs = self
+                    .engine
+                    .core
+                    .waves
+                    .picture(ks.id())
+                    .unwrap()
+                    .packed_runs();
+                assert!(runs.iter().any(|r| r.dictionary().is_none()));
+            }
             self.check();
             if round < 2 {
                 self.take_snapshot();

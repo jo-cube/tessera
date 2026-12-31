@@ -250,9 +250,10 @@ pub fn stripes(engine: &Engine) -> Vec<StripeMemory> {
         .collect();
     stripes[0] = waiting;
     for space in state.keyspaces.values() {
-        if let Some(dictionary) = space.dictionaries.active()
-            && dictionaries.insert(dictionary.id)
-        {
+        for dictionary in space.dictionaries.current().iter() {
+            if !dictionaries.insert(dictionary.id) {
+                continue;
+            }
             let stripe = stripes.last_mut().expect("a slot for waiting files");
             stripe.dictionaries += dictionary.stored_len();
             stripe.physical += dictionary.memory() - dictionary.stored_len();

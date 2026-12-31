@@ -543,7 +543,10 @@ The [manifest](src/engine/checkpoint/manifest.rs) is version 10,
 [packed runs](src/run/mod.rs) version 9 and [tables](src/engine/checkpoint/tables.rs)
 version 3. Dictionary files (`TSRDICT3`) store the ordered word spellings
 after the compression dictionary under the same checksum. Recovery
-rebuilds the lookup tables. See [directory layout and recovery decisions](docs/guide.md#opening-and-backups)
+rebuilds the lookup tables. When a keyspace uses both forms, an optional
+manifest flag adds the other dictionary ID and the keys where the form
+switches. Files alone cannot locate a switch in a gap or distinguish
+an older dictionary from one still in use during a fold. See [directory layout and recovery decisions](docs/guide.md#opening-and-backups)
 and [migration](docs/releases.md#moving-to-a-new-format).
 
 1. [Serialize checkpoints](src/engine/handle.rs) and read the committed

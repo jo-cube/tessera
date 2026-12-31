@@ -699,6 +699,15 @@ fn a_manifest_whose_fields_disagree_is_refused_with_the_reason() {
     };
     fields(KEYSPACES, &|m| m.keyspaces[0].dictionaries = vec![entry(0)]);
     fields(KEYSPACES, &|m| m.keyspaces[0].active_dictionary = 7);
+    fields(KEYSPACES, &|m| {
+        m.keyspaces[0].ranges = Some((7, vec![vec![1]]))
+    });
+    for cuts in [vec![vec![]], vec![vec![2], vec![2]], vec![vec![2], vec![1]]] {
+        fields(KEYSPACES, &|m| {
+            m.keyspaces[0].dictionaries.push(entry(7));
+            m.keyspaces[0].ranges = Some((7, cuts.clone()));
+        });
+    }
     let twice = saved.with(|m| {
         for space in &mut m.keyspaces[..2] {
             space.dictionaries = vec![entry(7)];
@@ -962,8 +971,8 @@ fn recovery_names_an_unsupported_manifest_version() {
         saved.refuses_manifest(bytes[..12].to_vec(), &message);
         saved.refuses_manifest(bytes, &message);
     }
-    let bytes = saved.with_bytes(|b| b[12..16].copy_from_slice(&2u32.to_le_bytes()));
-    saved.refuses_manifest(bytes, "unsupported manifest flags 0x2");
+    let bytes = saved.with_bytes(|b| b[12..16].copy_from_slice(&4u32.to_le_bytes()));
+    saved.refuses_manifest(bytes, "unsupported manifest flags 0x4");
 }
 
 /// A copied file can have a good checksum of its own. CURRENT and
@@ -994,7 +1003,8 @@ fn opening_names_each_changed_or_misplaced_checkpoint_file() {
         let dictionaries = engine.core.read_shared().keyspaces[&space.id()]
             .dictionaries
             .clone();
-        dictionaries.state.lock().unwrap().active = Some(dictionary);
+        dictionaries.state.lock().unwrap().current =
+            crate::run::Dictionaries::single(Some(dictionary));
         engine.checkpoint_to(dir).unwrap();
         drop(space);
         engine.close().unwrap();

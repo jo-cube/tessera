@@ -936,7 +936,7 @@ fn packed_block_dictionary_trains_on_keys_and_refreshes_ordered_stripe() {
         .expect("key-heavy records should adopt a packed-block dictionary");
     let pic = pool.picture(ks.id()).unwrap();
     assert!(
-        pic.stale_dict_stripes(Some(active.id))
+        pic.stale_dict_stripes(&crate::run::Dictionaries::single(Some(active.clone())))
             .iter()
             .all(|&(_, stale)| stale == 0),
         "files written before adoption should be refreshed with the new dictionary"
@@ -971,7 +971,7 @@ fn packed_block_dictionary_trains_on_keys_and_refreshes_ordered_stripe() {
     let context = e.core.read_shared().keyspaces[&ks.id()]
         .dictionaries
         .clone();
-    let id = active.id;
+    let expected = crate::run::Dictionaries::single(Some(active.clone()));
     e.core.hooks.after_build.once(move |piece| {
         assert_eq!(piece.kind, Kind::Fold);
         assert!(piece.of > 1);
@@ -986,7 +986,7 @@ fn packed_block_dictionary_trains_on_keys_and_refreshes_ordered_stripe() {
     }
     e.core.waves.tidy(&e.core);
     let picture = e.core.waves.picture(ks.id()).unwrap();
-    let stripes = picture.stale_dict_stripes(Some(id));
+    let stripes = picture.stale_dict_stripes(&expected);
     assert!(matches!(stripes.as_slice(), [(_, 0)]), "{stripes:?}");
 }
 

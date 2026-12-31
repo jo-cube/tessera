@@ -5,8 +5,8 @@ use super::*;
 use crate::block::{BlockPosition, BlockView, Value};
 use crate::run::words::{Packer, Words};
 use crate::run::{
-    DictionaryContext, MAX_DICTIONARY, MIN_DICTIONARY, MIN_STORED, SAMPLE_CHUNK, SharedDictionary,
-    Trained,
+    Dictionaries, DictionaryContext, MAX_DICTIONARY, MIN_DICTIONARY, MIN_STORED, SAMPLE_CHUNK,
+    SharedDictionary, Trained,
 };
 
 /// One byte in this many is sampled, from `MIN_SAMPLE` to `MAX_SAMPLE` in all.
@@ -327,7 +327,7 @@ pub(super) fn due(
         return None;
     }
     let holding = picture.holding();
-    if holding.raw() == 0 || state.active.is_none() && holding.stored < MIN_STORED {
+    if holding.raw() == 0 || state.current.iter().next().is_none() && holding.stored < MIN_STORED {
         return None;
     }
     let Some(last) = trained else {
@@ -340,7 +340,7 @@ pub(super) fn due(
 /// publication can be counted as part of the checkpoint.
 pub(super) fn recovered(context: &DictionaryContext, picture: &catalog::Picture) {
     let mut state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
-    if state.active.is_some() {
+    if state.current.iter().next().is_some() {
         state.trained = Some(trained_on(picture.holding(), context.arrived()));
     }
 }
@@ -487,7 +487,7 @@ impl Core {
         }
         let (incumbent, compare) = {
             let state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
-            (state.active.clone(), arrived >= state.compare_at)
+            (state.current.first.clone(), arrived >= state.compare_at)
         };
         let words = incumbent.as_ref().is_some_and(|d| d.words.is_some());
         let mut sample = Sample::default();
@@ -632,7 +632,7 @@ impl Core {
                 .dictionary_adoptions
                 .fetch_add(1, Ordering::Relaxed);
         }
-        state.active = active;
+        state.current = Dictionaries::single(active);
         Ok(true)
     }
 }

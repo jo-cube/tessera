@@ -4,9 +4,9 @@
 use super::{Data, Form, Id, Packed, Picture};
 use crate::block::{BlockPosition, BlockView, Value};
 use crate::engine::dictionaries::Sample;
-use crate::run::CorruptRun;
 use crate::run::Run;
 use crate::run::waiting::{self, Stream};
+use crate::run::{CorruptRun, Dictionaries};
 use std::sync::Arc;
 
 /// What a picture holds, each file counted once.
@@ -33,12 +33,25 @@ impl Holding {
     }
 }
 
+impl super::Held {
+    fn stale_bytes(&self, active: &Dictionaries) -> u64 {
+        let Data::Packed(run) = &self.data else {
+            return 0;
+        };
+        let (lo, hi) = self.bounds();
+        let (dict, end) = active.at(lo);
+        if run.dictionary().map(|d| d.id) != dict.map(|d| d.id) || end.is_some_and(|k| k <= hi) {
+            run.stored_len() as u64
+        } else {
+            0
+        }
+    }
+}
+
 impl super::Batch {
     /// A bulk build can span a change of dictionary, even between files.
-    pub(in crate::engine) fn has_stale_run(&self, active: Option<u64>) -> bool {
-        self.0.iter().any(|file| {
-            matches!(&file.data, Data::Packed(run) if run.dictionary().map(|d| d.id) != active)
-        })
+    pub(in crate::engine) fn has_stale_run(&self, active: &Dictionaries) -> bool {
+        self.0.iter().any(|file| file.stale_bytes(active) != 0)
     }
 }
 
@@ -103,22 +116,13 @@ impl Picture {
     }
 
     /// For each settled stripe, returns `(row_id, stale_stored_bytes)` for files
-    /// whose dictionary id differs from `active`.
-    pub(in crate::engine) fn stale_dict_stripes(&self, active: Option<u64>) -> Vec<(Id, u64)> {
+    /// that cross a cut or use an outdated dictionary.
+    pub(in crate::engine) fn stale_dict_stripes(&self, active: &Dictionaries) -> Vec<(Id, u64)> {
         self.rows
             .iter()
             .filter(|row| row.form == Form::Stripe && row.owner.is_none())
             .map(|row| {
-                let stale: u64 = row
-                    .files
-                    .iter()
-                    .filter_map(|file| match &file.data {
-                        Data::Packed(run) if run.dictionary().map(|d| d.id) != active => {
-                            Some(run.stored_len() as u64)
-                        }
-                        _ => None,
-                    })
-                    .sum();
+                let stale: u64 = row.files.iter().map(|file| file.stale_bytes(active)).sum();
                 (row.id, stale)
             })
             .collect()

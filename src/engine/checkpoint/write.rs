@@ -62,7 +62,7 @@ fn discard(dir: &Path, generation: u64) {
 /// One keyspace of a checkpoint image.
 struct ImageKeyspace {
     waiting: BTreeMap<u128, Object>,
-    active_dictionary: Option<Arc<SharedDictionary>>,
+    active: crate::run::Dictionaries,
     prefix_filter: crate::PrefixFilter,
     id: u32,
     name: Arc<str>,
@@ -141,7 +141,7 @@ impl Core {
                 .iter()
                 .map(|(&id, space)| ImageKeyspace {
                     waiting: Default::default(),
-                    active_dictionary: space.dictionaries.active(),
+                    active: space.dictionaries.current(),
                     prefix_filter: space.prefix_filter(),
                     id,
                     name: Arc::clone(&space.name),
@@ -178,7 +178,12 @@ impl<'a> Commit<'a> {
         metadata: Option<&[u8]>,
     ) -> Self {
         let keyspaces = image.keyspaces.iter().map(|space| KeyspaceEntry {
-            active_dictionary: space.active_dictionary.as_ref().map_or(0, |d| d.id),
+            active_dictionary: space.active.first.as_ref().map_or(0, |d| d.id),
+            ranges: space
+                .active
+                .ranges
+                .as_ref()
+                .map(|r| (r.other.as_ref().map_or(0, |d| d.id), r.cuts.clone())),
             prefix_filter: space.prefix_filter,
             dictionaries: Vec::new(),
             id: space.id,
@@ -294,7 +299,9 @@ impl<'a> Commit<'a> {
                 Object::Keys(keys) => Some(keys.dictionaries()),
                 Object::Pages(_) => None,
             });
-            let used: BTreeMap<u64, _> = (space.active_dictionary.iter())
+            let used: BTreeMap<u64, _> = space
+                .active
+                .iter()
                 .chain(packed)
                 .chain(waiting.flatten())
                 .map(|dictionary| (dictionary.id, dictionary))

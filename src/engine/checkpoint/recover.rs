@@ -285,8 +285,18 @@ impl Generation<'_> {
             for (entry, runs) in manifest.keyspaces.iter().zip(contents.runs) {
                 let name: Arc<str> = Arc::from(entry.name.as_str());
                 let space = KeyspaceState::new(Arc::clone(&name), entry.prefix_filter);
-                space.dictionaries.state.lock().unwrap().active =
-                    contents.dictionaries.get(&entry.active_dictionary).cloned();
+                let first = contents.dictionaries.get(&entry.active_dictionary).cloned();
+                let current = if let Some((other, cuts)) = &entry.ranges {
+                    crate::run::Dictionaries::alternating(
+                        first,
+                        contents.dictionaries.get(other).cloned(),
+                        cuts.clone(),
+                    )
+                    .ok_or_else(|| self.damaged(Damage::KEYSPACES))?
+                } else {
+                    crate::run::Dictionaries::single(first)
+                };
+                space.dictionaries.state.lock().unwrap().current = current;
                 state.names.insert(name, entry.id);
                 state.keyspaces.insert(entry.id, space);
                 stripes.push((entry.id, runs));

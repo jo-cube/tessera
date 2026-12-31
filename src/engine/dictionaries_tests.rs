@@ -324,7 +324,7 @@ fn a_checkpoint_saves_a_dictionary_that_only_waiting_files_use() {
     )
     .unwrap()
     .with_words(words);
-    context.state.lock().unwrap().active = Some(d);
+    context.state.lock().unwrap().current = Dictionaries::single(Some(d));
     // The number in the sample can be supplied by the key itself.
     space.put(b"100", &sample).unwrap();
     for i in (0..256u32).rev() {
@@ -351,7 +351,7 @@ fn a_checkpoint_saves_a_dictionary_that_only_waiting_files_use() {
             .unwrap(),
         [Some(sample.as_slice()), None]
     );
-    context.state.lock().unwrap().active = None;
+    context.state.lock().unwrap().current = Dictionaries::default();
 
     engine.checkpoint_to(&scratch.0).unwrap();
     let reopened = Engine::open(&scratch.0, Options::default()).unwrap();
@@ -424,7 +424,7 @@ fn closing_during_dictionary_training_joins_the_trainer() {
     task.join().unwrap().unwrap();
     assert_eq!(Arc::strong_count(&core), 1);
     let state = context.state.lock().unwrap();
-    assert!(state.trained.is_none() && state.active.is_none());
+    assert!(state.trained.is_none() && state.current.first.is_none());
 }
 
 #[test]
@@ -847,14 +847,15 @@ fn an_ordered_extension_built_before_adoption_gets_refreshed() {
         built.reached();
         trainer.release();
         finish_training(&engine);
-        let active = context_of(&engine, &space).active().unwrap().id;
+        let active = context_of(&engine, &space).current();
+        assert!(active.first.is_some());
         let stale = || {
             engine
                 .core
                 .waves
                 .picture(space.id())
                 .unwrap()
-                .stale_dict_stripes(Some(active))
+                .stale_dict_stripes(&active)
                 .iter()
                 .any(|&(_, bytes)| bytes != 0)
         };
