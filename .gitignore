@@ -11,3 +11,6 @@ rustc-ice-*.txt
 .claude/
 .codegraph/
 /.work/
+
+# macOS Finder metadata
+.DS_Store
