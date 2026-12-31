@@ -456,10 +456,11 @@ fn closing_during_dictionary_training_joins_the_trainer() {
     let core = engine.core.clone();
     let (entered, ready) = std::sync::mpsc::channel();
     let (release, resume) = std::sync::mpsc::channel();
-    let resume = Mutex::new(resume);
-    core.hooks.before_dictionary.set(move |()| {
+    // Once released, a worker may start another training before the pool
+    // stops. Only the first one waits here.
+    core.hooks.before_dictionary.once(move |()| {
         entered.send(()).unwrap();
-        resume.lock().unwrap().recv().unwrap();
+        resume.recv().unwrap();
     });
     let context = context_of(&engine, &engine.ks());
     fill(&engine, &engine.ks(), 3, false);
