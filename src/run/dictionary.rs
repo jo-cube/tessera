@@ -34,8 +34,6 @@ pub(crate) struct Trained {
 pub(crate) struct DictionaryState {
     pub(crate) current: Dictionaries,
     pub(crate) trained: Option<Trained>,
-    /// Compare both forms until a full packed sample sets this threshold.
-    pub(crate) compare_at: u64,
 }
 
 /// One snapshot per build. The first range starts at the empty key.

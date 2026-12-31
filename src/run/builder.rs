@@ -329,6 +329,12 @@ impl<'d> RunBuilder<'d> {
         }
     }
 
+    /// Running trial cost after ending a place. Index separators can
+    /// shorten when the next block starts.
+    pub(crate) fn placed_bytes(&self) -> usize {
+        self.storage.frames_len + self.table.len() + self.keys.len()
+    }
+
     pub(crate) fn samples(&mut self) -> impl Iterator<Item = (Box<[u8]>, usize)> {
         self.end_place();
         self.record_count = 0;

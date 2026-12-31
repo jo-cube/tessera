@@ -485,15 +485,12 @@ impl Core {
         if superseded() {
             return Ok(false);
         }
-        let (incumbent, compare) = {
-            let state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
-            (state.current.first.clone(), arrived >= state.compare_at)
-        };
-        let words = incumbent.as_ref().is_some_and(|d| d.words.is_some());
-        let mut sample = Sample::default();
-        if compare || words {
-            sample.examples.limit = examples;
+        let incumbent = context.current();
+        if examples == 0 && incumbent.iter().next().is_some() {
+            return Ok(false);
         }
+        let mut sample = Sample::default();
+        sample.examples.limit = examples;
         sample.examples.sample = limit;
         // Share by input weight. A few ungrouped waiting records
         // should not displace most of a packed column sample.
@@ -532,19 +529,18 @@ impl Core {
             ceiling
         } else {
             compact
-                .max(incumbent.as_ref().map_or(0, |d| d.bytes.len()))
+                .max(incumbent.iter().map(|d| d.bytes.len()).max().unwrap_or(0))
                 .min(ceiling)
         };
         // Price the dictionary by the input represented by these blocks.
         let ordinary = bytes as f64 / (bytes + expanded) as f64;
-        let compared = compare && !examples.held.is_empty() && !examples.train.is_empty();
-        let base = incumbent.as_ref().and_then(|d| d.words.as_deref());
+        let base = incumbent.iter().find_map(|d| d.words.as_deref());
         let mut candidate = examples.candidate(base, target);
         if superseded() {
             return Ok(false);
         }
         let (train, sizes) = Sample::training(train);
-        let active = if compare || !words {
+        let active = {
             #[cfg(test)]
             self.hooks.before_ordinary_training.run(());
             let raw: usize = held.iter().map(|b| b.len()).sum();
@@ -557,7 +553,7 @@ impl Core {
                     + own as f64 * part
             };
             let none = cost(None);
-            let old = incumbent.as_ref().filter(|d| d.words.is_none());
+            let old = incumbent.iter().find(|d| d.words.is_none());
             let current = old.map(|d| cost(Some(d)));
             if superseded() {
                 return Ok(false);
@@ -585,8 +581,6 @@ impl Core {
                 }
             }
             choice
-        } else {
-            incumbent.clone()
         };
         drop(held);
         if superseded() {
@@ -605,7 +599,7 @@ impl Core {
             holding.input(),
             candidate,
             active,
-            incumbent.as_ref(),
+            &incumbent,
             refresh,
         );
         let _catalog = self.write_shared();
@@ -617,24 +611,24 @@ impl Core {
             .dictionary_trainings
             .fetch_add(1, Ordering::Relaxed);
         let mut state = context.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if compared && holding.settled && limit == MAX_SAMPLE {
-            // After a full packed sample, wait until the original volume falls
-            // below the ordinary adoption margin relative to new input.
-            state.compare_at =
-                arrived.saturating_add((holding.input() as f64 / ADOPTION_GAIN) as u64);
-        }
-        if active.as_ref().map(|d| d.id) == incumbent.as_ref().map(|d| d.id) {
+        if active.same(&incumbent) {
             return Ok(false);
         }
         #[cfg(any(test, feature = "diagnostics"))]
-        if active.is_some() {
+        if active.iter().next().is_some() {
             self.resources
                 .dictionary_adoptions
                 .fetch_add(1, Ordering::Relaxed);
         }
-        state.current = Dictionaries::single(active);
+        state.current = active;
         Ok(true)
     }
+}
+
+struct Trial {
+    total: f64,
+    dictionary: f64,
+    places: Vec<f64>,
 }
 
 impl Examples {
@@ -643,72 +637,152 @@ impl Examples {
         core: &Core,
         total: u64,
         candidate: Option<Arc<SharedDictionary>>,
-        baseline: Option<Arc<SharedDictionary>>,
-        current: Option<&Arc<SharedDictionary>>,
-        rewrite: bool,
-    ) -> Option<Arc<SharedDictionary>> {
-        let old = current.filter(|d| d.words.is_some());
+        ordinary: Option<Arc<SharedDictionary>>,
+        current: &Dictionaries,
+        refresh: bool,
+    ) -> Dictionaries {
+        let old = current.iter().find(|d| d.words.is_some());
         if self.held.is_empty() || self.train.is_empty() {
-            return old.cloned().or(baseline);
-        }
-        // A word-only refresh starts with the incumbent. Otherwise first
-        // judge the incumbent against the best ordinary encoding.
-        let word_only = baseline.as_ref().is_some_and(|d| d.words.is_some());
-        let keep = old.filter(|_| !word_only);
-        if keep.is_none() && candidate.is_none() {
-            return baseline;
-        }
-        let mut best = self.trial(core, total, baseline.as_ref());
-        let mut choice = baseline;
-        if let Some(dict) = keep {
-            let size = self.trial(core, total, Some(dict));
-            let keep_words = if rewrite {
-                best >= replacement_limit(size)
+            return if old.is_some() {
+                current.clone()
             } else {
-                size <= best * (1.0 - ADOPTION_GAIN)
+                Dictionaries::single(ordinary)
             };
-            if keep_words {
-                best = size;
-                choice = Some(dict.clone());
+        }
+        if old.is_none() && candidate.is_none() {
+            return Dictionaries::single(ordinary);
+        }
+        let plain = self.trial(core, total, ordinary.as_ref());
+        let mut best = plain.total;
+        let mut single = ordinary.clone();
+        let mut mixed = None;
+        for (incumbent, dict) in [(true, old), (false, candidate.as_ref())] {
+            let Some(dict) = dict else { continue };
+            let words = self.trial(core, total, Some(dict));
+            let wins = if incumbent && refresh {
+                best >= replacement_limit(words.total)
+            } else if !incumbent && (refresh || single.is_some()) {
+                words.total <= replacement_limit(best)
+            } else {
+                words.total <= best * (1.0 - ADOPTION_GAIN)
+            };
+            if wins {
+                single = Some(dict.clone());
+                best = words.total;
+            }
+            if let Some((cost, first_words, cuts)) = self.ranges(&plain, &words, current)
+                && mixed
+                    .as_ref()
+                    .is_none_or(|(price, _)| cost < replacement_limit(*price))
+            {
+                let mut pair = [ordinary.clone(), Some(dict.clone())];
+                if first_words {
+                    pair.swap(0, 1);
+                }
+                let [first, other] = pair;
+                mixed = Dictionaries::alternating(first, other, cuts).map(|d| (cost, d));
             }
         }
-        if let Some(dict) = candidate {
-            let limit = if rewrite || choice.is_some() {
-                replacement_limit(best)
-            } else {
-                best * (1.0 - ADOPTION_GAIN)
-            };
-            let size = self.trial(core, total, Some(&dict));
-            if size <= limit {
-                choice = Some(dict);
-            }
+        if let Some((cost, pair)) = mixed
+            && cost <= best * (1.0 - ADOPTION_GAIN)
+        {
+            return pair;
         }
-        choice
+        Dictionaries::single(single)
     }
 
-    fn trial(&self, core: &Core, total: u64, dict: Option<&Arc<SharedDictionary>>) -> f64 {
+    /// The cheapest prefix ending in each form either continued it or
+    /// paid one whole-sample adoption margin to switch at this place.
+    fn ranges(
+        &self,
+        plain: &Trial,
+        words: &Trial,
+        current: &Dictionaries,
+    ) -> Option<(f64, bool, Vec<Vec<u8>>)> {
+        let best = plain.total.min(words.total);
+        let step = best * ADOPTION_GAIN;
+        let mut cost = [0.0_f64; 2];
+        let mut path = Vec::with_capacity(self.places.len());
+        for (&a, &b) in plain.places.iter().zip(&words.places) {
+            let [x, y] = cost;
+            path.push([y + step < x, y <= x + step]);
+            cost = [x.min(y + step) + a, y.min(x + step) + b];
+        }
+        let mut word = cost[1] < cost[0];
+        let own = plain.dictionary + words.dictionary;
+        let price = cost[usize::from(word)] + own;
+        if price > best * (1.0 - ADOPTION_GAIN) {
+            return None;
+        }
+        let key = |i: usize| self.held[self.places[i].start].row(&self.data).0;
+        // Re-score the existing cuts even when a dictionary changed. Moving
+        // them for sampling noise would make otherwise fresh files stale.
+        if let Some(ranges) = &current.ranges {
+            let kept = plain
+                .places
+                .iter()
+                .zip(&words.places)
+                .enumerate()
+                .map(|(i, (&a, &b))| {
+                    if current.at(key(i)).0.is_some_and(|d| d.words.is_some()) {
+                        b
+                    } else {
+                        a
+                    }
+                })
+                .sum::<f64>()
+                + own
+                + step * ranges.cuts.len() as f64;
+            if price >= replacement_limit(kept) && kept <= best * (1.0 - ADOPTION_GAIN) {
+                let first = current.first.as_ref().is_some_and(|d| d.words.is_some());
+                return Some((kept, first, ranges.cuts.clone()));
+            }
+        }
+        let mut cuts = Vec::new();
+        for i in (1..path.len()).rev() {
+            let prior = path[i][usize::from(word)];
+            if word != prior {
+                // Use the shortest prefix separating the two places so
+                // a common key prefix stays together across sample gaps.
+                let left = self.held[self.places[i - 1].end - 1].row(&self.data).0;
+                let right = key(i);
+                cuts.push(right[..=crate::block::common_prefix_len(left, right)].to_vec());
+                word = prior;
+            }
+        }
+        cuts.reverse();
+        Some((price, word, cuts))
+    }
+
+    fn trial(&self, core: &Core, total: u64, dict: Option<&Arc<SharedDictionary>>) -> Trial {
         // Include ordinary column trials. Keep these builds out of store totals.
         let pool = crate::chunk::ChunkPool::with_slots(0, 1);
         let mut builder =
             crate::run::RunBuilder::in_pool(core.encoding, core.target_block_compressed, &pool);
         builder.set_dictionary(dict);
         builder.limit_filter_build_bytes(0);
-        let mut last = None;
+        let mut places = Vec::with_capacity(self.places.len());
+        let mut before = 0.;
         for place in &self.places {
             for r in &self.held[place.clone()] {
                 let (k, v) = r.row(&self.data);
-                if last.is_none_or(|key| key < k) {
-                    builder
-                        .add(k, Value::Bytes(v))
-                        .expect("bounded sorted sample");
-                    last = Some(k);
-                }
+                builder
+                    .add(k, Value::Bytes(v))
+                    .expect("bounded sorted sample");
             }
             builder.end_place();
+            let bytes = builder.placed_bytes() as f64;
+            places.push(bytes - before);
+            before = bytes;
         }
         let run = builder.finish();
         let share = run.logical_len() as f64 / total.max(1) as f64;
-        run.stored_len() as f64 + dict.map_or(0, |d| d.stored_len()) as f64 * share
+        let dictionary = dict.map_or(0, |d| d.stored_len()) as f64 * share;
+        Trial {
+            total: run.stored_len() as f64 + dictionary,
+            dictionary,
+            places,
+        }
     }
 
     fn candidate(&mut self, base: Option<&Words>, target: usize) -> Option<PackedTraining> {
@@ -719,6 +793,21 @@ impl Examples {
         self.places.retain(|p| !p.is_empty());
         self.places
             .sort_unstable_by_key(|place| self.held[place.start].row(data).0);
+        // Places from overlapping stripes can repeat a prefix of rows.
+        // Keep exactly the strictly increasing subsequence the trials pack.
+        let mut last = None;
+        self.places.retain_mut(|place| {
+            while place.start < place.end
+                && last.is_some_and(|k| self.held[place.start].row(data).0 <= k)
+            {
+                place.start += 1;
+            }
+            if place.start == place.end {
+                return false;
+            }
+            last = Some(self.held[place.end - 1].row(data).0);
+            true
+        });
         let rows = || self.train.iter().map(|r| r.row(&self.data));
         let mut budget = crate::run::SAMPLE_CHUNK;
         let pilot = Words::learn(rows().take_while(|(k, v)| {

@@ -172,6 +172,10 @@ Keys compare bytewise. The same key in two keyspaces is two distinct records.
 
 ### Keyspaces and scans
 
+Put unlike kinds of records in separate keyspaces. One [atomic batch](#operations-and-consistency)
+can update them together. Within a keyspace, Tessera can adapt compression
+to distinct key ranges. It cannot separate kinds that alternate row by row.
+
 Use `keyspace(name)` to create or open, `existing_keyspace(name)` to
 look up without creating and `keyspaces()` to list live names in byte
 order. See [name and count limits](#limits). `drop_keyspace` retires the

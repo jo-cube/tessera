@@ -723,6 +723,7 @@ fn check_rows(reader: &mut Reader<'_>, ks: &Keyspace, rows: &[(Vec<u8>, Vec<u8>)
 
 enum RowForm {
     Words,
+    Mixed,
     Columns,
     Plain,
     Raw,
@@ -753,7 +754,7 @@ fn fresh_rows(engine: &Engine, ks: &Keyspace, form: &RowForm) -> Vec<(Vec<u8>, V
     add(format!("8234568/{}", "a".repeat(17)), 8234568);
     add(format!("3456789/{}", "x".repeat(512)), 3456789);
     add(format!("{}/9876543", "y".repeat(512)), 9876543);
-    if matches!(form, RowForm::Words) {
+    if matches!(form, RowForm::Words | RowForm::Mixed) {
         let words = Words::learn(rows.iter().map(|(k, v)| (k.as_slice(), v.as_slice()))).unwrap();
         let mut packer = crate::run::words::Packer::default();
         for (key, value) in &rows {
@@ -771,7 +772,15 @@ fn fresh_rows(engine: &Engine, ks: &Keyspace, form: &RowForm) -> Vec<(Vec<u8>, V
         let context = engine.core.read_shared().keyspaces[&ks.id()]
             .dictionaries
             .clone();
-        context.install_for_test(dict);
+        context.install_for_test(dict.clone());
+        if matches!(form, RowForm::Mixed) {
+            context.state.lock().unwrap().current = crate::run::Dictionaries::alternating(
+                None,
+                Some(dict),
+                vec![b"2".to_vec(), b"item/4050".to_vec()],
+            )
+            .unwrap();
+        }
     }
     rows.insert(b"empty".to_vec(), vec![]);
     rows.insert(b"tiny".to_vec(), vec![0xff]);
@@ -787,7 +796,7 @@ fn fresh_rows(engine: &Engine, ks: &Keyspace, form: &RowForm) -> Vec<(Vec<u8>, V
 #[test]
 fn fresh_rows_read_back_in_every_encoding() {
     use RowForm::*;
-    for form in [Words, Columns, Plain, Raw] {
+    for form in [Words, Mixed, Columns, Plain, Raw] {
         let options = Options {
             background_threads: 1,
             compression: if matches!(form, Raw) {
@@ -834,7 +843,7 @@ fn fresh_rows_read_back_in_every_encoding() {
         assert_eq!(
             runs.iter()
                 .any(|r| r.dictionary().is_some_and(|d| d.words.is_some())),
-            matches!(form, Words)
+            matches!(form, Words | Mixed)
         );
         check(&engine, &mut reader, &ks);
         drop(reader);
@@ -853,6 +862,18 @@ fn fresh_rows_read_back_in_every_encoding() {
         assert_eq!(recovered.waiting_rows(), 1);
         assert!(recovered.packed_runs().is_empty());
         check(&reopened, &mut reopened.reader(), &space);
+        if matches!(form, Mixed) {
+            let active = reopened.core.read_shared().keyspaces[&space.id()]
+                .dictionaries
+                .current();
+            assert_eq!(
+                active.ranges.unwrap().cuts,
+                [b"2".to_vec(), b"item/4050".to_vec()]
+            );
+            drop(_hold);
+            reopened.wait_for_compaction().unwrap();
+            check(&reopened, &mut reopened.reader(), &space);
+        }
     }
 }
 

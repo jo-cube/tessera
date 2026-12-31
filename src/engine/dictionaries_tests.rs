@@ -635,7 +635,6 @@ fn small_rewrites_wait_until_as_much_has_arrived_as_was_held() {
     let trainings = &engine.core.resources.dictionary_trainings;
     fill(&engine, &space, 1, false);
     finish_training(&engine);
-    assert_eq!(context.state.lock().unwrap().compare_at, 0);
     let due = due_of(&engine, &space).unwrap();
     let mut batch = WriteBatch::new();
     for i in 0..1_000u32 {
@@ -650,7 +649,6 @@ fn small_rewrites_wait_until_as_much_has_arrived_as_was_held() {
     // Only a trial that saw both stripes needs a second look.
     assert!(matches!(trainings.load(Ordering::Relaxed), 2 | 3));
     assert!(context.state.lock().unwrap().trained.unwrap().settled);
-    assert_eq!(context.state.lock().unwrap().compare_at, 0);
 }
 
 #[test]
@@ -668,7 +666,6 @@ fn a_recovered_dictionary_is_judged_again_only_after_new_data() {
     reopened.flush().unwrap();
     finish_training(&reopened);
     assert_eq!(trainings.load(Ordering::Relaxed), 0);
-    assert_eq!(context.state.lock().unwrap().compare_at, 0);
     let mut batch = WriteBatch::new();
     for i in 6_000..10_000u32 {
         batch.put(&reopened.ks(), &i.to_be_bytes(), &value(i, 5, false));
@@ -676,8 +673,6 @@ fn a_recovered_dictionary_is_judged_again_only_after_new_data() {
     reopened.ingest_sorted(&batch).unwrap();
     finish_training(&reopened);
     assert_eq!(trainings.load(Ordering::Relaxed), 1);
-    // A growing sample still compares both forms at the next training.
-    assert_eq!(context.state.lock().unwrap().compare_at, 0);
 }
 
 #[test]
@@ -956,14 +951,12 @@ fn a_keyspace_uses_words_for_numeric_rows_and_retires_them_for_noise() {
 
     // While the sample is growing, the next training must also compare
     // ordinary blocks, even with a word dictionary in use.
-    assert_eq!(context.state.lock().unwrap().compare_at, 0);
     let due = due_of(&engine, &space).unwrap();
     while context.arrived() < due {
         fill(&engine, &space, 1, true);
         // Keep hidden copies from diluting the dictionary's share of the sample.
         finish_training(&engine);
     }
-    assert_eq!(context.state.lock().unwrap().compare_at, 0);
     assert!(context.active().is_none_or(|d| d.words.is_none()));
     for i in 0..4096u32 {
         assert_eq!(
@@ -1009,11 +1002,22 @@ fn a_retired_word_list_sets_no_replacement_margin() {
         .unwrap()
         .with_words(full);
     let total = rows.data.len() as u64;
-    let plain = rows.trial(core, total, None);
-    assert!(rows.trial(core, total, Some(&old)) > plain);
-    assert!(rows.trial(core, total, Some(&new)) <= plain * (1.0 - ADOPTION_GAIN));
-    let chosen = rows.choose(core, total, Some(new), None, Some(&old), false);
-    assert!(chosen.is_some_and(|d| d.words.is_some() && d.id != old.id));
+    let plain = rows.trial(core, total, None).total;
+    assert!(rows.trial(core, total, Some(&old)).total > plain);
+    assert!(rows.trial(core, total, Some(&new)).total <= plain * (1.0 - ADOPTION_GAIN));
+    let chosen = rows.choose(
+        core,
+        total,
+        Some(new),
+        None,
+        &Dictionaries::single(Some(old.clone())),
+        false,
+    );
+    assert!(
+        chosen
+            .first
+            .is_some_and(|d| d.words.is_some() && d.id != old.id)
+    );
 }
 
 #[test]
@@ -1262,8 +1266,15 @@ fn distant_column_neighbourhoods_keep_their_own_layout() {
     let candidate = rows.candidate(None, MIN_DICTIONARY).unwrap();
     let words = rows.fit(&engine.core, MIN_DICTIONARY, candidate).unwrap();
     let total = rows.sample as u64 * SAMPLED_SHARE;
-    let choice = rows.choose(&engine.core, total, Some(words), None, None, false);
-    assert!(choice.is_none());
+    let choice = rows.choose(
+        &engine.core,
+        total,
+        Some(words),
+        None,
+        &Dictionaries::default(),
+        false,
+    );
+    assert!(choice.iter().next().is_none());
 }
 
 #[test]
@@ -1282,4 +1293,54 @@ fn a_small_sorted_store_keeps_plain_blocks() {
     assert!(engine.engine_stats().run_bytes >= MIN_STORED);
     assert!(due_of(&engine, &space).is_some());
     assert!(context_of(&engine, &space).active().is_none());
+}
+
+#[test]
+fn separated_places_share_two_forms_and_keep_a_cut_across_a_gap() {
+    let mut rows = Examples::default();
+    for key in [b"aa", b"bb", b"cc", b"dd", b"ee"] {
+        let start = rows.data.len() as u32;
+        rows.data.extend(key);
+        rows.places.push(rows.held.len()..rows.held.len() + 1);
+        rows.held.push(Example(start, start + 2, start + 2));
+    }
+    let trial = |places: Vec<f64>| Trial {
+        total: places.iter().sum(),
+        dictionary: 0.,
+        places,
+    };
+    let plain = trial(vec![10., 10., 90., 90., 10.]);
+    let words = trial(vec![90., 90., 10., 10., 90.]);
+    let (_, first, cuts) = rows
+        .ranges(&plain, &words, &Dictionaries::default())
+        .unwrap();
+    assert!(!first);
+    assert_eq!(cuts, [b"c", b"e"]);
+    let pool = crate::chunk::ChunkPool::with_slots(0, 1);
+    let table = Words::learn(std::iter::repeat_n((&[][..], b"title".as_slice()), 2)).unwrap();
+    let samples: Vec<_> = (0..256).map(|i| value(i, 3, false)).collect();
+    let dict = SharedDictionary::train(
+        &samples.concat(),
+        &samples.iter().map(Vec::len).collect::<Vec<_>>(),
+        MIN_DICTIONARY,
+        pool.ledger().clone(),
+    )
+    .unwrap()
+    .with_words(table);
+    let old =
+        Dictionaries::alternating(None, Some(dict), vec![b"bc".to_vec(), b"ef".to_vec()]).unwrap();
+    let (_, _, kept) = rows.ranges(&plain, &words, &old).unwrap();
+    // The second boundary puts "ee" in the wrong form, so both are reconsidered.
+    assert_eq!(kept, cuts);
+    let old = Dictionaries::alternating(
+        None,
+        old.iter().next().cloned(),
+        vec![b"bc".to_vec(), b"de".to_vec()],
+    )
+    .unwrap();
+    assert_eq!(
+        rows.ranges(&plain, &words, &old).unwrap().2,
+        old.ranges.as_ref().unwrap().cuts
+    );
+    assert!(rows.ranges(&plain, &plain, &old).is_none());
 }

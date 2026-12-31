@@ -330,12 +330,9 @@ packed and waiting data in bounded chunks. It holds out the first place
 and every tenth thereafter for scoring, then mixes the training chunks. This spreads files and key ranges across the prefix
 FastCover trains on and the tail it uses to compare results.
 
-Training compares both forms whenever it has whole examples, up to and
-including the first full sample from one packed stripe. Then it refreshes
-the current form alone until new input, including overwrites, reaches
-50 times the volume at comparison (the reciprocal of the ordinary adoption
-margin). Recovery restarts this sequence. A superseded training leaves
-the threshold alone.
+Training compares both forms whenever it has whole examples. If the
+memory limit leaves too little room, the current dictionaries and key
+ranges stay in force.
 
 The ordinary comparison includes a share of [dictionary and prepared table
 memory](src/run/dictionary.rs). A candidate must beat plain encoding by
@@ -395,6 +392,17 @@ and to extensions of a word list. An incumbent must earn its place
 against ordinary encoding during growth. On a packed stripe refresh
 the challenger must cover the allowance on both estimates.
 Word blocks have a [smaller target](docs/options.md#block_size).
+
+The same trials give the cost of each place in key order. The worker
+keeps the cheapest sequence ending in each form, charging 2% of the
+better single form's total for each switch. Using both forms must still
+save 2% after paying for both dictionaries. A switch uses the shortest
+prefix of the next place that separates it from the preceding place.
+The worker scores existing cuts too and keeps them within the replacement
+margin. Flushes, sorted batches, gathers and folds start a new file at
+each switch. A file crossing a cut or using the wrong dictionary for its
+range counts as stale. A running job publishes its original interval
+even if the cuts change, then the pool checks the resulting stripe.
 
 Each value stands alone. A word supplies the text before a number and
 its spelling rule, or the remaining text. An unknown word travels inline.
