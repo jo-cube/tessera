@@ -11,6 +11,8 @@ pub(super) struct Budget {
     pub(super) piece: usize,
     pub(super) cache: usize,
     pub(super) slot: usize,
+    /// One flush and room for writers to keep filling tables during training.
+    pub(super) training_reserve: usize,
 }
 
 impl Budget {
@@ -30,6 +32,7 @@ impl Budget {
             piece,
             cache,
             slot,
+            training_reserve: slot + (limit / 8).min(64 << 20),
         }
     }
 }

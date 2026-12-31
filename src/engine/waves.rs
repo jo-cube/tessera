@@ -913,7 +913,7 @@ impl Pool {
             if !s.training
                 && !s.train_check.is_empty()
                 && s.reserved != 0
-                && left < dictionaries::FIRST_ROOM + b.slot + core.rotation_budget()
+                && left < dictionaries::FIRST_ROOM + b.training_reserve
             {
                 #[cfg(test)]
                 self.hooks.on_training_wait.run(());
@@ -1124,9 +1124,8 @@ impl Pool {
             s.spaces.get(&id).and_then(|space| {
                 // A published piece can still hold its dispatch slot while
                 // dropping inputs. Its remaining bytes are already charged.
-                // Allow for unfinished pieces and a flush beside the trainer.
                 let reserved = self.budget.map_or(0, |b| {
-                    ((s.planner.running() + 1) * b.slot).saturating_add(core.rotation_budget())
+                    (s.planner.running() * b.slot).saturating_add(b.training_reserve)
                 });
                 core.claim_training(
                     space.catalog.pin(),

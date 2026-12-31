@@ -1372,6 +1372,32 @@ fn a_sleeping_worker_keeps_the_time_for_a_busy_one() {
 }
 
 #[test]
+fn dictionary_training_waits_for_writer_room_beside_a_flush() {
+    for (limit, writers) in [(64 << 20, 8 << 20), (1 << 30, 64 << 20)] {
+        let core = Core::new(&Options {
+            memory_limit: Some(limit),
+            ..Options::default()
+        });
+        let pool = &core.waves;
+        let budget = pool.budget.unwrap();
+        let mut state = pool.lock();
+        state.train_check.insert(1);
+        state.reserved = budget.slot;
+        let needed = state.reserved + dictionaries::FIRST_ROOM + budget.slot + writers;
+        let ledger = core.chunks.ledger();
+        let _pin = ledger.charge(Account::Retained, budget.usable - ledger.used() - needed);
+        let last_byte = ledger.charge(Account::Retained, 1);
+        let mut scratch = catalog::Scratch::default();
+        assert!(pool.choose(&core, &mut state, &mut scratch).is_none());
+        drop(last_byte);
+        assert!(matches!(
+            pool.choose(&core, &mut state, &mut scratch),
+            Some(Task::Train(1))
+        ));
+    }
+}
+
+#[test]
 fn dictionary_training_leaves_room_for_claimed_flush_slices() {
     use crate::test_support::{HANG_GUARD, wait_until};
     use std::sync::mpsc;
@@ -1420,10 +1446,8 @@ fn dictionary_training_leaves_room_for_claimed_flush_slices() {
         here.recv_timeout(HANG_GUARD).unwrap();
     }
     wait_until(|| pool.lock().reserved == 3 * budget.slot);
-    // A minimum sample and both trials fit only if the trainer spends
-    // room already promised to the flush.
-    let left =
-        dictionaries::FIRST_ROOM + budget.slot + core.rotation_budget() + crate::chunk::CHUNK_BYTES;
+    // Leave room for the trainer and writers once the siblings finish.
+    let left = dictionaries::FIRST_ROOM + budget.training_reserve + crate::chunk::CHUNK_BYTES;
     assert!(left >= 4 * budget.slot);
     assert!(left - 3 * budget.slot < dictionaries::FIRST_ROOM);
     let _pin = ledger.charge(Account::Retained, budget.usable - ledger.used() - left);
