@@ -39,7 +39,8 @@ jobs:
       - run: just long
       - name: Repeat concurrency tests alone and under load
         run: |
-          filters=(write_queue:: batch::wide::tests:: waves::tests::quiet_
-                   waves::tests::low_rate_trickle bounded_concurrent_model partition_tests::)
+          filters=(memtable::shared:: engine::table_tests:: api_batch_tests::
+                   waves::tests::quiet_ waves::tests::low_rate_trickle
+                   bounded_concurrent_model)
           just repeat 20 "${filters[@]}"
           just repeat 20 "${filters[@]}" --load
