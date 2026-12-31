@@ -360,6 +360,10 @@ packs a sample of adjacent rows without a dictionary. The worker takes
 the blocks the builder chose, before frame compression. It releases the
 files as soon as sampling finishes.
 
+Under a memory limit, the block sample and the allowance for whole rows
+each need at least 1 MiB, or all the available decoded data if smaller.
+If only the block sample fits, training skips the comparison between forms.
+
 Whole examples use a separate allowance, including keys and offsets.
 A quarter is reserved for held-out rows. These places can extend into
 following blocks up to a raw block's worth of neighbours. None of those

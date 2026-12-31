@@ -401,20 +401,25 @@ impl Core {
         // sample and training needs the codec workspace. They do not overlap.
         let scratch = holding.largest_block.max(TRAINER_WORKSPACE);
         let desired = sample_len(holding.input()).min(holding.raw() as usize);
+        let minimum = desired.min(MIN_SAMPLE);
         let available = cap.saturating_sub(2 * CANDIDATE_ROOM);
         let sample = desired
             .min(available / 2)
             .min(available.saturating_sub(scratch));
-        if self.memory_limit.is_some() && sample < desired.min(MIN_SAMPLE) {
+        if self.memory_limit.is_some() && sample < minimum {
             return None;
         }
-        let sample = sample.max(desired.min(MIN_SAMPLE));
+        let sample = sample.max(minimum);
         // Leave room for whole records even if every block must be
         // expanded or sliced. Only charge the extra space when used.
         let base = sample.saturating_add(sample.max(scratch));
         let mut examples = sample;
         if self.memory_limit.is_some() {
             examples = examples.min(available.saturating_sub(base));
+            // A few rows from one place cannot judge the whole keyspace.
+            if examples < minimum {
+                examples = 0;
+            }
         }
         let charge = self.chunks.ledger().charge(
             crate::ledger::Account::BuildWorkspace,

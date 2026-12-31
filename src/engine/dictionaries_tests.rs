@@ -184,6 +184,41 @@ fn training_adopts_useful_tables_and_rejects_noise() {
     assert_eq!(due_of(&engine, &noise), due);
 }
 
+#[test]
+fn too_little_room_for_whole_rows_keeps_the_ordinary_dictionary() {
+    let limit = 64 << 20;
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(limit),
+        ..Options::default()
+    })
+    .unwrap();
+    let space = engine.ks();
+    fill(&engine, &space, 1, false);
+    finish_training(&engine);
+    let context = context_of(&engine, &space);
+    let current = context.active().unwrap();
+    assert!(current.words.is_none());
+
+    // Reconsider the same files with only a few KiB left after sampling blocks.
+    let core = &engine.core;
+    let free = limit - core.chunks.reserve_limit() - core.chunks.ledger().used();
+    let room = FIRST_ROOM - MIN_SAMPLE + (16 << 10);
+    context.state.lock().unwrap().trained = None;
+    let job = core
+        .claim_training(
+            core.waves.picture(space.id()).unwrap(),
+            context.clone(),
+            Arc::new(AtomicBool::new(true)),
+            true,
+            free - room,
+        )
+        .unwrap();
+    assert_eq!(job.sample, MIN_SAMPLE);
+    assert_eq!(job.examples, 0);
+    assert!(!core.train(job).unwrap());
+    assert_eq!(context.active().unwrap().id, current.id);
+}
+
 /// Record bytes that must have arrived for the next training while writes go
 /// on, once there was a first.
 fn due_of(engine: &Engine, space: &Keyspace) -> Option<u64> {
