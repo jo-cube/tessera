@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-<!-- curated -->
+## 0.9.0 - 2026-12-31
 
 ### Compatibility with 0.8.0
 
