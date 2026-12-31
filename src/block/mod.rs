@@ -1,14 +1,14 @@
 //! Compact, immutable, sorted data blocks.
 //!
 //! A block stores one record per key in strictly increasing key order.
-//! [`BlockBuilder`] encodes records supplied in that order. [`RecordWalk`]
-//! validates every record during run recovery.
+//! [`BlockBuilder`] encodes records supplied in that order. The test walk
+//! validates every record in a checkpoint.
 //!
 //! # Reading
 //!
 //! Full validation costs O(block length), so it is separated from access:
 //!
-//! - [`RecordWalk::validate_block_with`] checks recovered blocks.
+//! - `RecordWalk::validate_block_with` checks recovered blocks in tests.
 //! - [`BlockView::open`] costs O(1) and suits bytes already known to be valid,
 //!   such as a validated block decompressed again into a scratch buffer. Its
 //!   reads stay panic free and report what they touch; its documentation
@@ -46,19 +46,30 @@
 //! u16 row ordinal and a full key. The last four key bytes advance as a
 //! big-endian integer. Values follow in byte planes, or one base per range
 //! when the same increment reconstructs them too.
+//!
+//! Bit 7 denotes live rows with a common tag of one. Their prefix keys
+//! address no individual value bytes. Instead, the values section holds
+//! up to eight groups. After the group count, multiple groups have one
+//! group byte per row and a u16 start for each group after the first.
+//! Each group has a row count and pairs of a u16-length literal and a
+//! field, ending in a literal with field zero. A field selects key bytes
+//! or a column, optionally through a byte ID per row. Column boundaries
+//! use a fixed width, u16 ends or byte lengths with cumulative u16 ends
+//! every restart span (including the last partial span).
 
 mod builder;
+mod columns;
 mod reader;
-mod varint;
+pub(crate) mod varint;
 
 #[cfg(test)]
 pub(crate) mod tests;
 
 pub use builder::{BlockBuilder, BuildError};
-#[cfg(test)]
-pub(crate) use reader::opens as block_view_opens;
-pub(crate) use reader::{BlockLayout, Corruption, Head, LocatedValue, RecordWalk, ValueBuffer};
+pub(crate) use reader::{BlockLayout, Corruption, Head, LocatedValue, ValueBuffer};
 pub use reader::{BlockPosition, BlockView, CorruptBlock, Record};
+#[cfg(test)]
+pub(crate) use reader::{RecordWalk, opens as block_view_opens};
 
 /// Number of records between restart points written by [`BlockBuilder`].
 pub const RESTART_INTERVAL: usize = 16;
@@ -84,6 +95,7 @@ pub(crate) const SHARED_SUFFIX: u8 = 64;
 /// Bound each reader's scratch for assembling one value.
 const MAX_SHARED_WIDTH: usize = 4096;
 const RESTARTS: u8 = 1;
+pub(crate) const COLUMNS: u8 = 128;
 
 /// The low word of a fixed-width, big-endian counter.
 fn low_word(bytes: &[u8]) -> u32 {

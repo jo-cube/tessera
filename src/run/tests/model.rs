@@ -86,7 +86,8 @@ fn runs(seed: u64, cases: usize) {
     let mut reach = [0; 4];
     // Absent keys, and those a key filter ruled out.
     let mut absent = [0; 2];
-    for case in 0..cases {
+    // Also exercise adaptive layouts with and without prepared tables.
+    for case in 0..cases + 4 {
         let count = 1 + rng.below(300);
         let mut keys = case_keys(&mut rng, count);
         // Include delimited edge keys: fewer than count delimiters, empty
@@ -113,14 +114,43 @@ fn runs(seed: u64, cases: usize) {
         if case % 16 == 15 {
             records.clear();
         }
+        if case >= cases {
+            records = (0..320)
+                .map(|i| {
+                    let key = format!("item/{i:04}");
+                    let label = if i % 7 == 6 { "label" } else { "title" };
+                    let body = "ab".repeat(160);
+                    let n = i % 31;
+                    let text = match case - cases {
+                        0 | 1 => format!(r#"{{"key":"{key}","{label}":"{body}","n":{n}}}"#),
+                        2 => format!("{label}\t{body}\t{n}\tend"),
+                        _ => format!("{label}={body};n={n};key={key};"),
+                    };
+                    let value = (i != 133).then(|| text.into_bytes());
+                    (key.into_bytes(), value)
+                })
+                .collect();
+            keys = records.iter().map(|r| r.0.clone()).collect();
+        }
+        let make = |rng: &mut Rng| {
+            if case < cases {
+                return edge_builder(rng, &dictionary);
+            }
+            let mut builder = crate::run::RunBuilder::new(crate::run::Codec::Zstd);
+            builder.set_dictionary(((case - cases) % 2 == 1).then_some(&dictionary));
+            (builder, String::from("repeated fields"))
+        };
         let mut again = rng;
-        let (mut builder, encoding) = edge_builder(&mut rng, &dictionary);
+        let (mut builder, encoding) = make(&mut rng);
         let rule = RULES[rng.below(RULES.len())];
         let bottom = rng.below(2) == 0;
         builder.prefix_filter(rule, bottom);
         let run = build_with(builder, &records);
+        if case >= cases {
+            assert!(run.has_columns());
+        }
         let context = format!("case {case} {encoding} {rule:?} bottom={bottom}");
-        let (mut builder, _) = edge_builder(&mut again, &dictionary);
+        let (mut builder, _) = make(&mut again);
         builder.prefix_filter(rule, bottom);
         let rebuilt = build_with(builder, &records);
         assert_eq!(rebuilt.as_bytes(), run.as_bytes(), "{context}");
@@ -142,8 +172,27 @@ fn runs(seed: u64, cases: usize) {
             let bytes = run.as_bytes();
             Run::recover_persisted(bytes, filters, &ChunkPool::new(0), dict.clone()).unwrap()
         };
+        if case >= cases {
+            let mut bytes = run.as_bytes();
+            for at in 0..bytes.len() {
+                assert!(
+                    Run::recover_with(&bytes[..at], &[], &ChunkPool::new(0), dict.clone()).is_err()
+                );
+                bytes[at] ^= 1;
+                assert!(
+                    Run::recover_with(&bytes, &[], &ChunkPool::new(0), dict.clone()).is_err(),
+                    "changed byte {at}"
+                );
+                bytes[at] ^= 1;
+            }
+        }
         let other = RULES[(RULES.iter().position(|r| *r == rule).unwrap() + 1) % RULES.len()];
         let reloaded = [reload(&key_words, &prefix_words, tag), reload(&[], &[], 0)];
+        assert_eq!(
+            reloaded[0].column_expansion(),
+            run.column_expansion(),
+            "{context}"
+        );
         assert_eq!(reloaded[0].filter_bytes(), run.filter_bytes(), "{context}");
         assert_eq!(
             reloaded[0].prefix_filter_bytes(),

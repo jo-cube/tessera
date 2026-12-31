@@ -5,8 +5,8 @@ use std::sync::Barrier;
 use std::thread;
 
 use crate::engine::{
-    Compression, ENTRY_OVERHEAD, Engine, EngineStats, ErrorKind, Keyspace, MAX_KEY_LEN, Options,
-    Snapshot,
+    Clock, Compression, ENTRY_OVERHEAD, Engine, EngineStats, ErrorKind, Keyspace, MAX_KEY_LEN,
+    Options, Snapshot,
 };
 
 type Live = (Vec<u8>, Vec<u8>);
@@ -72,11 +72,11 @@ fn a_rejected_write_uses_no_sequence_number_and_changes_nothing() {
 #[test]
 fn the_last_sequence_number_is_used_once() {
     let engine = Engine::in_memory(Options {
-        last_seq: u64::MAX - 1,
+        last_seq: Clock::MAX - 1,
         ..Options::default()
     })
     .unwrap();
-    assert_eq!(engine.ks().put_seq(b"a", b"v"), Ok(u64::MAX));
+    assert_eq!(engine.ks().put_seq(b"a", b"v"), Ok(Clock::MAX));
     assert_eq!(value_of(&engine, b"a"), Some(b"v".to_vec()));
     engine.flush().unwrap();
     assert_eq!(value_of(&engine, b"a"), Some(b"v".to_vec()));
@@ -86,7 +86,7 @@ fn the_last_sequence_number_is_used_once() {
 #[should_panic(expected = "sequence numbers are exhausted")]
 fn a_write_after_the_largest_sequence_number_panics() {
     let engine = Engine::in_memory(Options {
-        last_seq: u64::MAX,
+        last_seq: Clock::MAX,
         ..Options::default()
     })
     .unwrap();
@@ -138,12 +138,7 @@ fn a_flush_splits_output_at_the_configured_run_length() {
 
 #[test]
 fn a_report_describes_what_was_published() {
-    // One partition: both keys in one table.
-    let engine = Engine::in_memory(Options {
-        partitions: Some(1),
-        ..Options::default()
-    })
-    .unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     engine.ks().put(b"a", b"v").unwrap();
     engine.ks().delete(b"b").unwrap();
     let report = engine.flush().unwrap();
@@ -181,7 +176,7 @@ fn concurrent_writers_flush_full_tables_once() {
     let stats = engine.engine_stats();
     assert_eq!((stats.last_seq, stats.frozen_tables), (total, 0));
     assert_eq!(engine.core.read_shared().flush_totals.records as u64, total);
-    // A table is flushed when one of its partitions is full, and the last
+    // A table is flushed when it is full, and the last
     // may be anything.
     let charge = (5 + 100 + ENTRY_OVERHEAD) as u64;
     let full_tables = total * charge / BUDGET as u64;

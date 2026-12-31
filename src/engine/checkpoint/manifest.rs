@@ -2,24 +2,27 @@
 
 use super::*;
 
-const CURRENT_MAGIC: [u8; 8] = *b"TSRCUR\0\x01";
-pub(super) const CURRENT_LEN: usize = 20;
+const CURRENT_MAGIC: [u8; 8] = *b"TSRCUR\0\x02";
+pub(super) const CURRENT_LEN: usize = 32;
 const MANIFEST_MAGIC: [u8; 8] = *b"TSRCKPT\x01";
-pub(super) const MANIFEST_VERSION: u32 = 7;
+pub(super) const MANIFEST_VERSION: u32 = 10;
 /// The manifest flag for application metadata, which may be empty.
 const MANIFEST_METADATA: u32 = 1;
+/// Only checkpoints with more than one active form need range fields.
+const MANIFEST_RANGES: u32 = 2;
 pub(super) const MANIFEST_HEADER_LEN: usize = 88;
 
-pub(super) fn encode_current(generation: u64) -> [u8; CURRENT_LEN] {
+pub(super) fn encode_current(generation: u64, manifest_sum: u64) -> [u8; CURRENT_LEN] {
     let mut bytes = [0; CURRENT_LEN];
     bytes[..8].copy_from_slice(&CURRENT_MAGIC);
     bytes[8..16].copy_from_slice(&generation.to_le_bytes());
-    let sum = crc(&[&bytes[..16]]);
-    bytes[16..].copy_from_slice(&sum.to_le_bytes());
+    bytes[16..24].copy_from_slice(&manifest_sum.to_le_bytes());
+    let sum = checksum(&[&bytes[..24]]);
+    bytes[24..].copy_from_slice(&sum.to_le_bytes());
     bytes
 }
 
-pub(super) fn decode_current(bytes: &[u8]) -> Result<u64, Damage> {
+pub(super) fn decode_current(bytes: &[u8]) -> Result<(u64, u64), Damage> {
     if bytes.len() != CURRENT_LEN {
         return Err(Damage::Length {
             expected: CURRENT_LEN as u64,
@@ -29,23 +32,27 @@ pub(super) fn decode_current(bytes: &[u8]) -> Result<u64, Damage> {
     if bytes[..8] != CURRENT_MAGIC {
         return Err(Damage::MAGIC);
     }
-    if crc(&[&bytes[..16]]).to_le_bytes() != bytes[16..] {
+    if checksum(&[&bytes[..24]]).to_le_bytes() != bytes[24..] {
         return Err(Damage::Checksum);
     }
-    Ok(u64::from_le_bytes(bytes[8..16].try_into().unwrap()))
+    Ok((
+        u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+        u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DictionaryEntry {
     pub(super) id: u64,
     pub(super) len: u32,
-    pub(super) sum: u32,
+    pub(super) sum: u64,
 }
 
 /// One keyspace of a checkpoint, with the dictionaries its files use.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct KeyspaceEntry {
     pub(super) active_dictionary: u64,
+    pub(super) ranges: Option<(u64, Vec<Vec<u8>>)>,
     pub(super) prefix_filter: crate::PrefixFilter,
     pub(super) dictionaries: Vec<DictionaryEntry>,
     pub(super) id: u32,
@@ -57,7 +64,7 @@ pub(super) struct KeyspaceEntry {
 pub(super) struct RunEntry {
     pub id: u128,
     pub len: u64,
-    pub sum: u32,
+    pub sum: u64,
     pub keyspace: u32,
     pub dictionary: u64,
     pub run_len: u32,
@@ -77,28 +84,29 @@ pub(super) struct WaitingEntry {
     pub id: u128,
     pub len: u64,
     pub records: u64,
-    pub sum: u32,
+    pub sum: u64,
 }
 
-/// Manifest version 7. Integers are little-endian.
+/// Manifest version 10. Integers are little-endian.
 ///
 /// | Offset | Field |
 /// | --- | --- |
-/// | 0 | magic `TSRCKPT\x01`, version and flags (bit 0 for metadata), `u32` each |
+/// | 0 | magic `TSRCKPT\x01`, version and flags (bit 0 for metadata, bit 1 for ranges), `u32` each |
 /// | 16 | generation, ceiling, packed and waiting records, next file counter, previous generation, `u64` each |
 /// | 56 | next keyspace ID, keyspace count, keyspace bytes, file count, `u32` each |
 /// | 72 | bytes of files and views `u64`, catalog and metadata bytes `u32` each |
 /// | 88 | keyspaces by ID `u32`, active dictionary and prefix tag `u64`, name length `u8` and name |
-/// | | one entry per file with kind `u8`, ID `u128`, length `u64`, CRC-32 and the fields below |
+/// | | with bit 1, each name is followed by a cut count (u32). If nonzero, the other dictionary (u64) and increasing keys (length u64 and bytes) follow |
+/// | | one entry per file with kind `u8`, ID `u128`, length `u64`, XXH64 and the fields below |
 /// | | packed views in row order until the catalog. Run ordinal `u32`, row `u64`, bounds present `u8`, then optional min and max (length `u64` and bytes) |
-/// | | catalog, metadata, CRC-32 of everything before it |
+/// | | catalog, metadata and XXH64 of everything before it |
 ///
 /// File kinds carry only what their readers need. Packed runs (1) have
 /// keyspace `u32`, dictionary `u64` and payload length `u32`. Dictionaries (2)
 /// have their keyspace `u32`. Waiting files (3) have a record count `u64`,
 /// zero for value pages. Pages precede keys. Tables (4) have cohort `u128`,
 /// from, to and record count `u64` each, in adjoining ranges per cohort.
-/// A table's CRC is the one at its end. Other CRCs cover the entire file.
+/// A table's sum is the one at its end. Other sums cover the entire file.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Manifest {
     pub(super) generation: u64,
@@ -194,12 +202,12 @@ impl Header {
                 return Err(Damage::Unsupported(version));
             }
         }
-        let shortest = MANIFEST_HEADER_LEN as u64 + 4;
+        let shortest = MANIFEST_HEADER_LEN as u64 + 8;
         let header = Self::of(head).ok_or(Damage::Length {
             expected: shortest,
             found,
         })?;
-        if header.flags & !MANIFEST_METADATA != 0 {
+        if header.flags & !(MANIFEST_METADATA | MANIFEST_RANGES) != 0 {
             return Err(Damage::Flags(header.flags));
         }
         let max_metadata = if header.flags & MANIFEST_METADATA != 0 {
@@ -210,7 +218,10 @@ impl Header {
         if header.keyspaces as usize > MAX_KEYSPACES {
             return Err(Damage::KEYSPACES);
         }
-        if u64::from(header.metadata) > max_metadata || header.previous >= header.generation {
+        if u64::from(header.metadata) > max_metadata
+            || header.previous >= header.generation
+            || header.last_seq > Clock::MAX
+        {
             return Err(Damage::ORDER);
         }
         let expected = (shortest
@@ -224,6 +235,11 @@ impl Header {
         }
         Ok(header)
     }
+}
+
+/// The trailing XXH64 of an encoded or checked manifest.
+pub(super) fn manifest_sum(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes(*bytes.last_chunk().expect("manifest checksum"))
 }
 
 impl Manifest {
@@ -242,12 +258,22 @@ impl Manifest {
     pub(super) fn encode(&self) -> io::Result<Vec<u8>> {
         let int = |n: usize| u32::try_from(n).map_err(|_| io::Error::other("manifest too long"));
         let mut out = Encoder(vec![0; MANIFEST_HEADER_LEN]);
+        let ranges = self.keyspaces.iter().any(|s| s.ranges.is_some());
         for space in &self.keyspaces {
             out.int(space.id);
             out.word(space.active_dictionary);
             out.word(space.prefix_filter.tag());
             out.0.push(space.name.len() as u8);
             out.0.extend_from_slice(space.name.as_bytes());
+            if let Some((other, cuts)) = &space.ranges {
+                out.int(int(cuts.len())?);
+                out.word(*other);
+                for cut in cuts {
+                    out.bytes(cut);
+                }
+            } else if ranges {
+                out.int(0);
+            }
         }
         let start = out.0.len();
         let mut count = 0;
@@ -256,7 +282,7 @@ impl Manifest {
             out.0.push(kind);
             out.id(id);
             out.word(len);
-            out.int(sum);
+            out.word(sum);
         };
         for r in &self.runs {
             file(&mut out, PACKED, r.id, r.len, r.sum);
@@ -292,7 +318,8 @@ impl Manifest {
         }
         let metadata = self.metadata.as_deref().unwrap_or_default();
         let header = Header {
-            flags: self.metadata.as_ref().map_or(0, |_| MANIFEST_METADATA),
+            flags: self.metadata.as_ref().map_or(0, |_| MANIFEST_METADATA)
+                | (u32::from(ranges) * MANIFEST_RANGES),
             generation: self.generation,
             last_seq: self.last_seq,
             records: self.records,
@@ -309,7 +336,7 @@ impl Manifest {
         out.0[..MANIFEST_HEADER_LEN].copy_from_slice(&header.encode());
         out.0.extend_from_slice(&self.catalog);
         out.0.extend_from_slice(metadata);
-        out.int(crc(&[&out.0]));
+        out.word(checksum(&[&out.0]));
         Ok(out.0)
     }
 
@@ -317,8 +344,8 @@ impl Manifest {
     /// in order of first use, however many views refer to it.
     pub(super) fn decode(bytes: &[u8]) -> Result<Self, Damage> {
         let header = Header::check(bytes, bytes.len() as u64)?;
-        let (body, sum) = bytes.split_last_chunk::<4>().unwrap();
-        if crc(&[body]).to_le_bytes() != *sum {
+        let (body, sum) = bytes.split_last_chunk::<8>().unwrap();
+        if checksum(&[body]).to_le_bytes() != *sum {
             return Err(Damage::Checksum);
         }
         let mut rest = &body[MANIFEST_HEADER_LEN..];
@@ -366,6 +393,9 @@ impl Manifest {
         for space in &self.keyspaces {
             if space.lists(0)
                 || (space.active_dictionary != 0 && !space.lists(space.active_dictionary))
+                || space.ranges.as_ref().is_some_and(|(id, _)| {
+                    *id == space.active_dictionary || (*id != 0 && !space.lists(*id))
+                })
             {
                 return Err(Damage::KEYSPACES);
             }
@@ -409,7 +439,7 @@ impl Manifest {
         let kind = *input.0.split_off_first()?;
         let id = input.id()?;
         let len = input.word()?;
-        let sum = input.int()?;
+        let sum = input.word()?;
         match kind {
             PACKED => {
                 let keyspace = input.int()?;
@@ -431,6 +461,9 @@ impl Manifest {
                 });
             }
             DICTIONARY => {
+                if len > (2 * crate::run::MAX_DICTIONARY + DICTIONARY_OVERHEAD) as u64 {
+                    return None;
+                }
                 let space = input.int()?;
                 let at = self.keyspaces.binary_search_by_key(&space, |s| s.id).ok()?;
                 self.keyspaces[at].dictionaries.push(DictionaryEntry {
@@ -511,7 +544,7 @@ fn decode_keyspaces(
     header: &Header,
 ) -> Result<Vec<KeyspaceEntry>, Damage> {
     let keyspaces: Vec<_> = (0..header.keyspaces)
-        .map(|_| decode_keyspace(input))
+        .map(|_| decode_keyspace(input, header.flags))
         .collect::<Option<_>>()
         .ok_or(Damage::KEYSPACES)?;
     if !input.0.is_empty() || !keyspaces.is_sorted_by(|a, b| a.id < b.id) {
@@ -532,13 +565,30 @@ fn decode_keyspaces(
     Ok(keyspaces)
 }
 
-fn decode_keyspace(input: &mut Decoder<'_>) -> Option<KeyspaceEntry> {
+fn decode_keyspace(input: &mut Decoder<'_>, flags: u32) -> Option<KeyspaceEntry> {
     let id = input.int()?;
     let active_dictionary = input.word()?;
     let prefix_filter = crate::PrefixFilter::from_tag(input.word()?)?;
     let len = usize::from(*input.0.split_off_first()?);
     let name = std::str::from_utf8(input.0.split_off(..len)?).ok()?;
+    let ranges = if flags & MANIFEST_RANGES != 0
+        && let n @ 1.. = input.int()?
+    {
+        let other = input.word()?;
+        let mut cuts = Vec::new();
+        for _ in 0..n {
+            let key = input.key()?;
+            if key.is_empty() || cuts.last().is_some_and(|prev| prev >= &key) {
+                return None;
+            }
+            cuts.push(key);
+        }
+        Some((other, cuts))
+    } else {
+        None
+    };
     crate::engine::handle::valid_name(name).then(|| KeyspaceEntry {
+        ranges,
         active_dictionary,
         prefix_filter,
         dictionaries: Vec::new(),

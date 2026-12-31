@@ -111,6 +111,82 @@ pub struct BlockBuilder {
     shape: Shape,
 }
 impl BlockBuilder {
+    pub(crate) const COLUMN_ROWS: usize = super::columns::ROWS;
+
+    pub(crate) fn column_row(key: &[u8], value: Value<'_>) -> bool {
+        key.len() <= u8::MAX as usize
+            && matches!(value, Value::Bytes(v) if v.len() <= MAX_SHARED_WIDTH)
+    }
+
+    /// Probe the first pair before extending the ordinary cut.
+    pub(crate) fn try_columns(&self, value: Value<'_>, warm: bool) -> bool {
+        let Value::Bytes(next) = value else {
+            return false;
+        };
+        self.len() == 1
+            && self.last_key.len() <= u8::MAX as usize
+            && (1..=MAX_SHARED_WIDTH).contains(&self.shape.values)
+            && (warm
+                || ((128..=MAX_SHARED_WIDTH / 2).contains(&self.shape.values)
+                    && (128..=MAX_SHARED_WIDTH / 2).contains(&next.len())
+                    && self.values[HEADROOM] == next[0]))
+    }
+
+    /// Keep the ordinary representation intact until the columns fit.
+    /// Rebuild the keys into idle sealing scratch. Values already live
+    /// together and are borrowed throughout discovery.
+    pub(crate) fn seal_columns(&mut self, program: &mut Vec<u8>, cap: usize, warm: bool) -> bool {
+        let n = self.len();
+        if !(RESTART_INTERVAL / 2..=Self::COLUMN_ROWS).contains(&n)
+            || (!warm && n < 2 * RESTART_INTERVAL)
+        {
+            return false;
+        }
+        let mut shape = self.shape;
+        shape.values = 0;
+        shape.common_tag = Some(1);
+        // Require a large saving before extending cuts. After a good
+        // block, tolerate occasional changes in field order or presence.
+        let limit = cap
+            .saturating_sub(shape.len())
+            .min(self.shape.values / if warm { 2 } else { 8 });
+        let keys = &mut self.sealed;
+        keys.clear();
+        let mut suffixes = self.suffixes.as_slice();
+        let mut start = 0;
+        for e in &self.entries {
+            let shared = e.shared as usize;
+            if shared + e.suffix as usize > u8::MAX as usize
+                || e.tag == 0
+                || e.tag as usize > MAX_SHARED_WIDTH + 1
+            {
+                return false;
+            }
+            let next = keys.len();
+            keys.extend_from_within(start..start + shared);
+            start = next;
+            let (suffix, rest) = suffixes.split_at(e.suffix as usize);
+            keys.extend_from_slice(suffix);
+            suffixes = rest;
+        }
+        let mut keys = keys.as_slice();
+        let mut values = self.values.get(HEADROOM..).unwrap_or_default();
+        let mut rows = [(&[][..], &[][..]); Self::COLUMN_ROWS];
+        for (row, e) in rows.iter_mut().zip(&self.entries) {
+            (row.0, keys) = keys.split_at((e.shared + e.suffix) as usize);
+            (row.1, values) = values.split_at(e.tag as usize - 1);
+        }
+        if !super::columns::encode(&rows[..n], program, limit) {
+            return false;
+        }
+        self.shape = shape;
+        self.values.truncate(HEADROOM);
+        self.seal();
+        self.sealed[0] |= super::COLUMNS;
+        self.sealed.extend_from_slice(program);
+        true
+    }
+
     /// Creates an empty builder.
     pub fn new() -> Self {
         Self::default()
@@ -162,6 +238,7 @@ impl BlockBuilder {
             after: shape.len(),
         }
     }
+    #[cfg(test)]
     pub(crate) fn append(&mut self, key: &[u8], value: Value<'_>) -> Result<(), BuildError> {
         self.append_projected(key, value, self.project(key, value))
     }
@@ -214,6 +291,17 @@ impl BlockBuilder {
     /// Exact encoded length of the open block.
     pub fn encoded_len(&self) -> usize {
         self.shape.len()
+    }
+    /// Bytes the next value can copy from the start of the first one.
+    pub(crate) fn shared_prefix(&self, value: Value<'_>) -> usize {
+        let Value::Bytes(next) = value else {
+            return 0;
+        };
+        let len = self.entries[0].tag.saturating_sub(1) as usize;
+        if len == 0 {
+            return 0;
+        }
+        common_prefix_len(&self.values[HEADROOM..HEADROOM + len], next)
     }
     /// Use the ordinary prefix layout to project cuts, even if the final
     /// representation is smaller. This also bounds the open builder.
@@ -482,12 +570,12 @@ impl BlockBuilder {
             self.sealed.clear();
         }
     }
-    pub(crate) fn trim_empty(&mut self, limit: usize) {
+    pub(crate) fn trim_empty(&mut self, limit: usize, value_limit: usize) {
         debug_assert!(self.is_empty() && !self.sealed_in_values && self.sealed.is_empty());
         if self.entries.capacity() * size_of::<Entry>() > limit {
             self.entries = Vec::new();
         }
-        if self.values.capacity() > limit.saturating_add(HEADROOM) {
+        if self.values.capacity() > value_limit.saturating_add(HEADROOM) {
             self.values = Vec::new();
         }
         for b in [&mut self.suffixes, &mut self.sealed] {

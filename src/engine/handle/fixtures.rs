@@ -24,7 +24,7 @@ impl Engine {
     pub(crate) fn ingest_sorted(&self, batch: &WriteBatch) -> Result<u64, UpdateError> {
         assert!(batch.is_sorted(), "ingestion needs strictly sorted keys");
         if batch.is_empty() {
-            let _parts = self.core.read_all_partitions();
+            let _parts = self.core.lock_writers();
             return Ok(self.core.current_seq());
         }
         let size = batch.validate(self.core.memtable_budget)?;
@@ -78,22 +78,14 @@ impl Engine {
 /// Writes that return their sequence numbers.
 impl Keyspace {
     pub(crate) fn put_seq(&self, key: &[u8], value: &[u8]) -> Result<u64, UpdateError> {
-        self.shared.core.update(
-            self.partition_of(key),
-            self.id,
-            &self.live,
-            key,
-            Value::Bytes(value),
-        )
+        self.shared
+            .core
+            .update(self.id, &self.live, key, Value::Bytes(value))
     }
 
     pub(crate) fn delete_seq(&self, key: &[u8]) -> Result<u64, UpdateError> {
-        self.shared.core.update(
-            self.partition_of(key),
-            self.id,
-            &self.live,
-            key,
-            Value::Tombstone,
-        )
+        self.shared
+            .core
+            .update(self.id, &self.live, key, Value::Tombstone)
     }
 }

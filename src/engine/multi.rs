@@ -28,7 +28,7 @@ struct Hit {
 pub(super) struct Workspace {
     order: Vec<usize>,
     probes: Vec<usize>,
-    partitions: Vec<usize>,
+
     hits: Vec<Hit>,
     values: Vec<u8>,
     unresolved: usize,
@@ -39,8 +39,7 @@ pub(super) struct Workspace {
 
 impl Workspace {
     pub(super) fn retained_bytes(&self) -> usize {
-        (self.order.capacity() + self.probes.capacity() + self.partitions.capacity())
-            * size_of::<usize>()
+        (self.order.capacity() + self.probes.capacity()) * size_of::<usize>()
             + self.hits.capacity() * size_of::<Hit>()
             + self.values.capacity()
             + self.read.retained_bytes()
@@ -88,32 +87,12 @@ impl Workspace {
         self.unresolved = len;
     }
 
-    /// Sort indices once and route keys in caller order. The cut needs
-    /// only the span of partition numbers, not a sorted set.
-    pub(super) fn prepare(
-        &mut self,
-        keys: &[&[u8]],
-        rule: PartitionKey,
-        count: usize,
-    ) -> Range<usize> {
+    pub(super) fn prepare(&mut self, keys: &[&[u8]]) {
         self.prepare_empty(keys.len());
         self.order.extend(0..keys.len());
         if !keys.is_sorted() {
             self.order.sort_unstable_by_key(|&i| keys[i]);
         }
-        self.partitions.clear();
-        if count == 1 || keys.is_empty() {
-            return 0..1;
-        }
-        self.partitions.reserve(keys.len());
-        let (mut first, mut last) = (count, 0);
-        for key in keys {
-            let p = rule.partition_of(key, count);
-            self.partitions.push(p);
-            first = first.min(p);
-            last = last.max(p);
-        }
-        first..last + 1
     }
 }
 
@@ -141,11 +120,11 @@ impl Workspace {
 
     /// Resolve distinct keys against their own tables in one cut. Duplicates
     /// share a range in the value arena, even for large values.
-    pub(super) fn cut<'a>(
+    pub(super) fn cut(
         &mut self,
         keys: &[&[u8]],
         prefix: KeyPrefix,
-        tables: impl Fn(usize) -> &'a [TableView],
+        tables: &[TableView],
         picture: Option<&catalog::Picture>,
         records: Option<&RecordCache>,
     ) -> Result<(), CorruptRun> {
@@ -163,9 +142,9 @@ impl Workspace {
         });
         for &i in &self.order {
             let key = keys[i];
-            let p = self.partitions.get(i).copied().unwrap_or(0);
+
             let hit = &mut self.hits[i];
-            if tables::lookup(tables(p), prefix.key(key), |v| {
+            if tables::lookup(tables, prefix.key(key), |v| {
                 hit.set(v.value, Source::TableOrCache, &mut self.values)
             })
             .is_some()
@@ -241,15 +220,15 @@ impl Workspace {
                             if file.filter_matches(&mut hit.hash, key) == Some(false) {
                                 continue;
                             }
-                            if let Some(mut pos) =
+                            if let Some(pos) =
                                 waiting::Position::seek_with(file, key, held.end(), &mut self.key)?
                             {
-                                self.key = pos.take_key();
-                                if self.key == key {
+                                if pos.head().0 == key {
                                     let value = self.waiting.get_or_insert_default().load(&pos)?;
                                     hit.set(value, Source::Catalog, &mut self.values);
                                     self.unresolved -= 1;
                                 }
+                                self.key = pos.into_spare();
                             }
                         }
                     }
@@ -286,13 +265,13 @@ impl Workspace {
             return Ok(());
         }
         let core = &shared.core;
-        let slots = self.prepare(keys, core.partition_key, core.partitions.len());
+        self.prepare(keys);
         let cache = core.reader_cache(slot);
-        let (_open, pins) = cache.pin(shared, space, slots, None)?;
+        let (_open, pins) = cache.pin(shared, space, None)?;
         let result = self.cut(
             keys,
             KeyPrefix::new(space.id()),
-            |p| pins.tables(Some(p)),
+            pins.tables(),
             pins.picture(space.id()),
             core.records.as_ref(),
         );
@@ -304,14 +283,14 @@ impl Workspace {
         &mut self,
         keys: &[&[u8]],
         view: &View,
-        partition: PartitionKey,
+
         id: u32,
     ) -> Result<(), CorruptRun> {
-        self.prepare(keys, partition, view.part_ranges.len());
+        self.prepare(keys);
         self.cut(
             keys,
             KeyPrefix::new(id),
-            |p| view.tables_for(p),
+            &view.tables,
             view.picture(id),
             None,
         )
@@ -375,7 +354,7 @@ impl Workspace {
         if self.hits.capacity() * size_of::<Hit>() > bytes {
             self.hits = Vec::new();
         }
-        for buf in [&mut self.order, &mut self.probes, &mut self.partitions] {
+        for buf in [&mut self.order, &mut self.probes] {
             if buf.capacity() * size_of::<usize>() > bytes {
                 *buf = Vec::new();
             }

@@ -191,6 +191,13 @@ impl<'a> GroupCursor<'a> {
         self.cursor.load_value()
     }
 
+    pub(super) fn load_for(
+        &mut self,
+        target: &mut super::RunBuilder<'_>,
+    ) -> Result<bool, CorruptRun> {
+        self.cursor
+            .load_for(|d, v, out| target.encoded_value(d, v, out))
+    }
     pub(super) fn current_run(&self) -> &RunCursor<'a> {
         &self.cursor
     }

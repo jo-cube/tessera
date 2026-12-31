@@ -129,29 +129,13 @@ impl InlineKey {
         }
     }
 
-    pub(super) fn take_vec(&mut self) -> Vec<u8> {
-        let vec = if self.len <= INLINE_CAP {
-            let mut v = std::mem::take(&mut self.heap);
-            v.clear();
-            v.extend_from_slice(&self.buf[..self.len]);
-            v
-        } else {
-            self.heap.truncate(self.len);
-            std::mem::take(&mut self.heap)
-        };
-        self.clear();
-        vec
+    pub(super) fn into_spare(self) -> Vec<u8> {
+        self.heap
     }
 
     pub(super) fn adopt_spare(&mut self, spare: &mut Vec<u8>) {
         self.heap = std::mem::take(spare);
         self.clear();
-    }
-
-    pub(super) fn return_spare(self, spare: &mut Vec<u8>) {
-        if self.heap.capacity() > spare.capacity() {
-            *spare = self.heap;
-        }
     }
 }
 
@@ -370,7 +354,7 @@ impl<'a> Cursor<'a> {
             }
             matched = shared + same;
         }
-        c.key.return_spare(spare);
+        *spare = c.key.into_spare();
         Ok(None)
     }
     fn open(&mut self) -> Result<(), CorruptRun> {

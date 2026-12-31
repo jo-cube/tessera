@@ -1,17 +1,16 @@
 //! Opening a committed checkpoint: every file of the generation CURRENT names
-//! is read, checked against the manifest and decoded before the engine
+//! is read and checked against the manifest before the engine
 //! exists. Nothing on disk changes, and there is no fallback.
 
 use super::*;
-use crate::run::waiting::persist::{Files, ValidationError, consistent, validate};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use crate::run::waiting::persist::Files;
 
 /// A recovered engine core and the checkpoint's metadata.
 pub(in crate::engine) type Recovered = (Core, Option<Vec<u8>>);
 
-/// Recovers the checkpoint in `dir`, which the caller has locked. Sequence
-/// numbers continue after its ceiling. Returns `None` if nothing has been
-/// committed there.
+/// Recovers the checkpoint in `dir`. The caller holds `LOCK` or, if absent,
+/// must create it exclusively before using the result. Sequence numbers
+/// continue after its ceiling. Returns `None` if nothing has been committed.
 pub(in crate::engine) fn recover(dir: &Path, options: &Options) -> Result<Option<Recovered>> {
     open_current(dir, options).map_err(|error| name_earlier(dir, options.memory_limit, error))
 }
@@ -22,10 +21,10 @@ fn open_current(dir: &Path, options: &Options) -> Result<Option<Recovered>> {
     };
     let pool = ChunkPool::with_slots(
         free_reserve(options.memory_limit),
-        options.partition_count() + 1,
+        crate::memtable::shared::arena::STRIPES + 1,
     );
     if let Some(limit) = options.memory_limit {
-        pool.limit_arena(limit, options.partition_count());
+        pool.limit_arena(limit, crate::memtable::shared::arena::STRIPES);
     }
     let generation = Generation {
         dir,
@@ -37,6 +36,20 @@ fn open_current(dir: &Path, options: &Options) -> Result<Option<Recovered>> {
     let contents = generation.read()?;
     let core = generation.core(contents)?;
     Ok(Some((core, generation.manifest.metadata)))
+}
+
+/// Walk even checkpoints the test never reopens, before publishing them.
+#[cfg(test)]
+pub(super) fn check_written(dir: &Path, number: u64) -> Result<()> {
+    let (path, manifest) = read_manifest(dir, number, None, None)?;
+    let generation = Generation {
+        dir,
+        path,
+        manifest,
+        options: &Options::default(),
+        pool: ChunkPool::new(0),
+    };
+    generation.read().map(drop)
 }
 
 type Dictionaries = HashMap<u64, Arc<SharedDictionary>>;
@@ -71,8 +84,7 @@ impl Generation<'_> {
         room(&self.pool, self.options, extra)
     }
 
-    /// Workers for reading files. Each holds a file and its decoded form at a
-    /// time, which a memory limit allows only once.
+    /// With a memory limit, admit one file buffer at a time.
     fn threads(&self) -> usize {
         let cpus = std::thread::available_parallelism().map_or(1, usize::from);
         validation_threads(self.options, cpus)
@@ -135,9 +147,9 @@ impl Generation<'_> {
         let Manifest {
             keyspaces, runs, ..
         } = &self.manifest;
-        let mut read = read_in_order(runs, self.threads(), |entry| {
+        let mut read = files_in_order(runs, self.threads(), |entry| {
             let run = self.read_run(entry, dictionaries.get(&entry.dictionary))?;
-            let _ = run.checkpoint(|| entry.id).1.set(entry.sum);
+            let _ = run.checkpoint(|| entry.id).1.set((entry.len, entry.sum));
             Ok(run)
         });
         let mut whole = Vec::with_capacity(runs.len());
@@ -183,21 +195,11 @@ impl Generation<'_> {
         }
         let filters = filters.to_vec();
         data.truncate(entry.run_len as usize);
-        if self.options.memory_limit.is_some() {
-            // A tiny compressed file can contain a very large single record.
-            // Checking frame headers also checks the dictionary ID.
-            let largest = crate::run::RunView::open(&data)
-                .and_then(|mut view| {
-                    view.dictionary = dictionary.map(Arc::as_ref);
-                    view.largest_block_len()
-                })
-                .map_err(|error| damaged(Damage::Run(error)))?;
-            self.room(data.capacity() + 2 * filters.len() + largest)?;
-        }
         let (keys, prefix) = filters.split_at(key_filter_len);
         let filters = crate::run::PersistedFilters { keys, prefix, tag };
-        let run = Run::recover_persisted(data, filters, &self.pool, dictionary.cloned())
+        let run = Run::open_checkpoint(data, filters, &self.pool, dictionary.cloned())
             .map_err(|error| damaged(Damage::Run(error)))?;
+        self.room(run.largest_block())?;
         // The schedule is checked by the bounds of its files.
         if run.key_range().is_none() {
             return Err(damaged(Damage::ORDER));
@@ -205,15 +207,21 @@ impl Generation<'_> {
         Ok(run)
     }
 
-    /// The value pages and key files. Each file is read in turn, since a key
-    /// file refers to pages. Every key and value is then checked in parallel.
+    /// Read and sum independent files in parallel, then link the streams
+    /// in manifest order. Under a limit, admit just one buffer at a time.
     fn waiting(&self, dictionaries: &Dictionaries) -> Result<Files> {
         let entries = &self.manifest.waiting;
         let path = |entry: &WaitingEntry| FileId::Data(entry.id).path(self.dir);
         let mut waiting = Files::default();
+        let read = |entry: &WaitingEntry| read_file(&path(entry), (entry.len, entry.sum));
+        let threads = self.threads();
+        let mut reads = (threads > 1).then(|| files_in_order(entries, threads, read));
         for entry in entries {
             self.room((entry.len as usize).saturating_mul(2))?;
-            let bytes = read_file(&path(entry), (entry.len, entry.sum))?;
+            let bytes = match &mut reads {
+                Some(files) => files.next().expect("reading stops only at a failure")?,
+                None => read(entry)?,
+            };
             let records = entry.records as usize;
             waiting
                 .restore(
@@ -226,6 +234,16 @@ impl Generation<'_> {
                 )
                 .ok_or_else(|| corrupt(&path(entry), Damage::ORDER))?;
         }
+        #[cfg(test)]
+        self.check_waiting(&waiting)?;
+        Ok(waiting)
+    }
+
+    #[cfg(test)]
+    fn check_waiting(&self, waiting: &Files) -> Result<()> {
+        use crate::run::waiting::persist::tests::{ValidationError, consistent, validate};
+        let entries = &self.manifest.waiting;
+        let path = |entry: &WaitingEntry| FileId::Data(entry.id).path(self.dir);
         let (sources, scratch) = waiting.validation_space();
         self.room(scratch)?;
         let available = self.options.memory_limit.map(|limit| {
@@ -234,7 +252,7 @@ impl Generation<'_> {
                 .saturating_sub(scratch)
         });
         let streams: Vec<_> = entries.iter().filter(|entry| entry.records != 0).collect();
-        let checked = read_in_order(&streams, self.threads(), |entry| {
+        let checked = files_in_order(&streams, self.threads(), |entry| {
             validate(&waiting.keys[&entry.id], available).map_err(|error| match error {
                 ValidationError::Memory => over_limit(self.options.memory_limit.unwrap()),
                 ValidationError::Data => corrupt(&path(entry), Damage::ORDER),
@@ -247,8 +265,7 @@ impl Generation<'_> {
         if !consistent(&mut extents) {
             return Err(self.damaged(Damage::ORDER));
         }
-        drop(extents);
-        Ok(waiting)
+        Ok(())
     }
 
     /// The engine with these contents, before any worker starts.
@@ -262,40 +279,35 @@ impl Generation<'_> {
         let core = Core::with_pool(self.options, self.pool.clone());
         let mut stripes = Vec::with_capacity(manifest.keyspaces.len());
         {
-            core.writes.last_seq.store(ceiling, Ordering::Release);
-            let mut parts = core.write_all_partitions();
-            for (slot, part) in parts.iter_mut().enumerate() {
-                part.last_seq = ceiling;
-                core.partitions[slot].commits.start_at(ceiling);
-                part.active = crate::memtable::Memtable::in_pool_slot(
-                    self.options.memtable_size,
-                    Some(ceiling),
-                    &core.chunks,
-                    slot,
-                );
-            }
+            core.clock.restore(ceiling);
             let mut state = core.write_shared();
             state.next_keyspace = manifest.next_keyspace;
             for (entry, runs) in manifest.keyspaces.iter().zip(contents.runs) {
                 let name: Arc<str> = Arc::from(entry.name.as_str());
                 let space = KeyspaceState::new(Arc::clone(&name), entry.prefix_filter);
-                space.dictionaries.state.lock().unwrap().active =
-                    contents.dictionaries.get(&entry.active_dictionary).cloned();
+                let first = contents.dictionaries.get(&entry.active_dictionary).cloned();
+                let current = if let Some((other, cuts)) = &entry.ranges {
+                    crate::run::Dictionaries::alternating(
+                        first,
+                        contents.dictionaries.get(other).cloned(),
+                        cuts.clone(),
+                    )
+                    .ok_or_else(|| self.damaged(Damage::KEYSPACES))?
+                } else {
+                    crate::run::Dictionaries::single(first)
+                };
+                space.dictionaries.state.lock().unwrap().current = current;
                 state.names.insert(name, entry.id);
                 state.keyspaces.insert(entry.id, space);
                 stripes.push((entry.id, runs));
             }
-            state.live_ids = state.keyspaces.keys().copied().collect();
+            state.refresh_directory();
             drop(state);
             // The unflushed cohorts return frozen, under their IDs, for the
             // flush worker to publish once it starts.
             for cohort in contents.tables {
-                assert_eq!(cohort.tables.len(), parts.len(), "one table per partition");
-                (core.cohorts).restore(
-                    cohort.id,
-                    cohort.tables.into_boxed_slice(),
-                    cohort.accepted,
-                );
+                core.cohorts
+                    .restore(cohort.id, cohort.table, cohort.accepted);
             }
         }
         core.waves
@@ -306,53 +318,6 @@ impl Generation<'_> {
     }
 }
 
-/// `read` of the items, in their order, up to and including the first that
-/// fails. Up to `threads` threads take one item at a time, this one included:
-/// if the system starts fewer, the others do the work.
-fn read_in_order<I: Sync, T: Send>(
-    items: &[I],
-    threads: usize,
-    read: impl Fn(&I) -> Result<T> + Sync,
-) -> impl Iterator<Item = Result<T>> {
-    let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let work = || {
-        let mut done = Vec::new();
-        while !failed.load(Ordering::Acquire) {
-            let at = next.fetch_add(1, Ordering::AcqRel);
-            let Some(item) = items.get(at) else { break };
-            let result = read(item);
-            if result.is_err() {
-                failed.store(true, Ordering::Release);
-            }
-            done.push((at, result));
-        }
-        done
-    };
-    let mut done = std::thread::scope(|scope| {
-        let others: Vec<_> = (1..threads.min(items.len()))
-            .map_while(|_| {
-                let thread = std::thread::Builder::new();
-                thread.spawn_scoped(scope, work).ok()
-            })
-            .collect();
-        let mut done = work();
-        for thread in others {
-            done.extend(thread.join().unwrap());
-        }
-        done
-    });
-    // Items are taken in order and every taken item is finished, so nothing
-    // is missing before the first failure.
-    done.sort_unstable_by_key(|(at, _)| *at);
-    let mut going = true;
-    done.into_iter().map_while(move |(_, result)| {
-        let item = going.then_some(result);
-        going = item.as_ref().is_some_and(Result::is_ok);
-        item
-    })
-}
-
 fn validation_threads(options: &Options, cpus: usize) -> usize {
     if options.memory_limit.is_some() {
         1
@@ -361,8 +326,8 @@ fn validation_threads(options: &Options, cpus: usize) -> usize {
     }
 }
 
-/// The generation CURRENT names in `dir`, or `None` if `dir` has no CURRENT.
-pub(super) fn current_generation(dir: &Path) -> Result<Option<u64>> {
+/// The generation and manifest checksum in CURRENT, if present.
+pub(super) fn current_generation(dir: &Path) -> Result<Option<(u64, u64)>> {
     let path = dir.join(CURRENT);
     if !path.try_exists().map_err(read_error(&path))? {
         return Ok(None);
@@ -378,13 +343,18 @@ pub(super) fn committed_manifest(
     limit: Option<usize>,
 ) -> Result<Option<(PathBuf, Manifest)>> {
     current_generation(dir)?
-        .map(|generation| read_manifest(dir, generation, limit))
+        .map(|(generation, sum)| read_manifest(dir, generation, limit, Some(sum)))
         .transpose()
 }
 
 /// The manifest of `generation`, and its path. One that would take more than
 /// `limit` bytes to load is refused before it is read.
-fn read_manifest(dir: &Path, generation: u64, limit: Option<usize>) -> Result<(PathBuf, Manifest)> {
+fn read_manifest(
+    dir: &Path,
+    generation: u64,
+    limit: Option<usize>,
+    expected: Option<u64>,
+) -> Result<(PathBuf, Manifest)> {
     let path = checkpoint_dir(dir, generation).join(MANIFEST);
     let file = File::open(&path).map_err(read_error(&path))?;
     let found = file.metadata().map_err(read_error(&path))?.len();
@@ -408,6 +378,12 @@ fn read_manifest(dir: &Path, generation: u64, limit: Option<usize>) -> Result<(P
         let damage = Damage::Inconsistent("CURRENT names another generation than the manifest");
         return Err(corrupt(&path, damage));
     }
+    if expected.is_some_and(|sum| sum != manifest_sum(&bytes)) {
+        return Err(corrupt(
+            &path,
+            Damage::Inconsistent("manifest checksum disagrees with CURRENT"),
+        ));
+    }
     Ok((path, manifest))
 }
 
@@ -419,8 +395,8 @@ fn name_earlier(dir: &Path, limit: Option<usize>, error: Error) -> Error {
     }
     let refused = current_generation(dir).ok().flatten();
     let earlier = (generations(dir).unwrap_or_default().into_iter())
-        .filter(|&generation| refused.is_none_or(|refused| generation < refused))
-        .filter(|&generation| read_manifest(dir, generation, limit).is_ok())
+        .filter(|&generation| refused.is_none_or(|(refused, _)| generation < refused))
+        .filter(|&generation| read_manifest(dir, generation, limit, None).is_ok())
         .max();
     match earlier {
         Some(generation) => error.with_note(&format!(

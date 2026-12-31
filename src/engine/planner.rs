@@ -44,9 +44,8 @@ const MERGE_LEVELS: u8 = 2;
 /// several pages from each of its tables.
 const PIECE_TABLES: u64 = 4;
 
-/// Two waves together reserve at most a quarter of the raw store, so that a
-/// small store does not need most of its memory for values that wait. Pages
-/// that wait more cheaply than that fill a wave up to its other limits.
+/// Two waves together can reserve a quarter of the raw store, subject to
+/// the table floor and the limits on waiting files.
 const WAVE_SHARE: u64 = 8;
 
 /// Writers owe this fraction more than would end a gather or fold just in
@@ -184,6 +183,8 @@ pub(super) struct Flushed {
     pub(super) size: u64,
     /// Reservation of fresh waiting files (zero for packed extensions).
     pub(super) waiting_cost: u64,
+    /// Estimated reduction from packing this keyspace's files together.
+    pub(super) saving: u64,
     /// Records that a gather may need to visit.
     pub(super) records: u64,
     /// Every key lies above all older keys of the keyspace, deleted ones
@@ -356,6 +357,7 @@ struct Part {
     size: u64,
     /// Held until the whole gather ends, even if merges eliminate records.
     cost: u64,
+    saving: u64,
     records: u64,
 }
 
@@ -490,7 +492,10 @@ impl Space {
         if count > 1 && self.dead >= suffix.div_ceil(RECLAIM_RATE) {
             return Some((0..count, Reason::Space));
         }
-        if self.final_pass() && suffix <= self.credit {
+        // With one stripe the only work is a dictionary refresh. The
+        // training and its saving already justify that pass. Leave it in
+        // the idle lane, where a new writer can cancel an untouched job.
+        if self.final_pass() && (count == 1 || suffix <= self.credit) {
             return Some((0..count, Reason::Tidy));
         }
 
@@ -546,6 +551,8 @@ pub(super) struct Planner {
     wave: Wave,
     /// Waiting reservation in all unfinished parts, the open ones included.
     waiting_cost: u64,
+    /// Sampled savings follow the reservation until the last gather piece.
+    saving: u64,
     /// Bound gather work separately, even if the waiting files are tiny.
     waiting_records: u64,
     /// Raw bytes in all published stripes.
@@ -578,6 +585,7 @@ impl Planner {
             queues: Default::default(),
             wave: Wave::default(),
             waiting_cost: 0,
+            saving: 0,
             waiting_records: 0,
             packed: 0,
             waiting: 0,
@@ -586,6 +594,11 @@ impl Planner {
             many_runs: 0,
             many_stripes: 0,
         }
+    }
+
+    /// Capacity retained for per-keyspace state, even after a drop.
+    pub(super) fn space_bytes(&self) -> usize {
+        self.spaces.capacity() * size_of::<(SpaceId, Space)>()
     }
 
     /// Adds a keyspace, with the sizes of the stripes it already has, oldest
@@ -620,6 +633,7 @@ impl Planner {
         self.wave.remove(space, &gone.open);
         for part in gone.sealed.iter().chain([&gone.open]) {
             self.waiting_cost -= part.cost;
+            self.saving -= part.saving;
             self.waiting_records -= part.records;
             self.waiting -= match part.stage {
                 Stage::Collecting => part.size,
@@ -710,6 +724,25 @@ impl Planner {
         self.flush_stop().or(Some(Stop::Tables))
     }
 
+    /// The first gather with more pieces to hand out when even the
+    /// oldest table cannot start. A worker can advance it without a write.
+    pub(super) fn blocking_gather(&self) -> Option<Id> {
+        if self.stop() == Some(Stop::Waiting) && self.tables.front()?.pieces.untouched() {
+            self.queues[Lane::Gathers as usize].jobs.front().copied()
+        } else {
+            None
+        }
+    }
+
+    /// Spread the next active table over the gather, starting with one
+    /// share. The final share and any excess requests pass on completion.
+    pub(super) fn gather_allowance(&self, id: Id) -> Option<usize> {
+        let p = &self.jobs.get(&id)?.pieces;
+        let shares = u64::from(p.of - p.unfinished) + 1;
+        let bytes = u128::from(self.limits.table) * u128::from(shares) / (u128::from(p.of) + 1);
+        Some((bytes as usize).max(1))
+    }
+
     /// Takes over a table. Only a tail may come while writers must wait.
     pub(super) fn add_table(&mut self, size: u64) -> Id {
         let id = self.new_id();
@@ -719,6 +752,12 @@ impl Planner {
             pieces: Pieces::new(size, self.limits.table / self.limits.slices),
             held: None,
         });
+        // A checkpoint can reopen with a smaller table budget. If the
+        // open wave alone blocks these tables, give workers a gather
+        // without waiting for writers to go quiet.
+        if self.over_raw_limit(self.wave.size) {
+            self.seal_wave();
+        }
         id
     }
 
@@ -873,6 +912,7 @@ impl Planner {
                     first.size += newer.size;
                     first.records += newer.records;
                     first.cost += newer.cost;
+                    first.saving += newer.saving;
                 }
             }
             self.review(space);
@@ -1021,15 +1061,30 @@ impl Planner {
     /// compared with the raw input would be gathered early on an empty store.
     /// One table of headroom amortizes the first gather across small flushes.
     fn reservation(&self) -> u64 {
-        ((self.packed + self.waiting) / WAVE_SHARE)
+        // Saving more than a third means waiting costs over half as
+        // much again as packing. Keep just the table floor in that case.
+        let share = if self.limits.reservation == u64::MAX && self.saving > self.waiting_cost / 3 {
+            self.limits.table
+        } else {
+            (self.packed + self.waiting) / WAVE_SHARE
+        };
+        share
             .max(self.limits.table)
             .min(self.limits.wave_cost())
             .min(self.limits.reservation)
     }
 
+    fn over_raw_limit(&self, waiting: u64) -> bool {
+        waiting > 0
+            && self
+                .tables
+                .iter()
+                .fold(waiting, |n, t| n.saturating_add(t.size))
+                > self.limits.most_waiting()
+    }
+
     /// The ceiling that keeps a table from being flushed.
     fn flush_stop(&self) -> Option<Stop> {
-        let tables: u64 = self.tables.iter().map(|table| table.size).sum();
         // Dropping a keyspace may shrink the budget below the open part.
         // Wait for a gather only if some reservation is already sealed.
         let sealed = self.waiting_cost > self.wave.cost;
@@ -1040,7 +1095,7 @@ impl Planner {
         } else if sealed
             && (self.waiting_cost >= 2 * self.reservation()
                 || self.waiting_records >= 2 * self.limits.wave_records())
-            || self.waiting > 0 && self.waiting + tables > self.limits.most_waiting()
+            || self.over_raw_limit(self.waiting)
         {
             Some(Stop::Waiting)
         } else {
@@ -1142,10 +1197,12 @@ impl Planner {
                 space.open.tables += 1;
                 space.open.size += held.size;
                 space.open.cost += held.waiting_cost;
+                space.open.saving += held.saving;
                 space.open.records += held.records;
                 tables = tables.max(space.open.tables);
                 self.waiting += held.size;
                 self.waiting_cost += held.waiting_cost;
+                self.saving += held.saving;
                 self.waiting_records += held.records;
                 self.wave.spaces.insert(id);
                 self.wave.size += held.size;
@@ -1221,6 +1278,7 @@ impl Planner {
                 let mut parts = space.sealed.iter_mut();
                 if let Some(part) = parts.find(|part| part.stage == gathering) {
                     self.waiting_cost -= std::mem::take(&mut part.cost);
+                    self.saving -= std::mem::take(&mut part.saving);
                     self.waiting_records -= std::mem::take(&mut part.records);
                     part.stage = Stage::Gathered {
                         stripe: output,
@@ -1284,21 +1342,32 @@ impl Planner {
 
     fn open_job(&mut self, plan: Plan, lane: Lane, size: u64, due: u64) {
         let id = plan.id;
+        let workers = self.limits.workers as u64;
+        let mut piece = self
+            .limits
+            .table
+            .saturating_mul(PIECE_TABLES)
+            .min(self.limits.table.saturating_mul(128) / workers)
+            .min(self.limits.piece);
+        if lane == Lane::Gathers {
+            if self.limits.reservation != u64::MAX {
+                // A fold can release whole files behind its cut. After one
+                // fold piece (1/48), the background share (1/12) has room
+                // for twelve quarter pieces straddling the cut.
+                piece = piece.min(self.limits.piece / 4);
+            } else if self.flush_stop() == Some(Stop::Waiting) {
+                // Share a blocking gather even if it holds only one table.
+                // Bound extra cuts to a flush's worth per worker.
+                let floor = size.div_ceil(workers.saturating_mul(self.limits.slices));
+                piece = piece.min((self.limits.table / workers).max(floor));
+            }
+        }
         let job = Job {
             plan: Arc::new(plan),
             size,
             lane,
             due,
-            // A long last interval holds the whole reservation. Leave
-            // several intervals per worker even in a large pool.
-            pieces: Pieces::new(
-                size,
-                self.limits
-                    .table
-                    .saturating_mul(PIECE_TABLES)
-                    .min(self.limits.table.saturating_mul(128) / self.limits.workers as u64)
-                    .min(self.limits.piece),
-            ),
+            pieces: Pieces::new(size, piece),
             output: 0,
             replaced: 0,
         };

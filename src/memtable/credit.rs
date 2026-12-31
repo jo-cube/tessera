@@ -20,16 +20,9 @@ impl Credit {
         f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Charges whole steps for `used` bytes and returns how many bytes that
-    /// allows.
-    pub(super) fn grow(&self, used: usize) -> usize {
-        self.with(|charge| {
-            // Relief can leave the previous grant between step boundaries.
-            let steps = (used - charge.bytes()).div_ceil(STEP);
-            let bytes = charge.bytes().saturating_add(steps.saturating_mul(STEP));
-            charge.resize(bytes);
-            bytes
-        })
+    /// Add the storage of new pages or another step of arena credit.
+    pub(super) fn add(&self, bytes: usize) {
+        self.with(|charge| charge.resize(charge.bytes() + bytes));
     }
 
     /// Charges exactly `used` bytes.

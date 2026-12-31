@@ -342,6 +342,7 @@ impl Model {
                 space,
                 size,
                 waiting_cost: size * self.cost / 16,
+                saving: size * self.cost / 16 / 2,
                 records: size.min(self.cost),
                 above: table.above.contains(&space),
             })
@@ -510,8 +511,9 @@ impl Model {
         );
         assert_eq!(
             planner.waiting_cost,
-            parts.map(|part| part.cost).sum::<u64>()
+            parts.clone().map(|part| part.cost).sum::<u64>()
         );
+        assert_eq!(planner.saving, parts.map(|part| part.saving).sum::<u64>());
         let mut wave = Wave::default();
         for (&id, space) in planner.spaces.iter().filter(|(_, s)| s.open.tables > 0) {
             wave.spaces.insert(id);
@@ -705,6 +707,17 @@ fn flush_records(
     waiting_cost: u64,
     records: u64,
 ) -> Published {
+    flush_sample(planner, size, above, waiting_cost, records, 0)
+}
+
+fn flush_sample(
+    planner: &mut Planner,
+    size: u64,
+    above: bool,
+    waiting_cost: u64,
+    records: u64,
+    saving: u64,
+) -> Published {
     let table = planner.add_table(size);
     loop {
         let piece = planner.claim().expect("a table is waiting");
@@ -720,6 +733,7 @@ fn flush_records(
             space: 0,
             size,
             waiting_cost,
+            saving,
             records,
             above,
         };
@@ -781,6 +795,61 @@ fn reservation_tracks_the_store_and_the_cost_of_the_waiting_files() {
             assert_eq!(p.waiting, 0);
         }
     }
+}
+
+#[test]
+fn a_saving_over_one_third_limits_waiting_room_to_one_table() {
+    let table = 3072;
+    for (cap, saving, records, early) in [
+        (u64::MAX, table / 3 + 1, 8, true),
+        (u64::MAX, table / 3, 128, false),
+        (u64::MAX, 0, 128, false),
+        (table * 4, table / 2, 8, false),
+    ] {
+        let mut planner = Planner::new(Limits {
+            reservation: cap,
+            ..Limits::new(table, 2)
+        });
+        planner.add_space(0, &[table * 64]);
+        planner.set_writers(0, Writers::Pressing);
+        planner.set_hold_gather(0, true);
+        flush_sample(&mut planner, table, false, table, records, saving);
+        assert_eq!(planner.wave.cost == 0, early);
+        assert_eq!(planner.flush_stop(), None);
+        flush_sample(&mut planner, table, false, table, records, saving);
+        assert_eq!(planner.flush_stop(), early.then_some(Stop::Waiting));
+        planner.set_hold_gather(0, false);
+        work(&mut planner);
+        assert_eq!(planner.flush_stop(), None);
+        assert_eq!(planner.waiting_cost == 0, early);
+        assert!(planner.reservation() > table);
+    }
+}
+
+#[test]
+fn a_smaller_reservation_preserves_a_claim_and_its_savings() {
+    let table = 1024;
+    let mut p = Planner::new(Limits::new(table, 2));
+    p.add_space(0, &[64 * table]);
+    p.set_writers(0, Writers::Pressing);
+    flush_sample(&mut p, table, false, table, 1, table / 4);
+    p.seal_wave();
+    let claimed = p.claim().unwrap();
+    assert_eq!(claimed.kind, Kind::Gather);
+    assert!(p.reservation() > table);
+    flush_sample(&mut p, table, false, table, 1, table / 2);
+    assert_eq!(p.reservation(), table);
+    assert_eq!(p.flush_stop(), Some(Stop::Waiting));
+    p.give_back(claimed);
+    assert_eq!(p.claim(), Some(claimed));
+    assert!(p.finish(claimed, table, 0));
+    assert_eq!((p.waiting_cost, p.saving), (table, table / 2));
+    assert_eq!(p.flush_stop(), None);
+    let younger = p.claim().unwrap();
+    p.drop_space(0);
+    assert!(!p.finish(younger, table, 0));
+    assert_eq!((p.waiting_cost, p.saving, p.waiting_records), (0, 0, 0));
+    assert!(p.idle());
 }
 
 #[test]
@@ -926,6 +995,33 @@ fn waiting_cost_seals_a_wave_and_pauses_flushes_until_gather_finishes() {
 }
 
 #[test]
+fn workers_share_the_oldest_gather_when_waiting_files_block_flushes() {
+    for (reservation, expected) in [(u64::MAX, 4), (1024, 1)] {
+        let mut p = Planner::new(Limits {
+            reservation,
+            ..Limits::new(1024, 4)
+        });
+        p.add_space(0, &[]);
+        p.set_writers(0, Writers::Pressing);
+        p.set_hold_gather(0, true);
+        flush_cost(&mut p, 1024, false, 1024);
+        flush_cost(&mut p, 1024, false, 1024);
+        assert_eq!(p.flush_stop(), Some(Stop::Waiting));
+        let first = p.claim().unwrap();
+        assert_eq!(first.kind, Kind::Gather);
+        assert_eq!(first.of, expected);
+        for _ in 1..expected {
+            let sibling = p.claim().unwrap();
+            assert_eq!(sibling.job, first.job);
+            p.finish(sibling, 1024 / u64::from(expected), 0);
+        }
+        assert_eq!(p.flush_stop(), Some(Stop::Waiting));
+        p.finish(first, 1024 / u64::from(expected), 0);
+        assert_eq!(p.flush_stop(), None);
+    }
+}
+
+#[test]
 fn initial_training_can_share_a_gather_without_spending_a_larger_window() {
     let limits = Limits::new(1024, 2);
     for (cap, rows, expected) in [(u64::MAX, 100, 1), (u64::MAX, 600, 2), (1024, 100, 2)] {
@@ -964,9 +1060,11 @@ fn refreshing_a_dictionary_charges_the_whole_stripe_once() {
     p.set_stale(0, &[(id, 1)]);
     assert_eq!(p.unpaid(0), None);
     p.set_writers(0, Writers::Still);
+    assert_eq!(p.unpaid(0), None);
+    // A writer that returns before the refresh starts takes precedence.
+    p.set_writers(0, Writers::Pressing);
     assert!(p.claim().is_none());
-    assert_eq!(p.unpaid(0), Some((10_000, 10)));
-    p.pay_idle(0, 10_000);
+    p.set_writers(0, Writers::Still);
     let first = p.claim().unwrap();
     p.give_back(first);
     work(&mut p);
@@ -1236,22 +1334,28 @@ fn pressure_can_refresh_a_stale_bottom_but_must_pay_to_fold_live_stripes() {
 }
 
 #[test]
-fn bounded_waves_seal_and_split_even_below_one_table() {
-    let mut p = Planner::new(Limits {
-        reservation: 400,
-        piece: 200,
-        ..Limits::new(1600, 2)
-    });
-    p.add_space(0, &[]);
-    p.set_writers(0, Writers::Pressing);
-    flush_cost(&mut p, 800, false, 400);
-    for i in 0..4 {
-        let piece = p.claim().unwrap();
-        assert_eq!((piece.kind, piece.index, piece.of), (Kind::Gather, i, 4));
-        assert_eq!(p.waiting_cost, 400);
-        assert!(p.finish(piece, 200, 0));
-        assert_eq!(p.idle(), i == 3);
+fn bounded_waves_seal_below_one_table_and_gather_in_quarter_pieces() {
+    // A small stripe fits in one interval even when the wave is full.
+    for (cap, count) in [(80, 40), (200, 16), (6400, 1)] {
+        let mut p = Planner::new(Limits {
+            reservation: 400,
+            piece: cap,
+            ..Limits::new(1600, 2)
+        });
+        p.add_space(0, &[]);
+        p.set_writers(0, Writers::Pressing);
+        flush_cost(&mut p, 800, false, 400);
+        for i in 0..count {
+            let piece = p.claim().unwrap();
+            assert_eq!(
+                (piece.kind, piece.index, piece.of),
+                (Kind::Gather, i, count)
+            );
+            assert_eq!(p.waiting_cost, 400);
+            assert!(p.finish(piece, 800 / u64::from(count), 0));
+            assert_eq!(p.idle(), i + 1 == count);
+        }
+        assert_eq!(p.waiting_cost, 0);
+        assert!(p.idle());
     }
-    assert_eq!(p.waiting_cost, 0);
-    assert!(p.idle());
 }

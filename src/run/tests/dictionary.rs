@@ -322,3 +322,35 @@ fn large_trained_dictionary_round_trips_small_and_oversized_blocks() {
         }
     }
 }
+
+#[test]
+fn packed_training_reaches_later_patterns_after_a_repetitive_prefix() {
+    let mut data = Vec::new();
+    let mut sizes = Vec::new();
+    let mut rng = crate::test_support::Rng(41);
+    for i in 0..2048 {
+        let start = data.len();
+        if i < 1024 {
+            data.extend(b"common fields ".repeat(32));
+        } else {
+            data.extend(b"later pattern ");
+            for _ in 0..48 {
+                data.extend(rng.next().to_le_bytes());
+            }
+        }
+        sizes.push(data.len() - start);
+    }
+    let target = 128 << 10;
+    let mut direct = Vec::with_capacity(target);
+    zstd_safe::train_from_buffer(&mut direct, &data, &sizes).unwrap();
+    assert!(direct.len() < target);
+    let dict = crate::run::SharedDictionary::train_packed(
+        &data,
+        &sizes,
+        target,
+        std::sync::Arc::default(),
+    )
+    .unwrap();
+    assert_eq!(dict.bytes.len(), target);
+    assert!(dict.bytes.windows(13).any(|w| w == b"later pattern"));
+}

@@ -26,11 +26,18 @@ impl TableCursor {
     /// Moves to the next record within `limit` and returns whether there is
     /// one.
     #[inline]
-    fn step(&mut self, table: &TableView, limit: &Limit<'_>) -> bool {
-        if !table.advance(&mut self.cursor) {
+    fn step<'a>(
+        &mut self,
+        table: &'a TableView,
+        limit: &Limit<'_>,
+        sealed: &mut Option<Record<'a>>,
+    ) -> bool {
+        if !table.advance_cached(&mut self.cursor, sealed) {
             return false;
         }
-        let record = table.record(&self.cursor).expect("moved to a record");
+        let record = sealed
+            .or_else(|| table.record(&self.cursor))
+            .expect("moved to a record");
         let key = record.key.strip_prefix(limit.prefix.as_bytes());
         let Some(key) = key.filter(|key| limit.end.admits(key)) else {
             return false;
@@ -88,6 +95,10 @@ pub(super) struct Tables<'r> {
     /// A heap of the tables with records left, by key and then by position.
     order: &'r mut Vec<u32>,
     limit: Limit<'r>,
+    /// The most recently advanced table usually wins again. Borrow its
+    /// decoded row for comparisons and delivery until the next step.
+    recent: usize,
+    sealed: Option<Record<'r>>,
 }
 
 impl<'r> Tables<'r> {
@@ -100,13 +111,16 @@ impl<'r> Tables<'r> {
             cursors.resize_with(tables.len(), TableCursor::default);
         }
         order.clear();
+        let mut sealed = None;
         for (i, (table, cursor)) in tables.iter().zip(&mut *cursors).enumerate() {
             table.seek(limit.prefix.key(limit.start), &mut cursor.cursor);
-            let mut found = cursor.step(table, &limit);
+            let mut found = cursor.step(table, &limit, &mut sealed);
             if found && limit.after {
-                let record = table.record(&cursor.cursor).expect("moved to a record");
+                let record = sealed
+                    .or_else(|| table.record(&cursor.cursor))
+                    .expect("moved to a record");
                 if record.key[limit.prefix.as_bytes().len()..] == *limit.start {
-                    found = cursor.step(table, &limit);
+                    found = cursor.step(table, &limit, &mut sealed);
                 }
             }
             if found {
@@ -118,6 +132,8 @@ impl<'r> Tables<'r> {
             cursors,
             order,
             limit,
+            sealed,
+            recent: tables.len().saturating_sub(1),
         };
         for at in (0..merge.order.len() / 2).rev() {
             merge.sink(at);
@@ -134,7 +150,8 @@ impl<'r> Tables<'r> {
     #[inline]
     fn record_of(&self, table: u32) -> Record<'_> {
         let i = table as usize;
-        let record = self.tables[i].record(&self.cursors[i].cursor);
+        let record = if self.recent == i { self.sealed } else { None }
+            .or_else(|| self.tables[i].record(&self.cursors[i].cursor));
         let record = record.expect("a table in the heap has a record");
         Record {
             key: &record.key[self.limit.prefix.as_bytes().len()..],
@@ -176,10 +193,13 @@ impl<'r> Tables<'r> {
     #[inline]
     fn step(&mut self, at: usize) {
         let i = self.order[at] as usize;
-        if !self.cursors[i].step(&self.tables[i], &self.limit) {
+        self.recent = i;
+        if !self.cursors[i].step(&self.tables[i], &self.limit, &mut self.sealed) {
             self.order.swap_remove(at);
         }
-        self.sink(at);
+        if self.order.len() > 1 {
+            self.sink(at);
+        }
     }
 
     /// The smallest key left.

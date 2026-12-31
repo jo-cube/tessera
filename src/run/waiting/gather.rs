@@ -21,6 +21,7 @@ pub(crate) fn build(
     out.batch_accounting();
     let decoder = &mut values.0;
     decoder.prepare_gather(pool, inputs, charge);
+    let mut expanded = None::<Charge>;
     while let Some((key, input, m)) = heads.next()? {
         let delete = m.len == DELETE;
         if delete && !keep_delete(key) {
@@ -28,7 +29,34 @@ pub(crate) fn build(
         }
         sample(key, delete);
         let value = decoder.value(inputs, input, m)?;
-        out.add(key, value)?;
+        if let Value::Bytes(v) = value
+            && let Some(d) = m.words(&inputs[input])
+        {
+            let encoded = out.encoded_value(d, v, &mut values.1);
+            if !encoded {
+                d.words.as_ref().unwrap().unpack(key, v, &mut values.1);
+            }
+            if !values.1.is_empty() {
+                expanded
+                    .get_or_insert_with(|| pool.ledger().charge(Account::BuildWorkspace, 0))
+                    .resize(values.1.capacity());
+            }
+            if encoded {
+                out.add_encoded(
+                    key,
+                    if values.1.is_empty() {
+                        value
+                    } else {
+                        Value::Bytes(&values.1)
+                    },
+                )?;
+            } else {
+                out.add(key, Value::Bytes(&values.1))?;
+            }
+        } else {
+            out.add(key, value)?;
+        }
     }
+    values.1 = Vec::new();
     Ok((out.finish(), decoder.loads))
 }

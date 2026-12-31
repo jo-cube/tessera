@@ -8,25 +8,26 @@ use std::sync::Arc;
 
 use crate::block::{
     BlockLayout, BlockPosition, BlockView, Head, LocatedValue, MAX_KEY_LEN, RESTART_INTERVAL,
-    Record, RecordWalk, Value, ValueBuffer, common_prefix_len,
+    Record, Value, ValueBuffer, common_prefix_len,
 };
 
 use super::cache::{BlockCache, CachedBlock, Probe, Residency};
 use super::codec::{Codec, Decompressor, plausible_decoded_len};
 use super::dictionary::SharedDictionary;
 use super::filter::{
-    self as key_filter, KeyFilter, PrefixChanges, PrefixProbe, RunPrefixFilter, allowed_levels_mask,
+    self as key_filter, KeyFilter, PrefixProbe, RunPrefixFilter, allowed_levels_mask,
 };
 use super::frame::{self, Frame};
 use super::index::{IndexKey, head};
 use super::settled::SettledCounts;
-use super::storage::{Packing, Region, Segmented};
+use super::storage::{Region, Segmented};
 use super::{
     CorruptRun, FOOTER_LEN, FORMAT_VERSION, MAGIC, RunCorruption, TABLE_ENTRY_LEN, read_u32,
     read_u64,
 };
 use crate::chunk::ChunkPool;
 
+mod checkpoint;
 mod cursor;
 mod decode;
 #[cfg(feature = "diagnostics")]
@@ -48,14 +49,14 @@ use diagnostics::{LOOKUP_SINK, observer};
 pub(crate) use lookup::LookupWorkspace;
 pub(crate) use recover::PersistedFilters;
 
+type Filters = (Option<KeyFilter>, Option<RunPrefixFilter>);
+
 /// A valid run in pooled chunks, with an exact buffer for its index and
 /// footer.
 ///
-/// Holding a `Run` is proof of validity: it comes from
-/// [`RunBuilder::finish`](super::RunBuilder::finish) or from a full check by
-/// [`recover_persisted`](Self::recover_persisted). Reads never repeat
-/// that check. They still return errors, because a checksum mismatch in
-/// memory is a detectable event and not a programming error.
+/// A run comes from [`RunBuilder::finish`](super::RunBuilder::finish)
+/// or a checkpoint whose file checksum matched. Reads check the frames
+/// they use and report damage through [`CorruptRun`].
 ///
 /// The catalog keeps this handle for a whole packed file or a slice.
 /// All slices share the same bytes, filter, index and checkpoint identity.
@@ -67,8 +68,9 @@ pub(crate) use recover::PersistedFilters;
 ///   `sample_block` for training. A separator need not be a record key.
 /// - Cut with `bounded` or use `within` for known endpoints. Counts and sizes
 ///   describe the physical file even when the visible interval is smaller.
-/// - Save `chunks`, dictionary and filter data once per backing, plus `slice`
-///   per handle. After recovery, `restore_slice` checks both endpoints.
+/// - Save frames, index, dictionary and filters once per backing, plus `slice`
+///   per handle. `restore_slice` checks the bounds against the run range.
+///   Tests also look up each endpoint.
 #[derive(Clone, Debug)]
 pub struct Run {
     backing: Arc<RunBacking>,
@@ -80,7 +82,7 @@ pub struct Run {
 #[derive(Debug)]
 struct RunBacking {
     /// All catalog views of this physical file share one disk identity.
-    checkpoint: std::sync::OnceLock<(u128, std::sync::OnceLock<u32>)>,
+    checkpoint: std::sync::OnceLock<(u128, std::sync::OnceLock<(u64, u64)>)>,
     cache_id: u64,
     residency: Residency,
     dictionary: Option<Arc<SharedDictionary>>,
@@ -101,9 +103,10 @@ struct RunBacking {
     /// The decoded length of the largest block, recorded when the run was
     /// built or validated.
     largest_block: usize,
-    /// Sum of bounded sample chunks, rebuilt during recovery.
+    /// Sum of bounded sample chunks.
     sample_weight: u64,
     raw_block_bytes: u64,
+    column_expansion: u64,
     /// Logical record bytes (keys, values and per-record input overhead),
     /// matching the metric run builders cut against `target_run_len`.
     logical_len: usize,
@@ -151,7 +154,6 @@ impl RunLayout {
             min_key: &keys[..self.min_key_len],
             record_count: self.record_count,
             restart_heads: None,
-            largest_block: None,
             settled: None,
             slice: None,
             #[cfg(feature = "diagnostics")]
@@ -161,13 +163,14 @@ impl RunLayout {
 }
 
 /// What a builder or a validation pass found in a run's blocks.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct BlockSizes {
     pub logical_len: usize,
     pub payload_bytes: usize,
     pub largest_block: usize,
     pub sample_weight: u64,
     pub raw_block_bytes: u64,
+    pub column_expansion: u64,
     pub settled: Option<SettledCounts>,
 }
 
@@ -213,7 +216,7 @@ impl Run {
         data: Segmented,
         mut charge: crate::ledger::Charge,
         dictionary: Option<Arc<SharedDictionary>>,
-        (filter, prefix_filter): (Option<KeyFilter>, Option<RunPrefixFilter>),
+        (filter, prefix_filter): Filters,
         reclaimable: bool,
         sizes: BlockSizes,
     ) -> Self {
@@ -237,6 +240,7 @@ impl Run {
                 largest_block: sizes.largest_block,
                 sample_weight: sizes.sample_weight,
                 raw_block_bytes: sizes.raw_block_bytes,
+                column_expansion: sizes.column_expansion,
                 logical_len: sizes.logical_len,
                 payload_bytes: sizes.payload_bytes,
                 settled: sizes.settled,
@@ -265,6 +269,11 @@ impl Run {
 
     pub(crate) fn sample_weight(&self) -> u64 {
         self.backing.sample_weight
+    }
+
+    /// Extra value bytes a rewrite must reconstruct from shared text.
+    pub(crate) fn column_expansion(&self) -> u64 {
+        self.backing.column_expansion
     }
 
     pub(crate) fn raw_block_bytes(&self) -> u64 {
@@ -349,15 +358,13 @@ impl Run {
         self.filter_bytes()
             + self.prefix_filter_bytes()
             + size_of_val(&*self.backing.restart_heads)
-            + self
-                .backing
-                .settled
-                .as_ref()
-                .map_or(0, SettledCounts::held_bytes)
-            + self.backing.data.held_bytes()
-            + size_of_val(&self.backing.sample_weight)
-            + size_of_val(&self.backing.raw_block_bytes)
-            + size_of_val(&self.backing.cache_id)
+            + self.backing.settled.as_ref().map_or(0, |c| c.bytes.len())
+            + self.physical_bytes()
+    }
+
+    /// A run owns one backing, including the Arc counts. Its slices share it.
+    fn physical_bytes(&self) -> usize {
+        self.backing.data.held_bytes() + size_of::<RunBacking>() + 2 * size_of::<usize>()
     }
 
     /// Returns the number of stored records.
@@ -414,7 +421,6 @@ impl Run {
             filtered: self.backing.filter.is_some(),
             dictionary: self.backing.dictionary.as_deref(),
             restart_heads: Some(&self.backing.restart_heads),
-            largest_block: Some(self.backing.largest_block),
             settled: self.backing.settled.as_ref(),
             slice: self.slice.as_ref().map(|r| KeyRange {
                 min: &r.0,
@@ -506,13 +512,16 @@ impl Run {
         if min.as_slice() < range.min || max.as_slice() > range.max || min > max {
             return Err(corrupt(0, RunCorruption::InvalidIndex));
         }
-        let mut workspace = ReadWorkspace::new();
-        let mut cursor = self.cursor(&mut workspace);
-        for edge in [&min, &max] {
-            cursor.seek(edge)?;
-            cursor.fill_head()?;
-            if cursor.head_key().is_none_or(|key| key != edge) {
-                return Err(corrupt(0, RunCorruption::InvalidIndex));
+        #[cfg(test)]
+        {
+            let mut workspace = ReadWorkspace::new();
+            let mut cursor = self.cursor(&mut workspace);
+            for edge in [&min, &max] {
+                cursor.seek(edge)?;
+                cursor.fill_head()?;
+                if cursor.head_key().is_none_or(|key| key != edge) {
+                    return Err(corrupt(0, RunCorruption::InvalidIndex));
+                }
             }
         }
         self.slice = Some(Box::new((min, max)));
@@ -527,7 +536,7 @@ impl Run {
     pub(crate) fn checkpoint(
         &self,
         id: impl FnOnce() -> u128,
-    ) -> &(u128, std::sync::OnceLock<u32>) {
+    ) -> &(u128, std::sync::OnceLock<(u64, u64)>) {
         self.backing
             .checkpoint
             .get_or_init(|| (id(), Default::default()))
@@ -571,7 +580,6 @@ impl Run {
         self.backing.data.stored_len()
     }
 
-    /// Regions in checkpoint file order, without materializing a whole run.
     pub(crate) fn chunks(&self) -> impl Iterator<Item = &[u8]> {
         self.backing.data.chunks()
     }
@@ -601,14 +609,14 @@ pub struct KeyRange<'a> {
 
 /// Constant-time access to run bytes whose validity is already established.
 ///
-/// [`open`](Self::open) checks only the footer and the ends of the index.
+/// Opening checks the footer and the ends of the index.
 ///
 /// # Trust contract
 ///
 /// Reads are memory safe, panic free and bounded by the run length and
 /// [`MAX_BLOCK_LEN`](crate::block::MAX_BLOCK_LEN) on every input, and report
 /// any malformed footer, table entry, frame or record they touch as
-/// [`CorruptRun`]. Compressed frames are checksummed before they are decoded.
+/// [`CorruptRun`]. Each loaded frame is checksummed before use.
 ///
 /// Reads cannot see what they do not touch: on invalid bytes, such as an index
 /// key that disagrees with its block or blocks in the wrong order, a read may
@@ -638,9 +646,6 @@ pub struct RunView<'a> {
     // Raw borrowed views used during validation allocate nothing. Owned runs
     // attach their once-built heads to every view used for reads.
     restart_heads: Option<&'a [u64]>,
-    // Owned runs attach the largest block length found when they were built
-    // or validated.
-    largest_block: Option<usize>,
     // Owned runs attach their settled block counts.
     settled: Option<&'a SettledCounts>,
     slice: Option<KeyRange<'a>>,

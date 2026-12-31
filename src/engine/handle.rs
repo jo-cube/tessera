@@ -3,7 +3,8 @@
 
 use super::*;
 
-use std::fs::File;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::thread::JoinHandle;
@@ -19,18 +20,11 @@ static ENGINE_IDS: AtomicU64 = AtomicU64::new(1);
 
 /// Number of cache-line-isolated open-state stripes so concurrent operations do
 /// not bounce a single `RwLock<bool>` cache line across CPU clusters.
-pub(super) const OPEN_STRIPES: usize = 16;
-
-static NEXT_OPEN_STRIPE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-thread_local! {
-    static THREAD_OPEN_STRIPE: usize =
-        NEXT_OPEN_STRIPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % OPEN_STRIPES;
-}
+pub(super) const OPEN_STRIPES: usize = STRIPES;
 
 /// The calling thread's stripe, fixed for its lifetime.
 pub(super) fn open_stripe() -> usize {
-    THREAD_OPEN_STRIPE.with(|&stripe| stripe)
+    STRIPE.with(|&stripe| stripe)
 }
 
 /// 128-byte aligned to avoid false sharing on both 64-byte and 128-byte cache
@@ -49,7 +43,7 @@ pub(super) struct Shared {
     lock: Mutex<Option<DirectoryLock>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     /// Writes, keyspace operations and checkpoints hold one stripe until
-    /// they finish, including time spent outside the partition locks.
+    /// they finish, including time spent outside the writer stripes.
     /// Close takes them all exclusively before draining latest readers.
     open: Box<[OpenStripe; OPEN_STRIPES]>,
     /// Latest readers check this under their own gates. Close sets it
@@ -62,7 +56,38 @@ pub(super) struct Shared {
 }
 
 /// Unlock explicitly: a forked child can still share the file description.
-pub(super) struct DirectoryLock(File);
+struct DirectoryLock(File);
+
+impl DirectoryLock {
+    fn open(dir: &Path, create: bool) -> Result<Option<Self>> {
+        let file = OpenOptions::new()
+            .create(create)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(checkpoint::LOCK));
+        match file {
+            Err(e) if !create && e.kind() == io::ErrorKind::NotFound => Ok(None),
+            result => Self::take(dir, result).map(Some),
+        }
+    }
+
+    fn take(dir: &Path, file: io::Result<File>) -> Result<Self> {
+        let locked = || {
+            let message = format!("{} is locked by another engine or process", dir.display());
+            Error::new(ErrorKind::Locked, message).at(dir)
+        };
+        let failed = |e| Error::io("cannot lock", e).at(dir);
+        let file = match file {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(locked()),
+            result => result.map_err(failed)?,
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(Self(file)),
+            Err(TryLockError::WouldBlock) => Err(locked()),
+            Err(TryLockError::Error(error)) => Err(failed(error)),
+        }
+    }
+}
 
 impl Drop for DirectoryLock {
     fn drop(&mut self) {
@@ -74,13 +99,6 @@ impl Shared {
     /// Reports whether [`Engine::close`] has already committed the closed state.
     pub(super) fn is_closed(&self) -> bool {
         self.closed.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Route before admission: a custom rule can wait for close, which
-    /// needs every stripe. Enter afterwards to observe a racing close.
-    pub(super) fn enter_key(&self, key: &[u8]) -> Result<(usize, RwLockReadGuard<'_, bool>)> {
-        let partition = self.core.partition_of(key);
-        Ok((partition, self.enter()?))
     }
 
     /// Admits an operation while the engine is open, until the guard drops.
@@ -147,6 +165,9 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Opens a store or starts empty. Use [`Engine::open_existing`] if the
+    /// store must already have a committed checkpoint.
+    ///
     /// Creates `dir` if needed and holds its exclusive `LOCK` until close.
     /// Keep the path stable. Recovery checks the generation named by
     /// `CURRENT` and never falls back to an earlier one. **Without `CURRENT`
@@ -165,23 +186,54 @@ impl Engine {
     /// worker thread cannot start. A failed open leaves no worker running
     /// and releases the lock.
     pub fn open(dir: impl AsRef<Path>, options: Options) -> Result<Engine> {
-        let dir = dir.as_ref();
+        Self::open_dir(dir.as_ref(), options, true)
+    }
+
+    /// Opens a store only if it has a committed checkpoint. Opening and
+    /// closing a new store without taking a checkpoint leaves no `CURRENT`.
+    ///
+    /// # Errors
+    /// [`ErrorKind::NotFound`] if `dir` is missing, is a file or has no
+    /// `CURRENT`. In that case nothing is created. Otherwise the same errors
+    /// as [`Engine::open`], including [`ErrorKind::Corruption`] for a damaged
+    /// checkpoint.
+    pub fn open_existing(dir: impl AsRef<Path>, options: Options) -> Result<Engine> {
+        Self::open_dir(dir.as_ref(), options, false)
+    }
+
+    fn open_dir(dir: &Path, options: Options, create: bool) -> Result<Engine> {
         options.validate()?;
-        checkpoint::create_dir(dir)
-            .map_err(|error| Error::io("cannot create or sync", error).at(dir))?;
-        let lock = match checkpoint::lock(dir) {
-            Ok(Ok(file)) => DirectoryLock(file),
-            Ok(Err(())) => {
-                let message = format!("{} is locked by another engine or process", dir.display());
-                return Err(Error::new(ErrorKind::Locked, message).at(dir));
-            }
-            Err(error) => return Err(Error::io("cannot lock", error).at(dir)),
+        let missing = || {
+            let message = format!("no committed checkpoint in {}", dir.display());
+            Error::new(ErrorKind::NotFound, message).at(dir)
         };
+        if create {
+            checkpoint::create_dir(dir)
+                .map_err(|error| Error::io("cannot create or sync", error).at(dir))?;
+        } else {
+            let current = dir.join(checkpoint::CURRENT);
+            match current.try_exists() {
+                Ok(true) => {}
+                Ok(false) => return Err(missing()),
+                Err(e) if e.kind() == io::ErrorKind::NotADirectory => return Err(missing()),
+                Err(e) => return Err(Error::io("cannot read", e).at(current)),
+            }
+        }
+        let lock = DirectoryLock::open(dir, create)?;
         let (core, metadata) = match checkpoint::recover(dir, &options)? {
             Some(recovered) => recovered,
-            None => (Core::new(&options), None),
+            None if create => (Core::new(&options), None),
+            None => return Err(missing()),
         };
-        Self::start(core, &options, Some((dir.to_owned(), lock)), metadata)
+        let engine = Self::start(core, &options, Some(dir.to_owned()), metadata)?;
+        // A copy can omit LOCK. Create it only after recovery and startup
+        // succeed. If another opener got there first, discard our view.
+        let lock = match lock {
+            Some(lock) => lock,
+            None => DirectoryLock::take(dir, File::create_new(dir.join(checkpoint::LOCK)))?,
+        };
+        *engine.shared.lock.lock().unwrap() = Some(lock);
+        Ok(engine)
     }
 
     /// Starts an empty engine with no directory. [`Engine::checkpoint`]
@@ -200,16 +252,15 @@ impl Engine {
     pub(super) fn start(
         core: Core,
         _options: &Options,
-        dir: Option<(PathBuf, DirectoryLock)>,
+        dir: Option<PathBuf>,
         metadata: Option<Vec<u8>>,
     ) -> Result<Engine> {
         let core = Arc::new(core);
-        let (dir, lock) = dir.unzip();
         let shared = Arc::new(Shared {
             core: Arc::clone(&core),
             id: ENGINE_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             dir,
-            lock: Mutex::new(lock),
+            lock: Mutex::new(None),
             workers: Mutex::default(),
             open: Box::new(std::array::from_fn(|_| OpenStripe(RwLock::new(true)))),
             closed: std::sync::atomic::AtomicBool::new(false),
@@ -249,7 +300,8 @@ impl Engine {
     /// Replacing [`KeyspaceOptions::prefix_filter`] applies to later builds
     /// and scans; runs built under an earlier rule keep their filters, ignored
     /// under the new rule, until compaction rewrites them. The options are
-    /// saved with the keyspace in checkpoints.
+    /// saved with the keyspace in checkpoints. Read them back with
+    /// [`Keyspace::options`].
     ///
     /// # Errors
     /// [`ErrorKind::InvalidInput`] for an invalid name, invalid options (such
@@ -351,7 +403,7 @@ impl Engine {
     /// win. An empty batch changes nothing.
     ///
     /// A large batch of strictly ascending keys, or any batch charged over
-    /// [`Options::memtable_size`], is built into runs outside partition locks,
+    /// [`Options::memtable_size`], is built into runs outside writer stripes,
     /// though publication can wait for earlier writes and block overlapping keys.
     ///
     /// # Errors
@@ -362,7 +414,7 @@ impl Engine {
     /// [`ErrorKind::UnknownKeyspace`] for a keyspace of the batch;
     /// [`ErrorKind::Corruption`] if a worker reports damaged runs during
     /// admission. [`ErrorKind::Background`] indicates a worker failure such
-    /// as a repeated panic, or a panic in the writer applying this group.
+    /// as a repeated panic or a panic during publication.
     /// Returns [`ErrorKind::Stopped`] after [`Engine::close`].
     ///
     /// # Panics
@@ -374,15 +426,12 @@ impl Engine {
         Ok(())
     }
 
-    /// Applies independent operations in parts. Each part is atomic.
-    /// Operations on one key apply in batch order. Other writes may run
-    /// between parts. A read, [`Snapshot`] or checkpoint can see a later
-    /// operation without an earlier one on another key. Use [`Engine::write`]
-    /// when operations must become visible together.
+    /// Applies independent operations in order, in groups that fit the
+    /// active table. Readers and other writers can observe each group.
+    /// Use [`Engine::write`] when operations must become visible together.
     ///
     /// Success means all operations applied. An empty batch changes nothing.
-    /// On failure the applied operations need not form a prefix. Retrying
-    /// the whole batch could overwrite intervening writes.
+    /// On failure retrying the whole batch could overwrite intervening writes.
     ///
     /// # Errors
     /// As [`Engine::write`]. The call stops at the first part that fails;
@@ -411,15 +460,12 @@ impl Engine {
     /// ```
     pub fn write_each(&self, batch: &WriteBatch) -> Result<()> {
         let all = |error: Error| error.with_unapplied((0..batch.len()).collect());
-        if batch.multi_partition {
-            let _open = self.shared.enter().map_err(all)?;
-            batch.check_engine(self.shared.id).map_err(all)?;
-            if let Some(result) = self.core.write_each(batch) {
-                return result
-                    .map_err(|(error, unapplied)| Error::from(error).with_unapplied(unapplied));
-            }
-        }
-        self.write(batch).map_err(all)
+        let _open = self.shared.enter().map_err(all)?;
+        batch.check_engine(self.shared.id).map_err(all)?;
+        let mut done = 0;
+        self.core
+            .write_each(batch, &mut done)
+            .map_err(|error| Error::from(error).with_unapplied((done..batch.len()).collect()))
     }
 
     /// A reader of the latest state: each call sees the state of its moment.
@@ -682,13 +728,17 @@ impl Keyspace {
         &self.name
     }
 
-    pub(super) fn id(&self) -> u32 {
-        self.id
+    /// Returns a copy of the keyspace's current options, including changes
+    /// made through other handles with [`Engine::keyspace_with`]. Prefix
+    /// lengths and segment counts above `u32::MAX` are stored at that limit.
+    pub fn options(&self) -> KeyspaceOptions {
+        KeyspaceOptions {
+            prefix_filter: self.prefix_filter(),
+        }
     }
 
-    /// The engine's partition rule.
-    pub(super) fn partition_key(&self) -> PartitionKey {
-        self.shared.core.partition_key
+    pub(super) fn id(&self) -> u32 {
+        self.id
     }
 
     /// The keyspace's current prefix filter rule.
@@ -698,14 +748,6 @@ impl Keyspace {
                 .load(std::sync::atomic::Ordering::Acquire),
         )
         .expect("valid keyspace prefix filter tag")
-    }
-
-    pub(super) fn partition_of(&self, key: &[u8]) -> usize {
-        self.shared.core.partition_of(key)
-    }
-
-    pub(super) fn scan_partition(&self, prefix: Option<&[u8]>) -> Option<usize> {
-        self.shared.core.scan_partition(prefix)
     }
 
     pub(super) fn engine_id(&self) -> u64 {
@@ -755,10 +797,10 @@ impl Keyspace {
     }
 
     fn update(&self, key: &[u8], value: Value<'_>) -> Result<()> {
-        let (partition, _open) = self.shared.enter_key(key)?;
+        let _open = self.shared.enter()?;
         self.shared
             .core
-            .update(partition, self.id, &self.live, key, value)
+            .update(self.id, &self.live, key, value)
             .map_err(|error| self.named(error))?;
         Ok(())
     }
@@ -867,7 +909,6 @@ const _: () = {
     const fn bounds<T: Send + Sync>() {}
     bounds::<Engine>();
     bounds::<Keyspace>();
-    bounds::<PartitionKey>();
     bounds::<WriteBatch>();
     bounds::<Stats>();
 };

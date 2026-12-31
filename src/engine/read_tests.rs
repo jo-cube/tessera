@@ -414,22 +414,25 @@ fn an_idle_reader_releases_an_oversized_value_of_a_snapshot_or_a_scan() {
 fn diagnostics_warm_reads_share_no_admission_lock() {
     let engine = engine();
     let ks = engine.ks();
-    ks.put(b"k", b"value").unwrap();
     let mut reader = engine.reader();
-    let mut read = || {
-        assert_eq!(reader.get(&ks, b"k").unwrap(), Some(&b"value"[..]));
-        let keys = [b"k", b"z", b"k"];
+    // Each point probe borrows the open page once. The repeated key in
+    // multi_get shares its probe. The scan seeks, then borrows the row.
+    // An individually sealed value needs none of those stripe locks.
+    let large = vec![7; engine.core.chunks.arena_bytes()];
+    for (value, striped) in [(b"value".as_slice(), 5), (large.as_slice(), 0)] {
+        ks.put(b"k", value).unwrap();
+        let mut read = || {
+            assert_eq!(reader.get(&ks, b"k").unwrap(), Some(value));
+            let keys = [b"k", b"z", b"k"];
+            assert_eq!(reader.multi_get(&ks, &keys).unwrap()[2], Some(value));
+            assert_eq!(reader.prefix(&ks, b"k").next().unwrap().unwrap().1, value);
+        };
+        read();
+        let before = shared_writes::this_thread();
+        read();
         assert_eq!(
-            reader.multi_get(&ks, &keys).unwrap()[2],
-            Some(&b"value"[..])
+            shared_writes::this_thread() - before,
+            shared_writes::SharedWrites { global: 0, striped }
         );
-        assert!(reader.prefix(&ks, b"k").next().unwrap().is_some());
-    };
-    read();
-    let before = shared_writes::this_thread();
-    read();
-    assert_eq!(
-        shared_writes::this_thread() - before,
-        shared_writes::SharedWrites::default()
-    );
+    }
 }

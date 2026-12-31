@@ -1,70 +1,31 @@
-//! Bounded mutable storage.
+//! Ordered shared write table. Every new key or version is installed by
+//! changing one radix edge. A group has one publication stamp. Snapshots
+//! keep a bound and the pages, so no update has to copy an older tree.
 //!
-//! A [`Memtable`] accepts updates. [`Memtable::freeze`] consumes it and returns
-//! a [`FrozenMemtable`], which has no way to change and lends its records to
-//! the flush that writes them to files.
-//!
-//! # Versions
-//!
-//! A table keeps every update it accepted. An update of a key the table holds
-//! replaces the older one in the tree and links to it, so a [`TableView`], which is
-//! the table and a sequence number, reads the state of that moment however
-//! many updates follow. Taking one copies nothing, and a write does not
-//! depend on how many there are. Readers walk the tree beside its writer
-//! without a lock, and meet it only at the page it is filling.
-//!
-//! A delete is stored as a tombstone, even when the table holds nothing for
-//! that key, because older runs may.
-//!
-//! # Sequence numbers
-//!
-//! The caller assigns sequence numbers, and a memtable only checks them. Every
-//! accepted update must have a sequence number above all earlier ones in the
-//! table, and above the `after` given to its constructor, so that a table can
-//! continue from its frozen predecessor. Updates are never reordered.
-//!
-//! Every value of `u64` is usable. After `u64::MAX` no number is larger, so
-//! every further update is rejected as
-//! [`SequenceNotIncreasing`](TableError::SequenceNotIncreasing). Nothing is
-//! ever incremented, so nothing can wrap.
-//!
-//! A rejected update changes nothing, and its sequence number stays unused, so
-//! it may be retried with the same number.
-//!
-//! # Memory
-//!
-//! A table admits an update only if its charged bytes stay within the budget.
-//! The first record of each key costs its key, value and [`ENTRY_OVERHEAD`].
-//! Each replacement adds its key, value, header and links to older records.
-//! Deletes have no value. All versions stay until the table goes away. A
-//! full table must be rotated even when an overwrite would shrink its value.
-//!
-//! A view keeps the whole table, but a table's size is bounded, and so is what
-//! a forgotten view holds.
-//!
-//! The charge estimates used bytes, not resident memory. Chunk padding and
-//! the bounded free reserve are reported by the engine's pool counters.
-//! Records larger than a chunk have exact allocations outside the pool.
+//! Admission reserves payload plus ENTRY_OVERHEAD per operation. The ledger
+//! counts the arena and allocated index pages, including versions. Spare
+//! chunk capacity belongs to the pool.
 
 use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::block::{MAX_KEY_LEN, MAX_VALUE_LEN, Value};
+use crate::block::Value;
 use crate::chunk::ChunkPool;
 
-mod arena;
+pub(crate) mod shared;
 mod slots;
-mod tree;
 #[cfg(feature = "diagnostics")]
 mod work;
-use tree::{NodeCounts, Position, Rows, Tree};
+use shared::{Clock, Path, Table};
 #[cfg(feature = "diagnostics")]
 pub use work::{TreeWork, take_tree_work};
 pub(crate) mod credit;
 
 #[cfg(test)]
 mod fixtures;
+#[cfg(test)]
+use fixtures::TableError;
 #[cfg(test)]
 mod tests;
 
@@ -90,9 +51,8 @@ pub(crate) struct Version<'a> {
 
 /// Bytes charged per key beyond the key and its value.
 ///
-/// A half-full leaf and the record's head cost about 37 bytes per key. The
-/// remaining allowance covers branches, nodes allocated ahead and typical
-/// allocator rounding.
+/// Bounds a row header, its slot and a fork or history with room for
+/// directory entries. This is the admission price even on replacement.
 pub const ENTRY_OVERHEAD: usize = 80;
 
 /// Input per packed file of a flush, a fold or an ingestion.
@@ -117,31 +77,6 @@ impl<'a> Key<'a> {
         self.prefix.len() + self.key.len()
     }
 
-    /// First N bytes after a known common prefix, possibly crossing the
-    /// boundary between the keyspace and user key.
-    #[inline]
-    fn head<const N: usize>(self, skip: u32) -> [u8; N] {
-        let skip = skip as usize;
-        let mut bytes = [0; N];
-        if skip >= self.prefix.len() {
-            // A split can narrow a node's range after a reader chose it.
-            // The new prefix may exceed the probe. Give the reader a
-            // padded head until the version check sends it back to the root.
-            let suffix = self.key.get(skip - self.prefix.len()..).unwrap_or_default();
-            if let Some(head) = suffix.first_chunk() {
-                return *head;
-            }
-            bytes[..suffix.len()].copy_from_slice(suffix);
-        } else {
-            let prefix = &self.prefix[skip..];
-            let n = N.min(prefix.len());
-            bytes[..n].copy_from_slice(&prefix[..n]);
-            let m = (N - n).min(self.key.len());
-            bytes[n..n + m].copy_from_slice(&self.key[..m]);
-        }
-        bytes
-    }
-
     /// How a stored key compares with this one.
     fn order(&self, stored: &[u8]) -> Ordering {
         if let &[prefix] = self.prefix {
@@ -159,329 +94,93 @@ impl<'a> Key<'a> {
     }
 }
 
-/// The tree as its one owner holds it, to write or to flush. Its charge
-/// counts as memory only readers hold once the owner is gone.
-struct Owned(Arc<Tree>);
-
-impl Drop for Owned {
-    fn drop(&mut self) {
-        self.0.credit().retire();
-    }
-}
-
-/// What the writer of a tree knows about it.
-struct Table {
-    tree: Owned,
-    counts: NodeCounts,
-    /// Highest key written.
-    highest: Vec<u8>,
-    len: usize,
-    /// Key and value bytes of the latest update of each key.
-    payload: usize,
-    /// Arena bytes charged: every accepted key and value, and the links of
-    /// those that replaced another.
-    used: usize,
-    /// Charged bytes the ledger was told of.
-    granted: usize,
-    budget: usize,
-    last_seq: Option<u64>,
-}
-
-impl Table {
-    fn new(budget: usize, last_seq: Option<u64>, pool: &ChunkPool, slot: usize) -> Self {
-        let (tree, counts) = Tree::new(pool, slot);
-        Self {
-            tree: Owned(Arc::new(tree)),
-            counts,
-            highest: Vec::new(),
-            len: 0,
-            payload: 0,
-            used: 0,
-            granted: 0,
-            budget,
-            last_seq,
-        }
-    }
-
-    fn charged(&self) -> usize {
-        self.used + self.len * ENTRY_OVERHEAD
-    }
-
-    fn write(&mut self, key: Key<'_>, seq: u64, value: Value<'_>) -> Result<(), TableError> {
-        let bytes = match value {
-            Value::Bytes(bytes) => Some(bytes),
-            Value::Tombstone => None,
-        };
-        let value_len = bytes.map_or(0, <[u8]>::len);
-        // The prefix is the table user's, so the limit is on the caller's key.
-        if key.key.len() > MAX_KEY_LEN {
-            return Err(TableError::KeyTooLong { len: key.key.len() });
-        }
-        if value_len > MAX_VALUE_LEN {
-            return Err(TableError::ValueTooLong { len: value_len });
-        }
-        if let Some(last) = self.last_seq.filter(|&last| seq <= last) {
-            return Err(TableError::SequenceNotIncreasing { seq, last });
-        }
-        // Both lengths are within the limits above, so this cannot overflow.
-        let charge = key.len() + value_len + ENTRY_OVERHEAD;
-        if charge > self.budget {
-            return Err(TableError::RecordExceedsBudget {
-                charge,
-                budget: self.budget,
-            });
-        }
-        self.add(key, seq, bytes)?;
-        self.last_seq = Some(seq);
-        Ok(())
-    }
-
-    fn add(&mut self, key: Key<'_>, seq: u64, value: Option<&[u8]>) -> Result<(), TableError> {
-        // One comparison bypasses every search on an ascending write,
-        // including nodes with no upper bound to shorten their heads.
-        let last = self.len == 0 || {
-            #[cfg(feature = "diagnostics")]
-            work::compare(false);
-            key.order(&self.highest).is_lt()
-        };
-        let tree = &self.tree.0;
-        let place = tree.locate(key, last);
-        let payload = key.len() + value.map_or(0, <[u8]>::len);
-        let new = place.row.is_none();
-        let needed = payload
-            + if new {
-                ENTRY_OVERHEAD
-            } else {
-                arena::REPLACING
-            };
-        let available = self.budget.saturating_sub(self.charged());
-        if needed > available {
-            return Err(TableError::BudgetExceeded { needed, available });
-        }
-        let charged = self.charged() + needed;
-        if charged > self.granted {
-            self.granted = tree.credit().grow(charged);
-        }
-        if new {
-            self.len += 1;
-            self.used += payload;
-        } else {
-            self.used += needed;
-            let records = tree.arena().reading();
-            let old = records.record(place.row);
-            self.payload -= match old.value {
-                Value::Bytes(value) => old.key.len() + value.len(),
-                Value::Tombstone => old.key.len(),
-            };
-        }
-        self.payload += payload;
-        if last {
-            self.highest.clear();
-            self.highest.extend_from_slice(key.prefix);
-            self.highest.extend_from_slice(key.key);
-        }
-        tree.put(&place, key, seq, value, &mut self.counts);
-        Ok(())
-    }
-
-    fn memory(&self) -> MemoryUsage {
-        MemoryUsage {
-            payload: self.payload,
-            arena_bytes: self.used,
-            charged: self.charged(),
-            budget: self.budget,
-        }
-    }
-}
-
-impl fmt::Debug for Table {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Table")
-            .field("len", &self.len)
-            .field("memory", &self.memory())
-            .field("last_seq", &self.last_seq)
-            .finish_non_exhaustive()
-    }
-}
-
 /// How much memory a table accounts for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MemoryUsage {
-    /// Key and value bytes of the table's entries.
+    /// Key and value bytes of all updates, including replaced ones.
     pub payload: usize,
     /// Arena bytes used, including replaced keys and values, what links them,
     /// and deletes. Unused chunk capacity is reported in the engine pool
     /// counters.
     pub arena_bytes: usize,
-    /// Bytes charged against the budget.
+    /// Bytes of payload and allocated index pages.
     pub charged: usize,
     /// The table's budget.
     pub budget: usize,
 }
 
-/// Why an update was rejected. The table is unchanged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TableError {
-    /// The key exceeds [`MAX_KEY_LEN`].
-    KeyTooLong {
-        /// Length of the rejected key.
-        len: usize,
-    },
-    /// The value exceeds [`MAX_VALUE_LEN`].
-    ValueTooLong {
-        /// Length of the rejected value.
-        len: usize,
-    },
-    /// The sequence number is not above the last one accepted.
-    SequenceNotIncreasing {
-        /// The rejected sequence number.
-        seq: u64,
-        /// The sequence number it must exceed.
-        last: u64,
-    },
-    /// The record alone exceeds the budget, so no empty table of this budget
-    /// could admit it.
-    RecordExceedsBudget {
-        /// What the record would be charged in an empty table.
-        charge: usize,
-        /// The table's budget.
-        budget: usize,
-    },
-    /// The update does not fit. A new table may admit it: this one never
-    /// reclaims what was replaced.
-    BudgetExceeded {
-        /// Appended bytes and overhead the update needs.
-        needed: usize,
-        /// Bytes remaining in the budget.
-        available: usize,
-    },
+pub(crate) struct Memtable {
+    tree: Arc<Table>,
+    budget: usize,
+    #[cfg(test)]
+    after: Option<u64>,
 }
-
-impl fmt::Display for TableError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::KeyTooLong { len } => {
-                write!(f, "key of {len} bytes exceeds limit of {MAX_KEY_LEN}")
-            }
-            Self::ValueTooLong { len } => {
-                write!(f, "value of {len} bytes exceeds limit of {MAX_VALUE_LEN}")
-            }
-            Self::SequenceNotIncreasing { seq, last } => {
-                write!(f, "sequence number {seq} is not above {last}")
-            }
-            Self::RecordExceedsBudget { charge, budget } => {
-                write!(
-                    f,
-                    "record charged {charge} bytes exceeds budget of {budget}"
-                )
-            }
-            Self::BudgetExceeded { needed, available } => {
-                write!(
-                    f,
-                    "update needs {needed} bytes and {available} are available"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for TableError {}
-
-/// An ordered, bounded table of all updates since its creation.
-///
-/// See the [module documentation](self) for its version, sequence number and
-/// memory rules. Writes take `&mut self`: this type is single-writer.
-#[derive(Debug)]
-pub struct Memtable(Table);
 
 impl Memtable {
-    /// Creates an empty table limited to `budget` charged bytes.
-    ///
-    /// Updates must have sequence numbers above `after`. A table that follows
-    /// a frozen one should pass [`FrozenMemtable::last_seq`] here.
-    pub(crate) fn in_pool_slot(
-        budget: usize,
-        after: Option<u64>,
-        pool: &ChunkPool,
-        slot: usize,
-    ) -> Self {
-        Self(Table::new(budget, after, pool, slot))
+    pub(crate) fn active(budget: usize, pool: &ChunkPool, clock: &Arc<Clock>) -> Self {
+        Self {
+            tree: Arc::new(Table::create(pool, clock.clone())),
+            budget,
+            #[cfg(test)]
+            after: None,
+        }
     }
-
-    /// Sets `key` to `value`, or stores a tombstone for it, at sequence
-    /// number `seq`.
-    ///
-    /// Key and value limits are checked first, then the sequence number, then
-    /// the budget. A rejected update changes nothing. The limit on key length
-    /// applies to `key.key` alone.
-    pub(crate) fn write(
-        &mut self,
-        key: Key<'_>,
-        seq: u64,
-        value: Value<'_>,
-    ) -> Result<(), TableError> {
-        self.0.write(key, seq, value)
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tree.count() == 0
     }
-
-    /// Returns whether the table holds no keys.
-    pub fn is_empty(&self) -> bool {
-        self.0.len == 0
+    pub(crate) fn used(&self) -> usize {
+        self.tree.used()
     }
-
-    /// Returns the sequence number every update must exceed, if any.
-    pub fn last_seq(&self) -> Option<u64> {
-        self.0.last_seq
+    pub(crate) fn memory(&self) -> MemoryUsage {
+        self.tree.memory(self.budget)
     }
-
-    /// Returns the table's memory accounting.
-    pub fn memory(&self) -> MemoryUsage {
-        self.0.memory()
+    pub(crate) fn return_unused_credit(&self) {
+        self.tree.settle()
     }
-
-    /// The table as it is now, whatever is written to it later.
+    pub(crate) fn last_seq(&self) -> Option<u64> {
+        #[cfg(test)]
+        if self.is_empty() {
+            return self.after;
+        }
+        (!self.is_empty()).then(|| self.tree.clock.current())
+    }
     pub(crate) fn view(&self) -> TableView {
         TableView {
-            bound: self.0.last_seq.unwrap_or(0),
-            ..self.latest()
+            tree: self.tree.clone(),
+            bound: self.tree.clock.current(),
         }
     }
-
-    /// The table with every update, also those still to come.
-    pub(crate) fn latest(&self) -> TableView {
-        TableView {
-            tree: Arc::clone(&self.0.tree.0),
-            bound: u64::MAX,
+    pub(crate) fn write_group<'a, P: AsRef<[u8]>>(
+        &self,
+        charge: usize,
+        limit: usize,
+        ops: impl ExactSizeIterator<Item = (P, &'a [u8], Option<&'a [u8]>)>,
+    ) -> Option<u64> {
+        let first = self.tree.reserve(ops.len(), charge, limit)?;
+        Some(self.tree.install(first, ops, &mut shared::Work::default()))
+    }
+    pub(crate) fn freeze(&self) -> FrozenMemtable {
+        self.tree.arena.seal();
+        self.tree.settle();
+        FrozenMemtable {
+            tree: self.tree.clone(),
+            last: self.last_seq(),
+            memory: self.memory(),
         }
-    }
-
-    /// Return unused credit and make the next insertion buy its own.
-    pub(crate) fn return_unused_credit(&mut self) {
-        self.0.granted = self.0.charged();
-        self.0.tree.0.credit().settle(self.0.granted);
-    }
-
-    /// Ends the table's mutable life, without copying.
-    pub fn freeze(mut self) -> FrozenMemtable {
-        self.0.tree.0.arena().seal();
-        self.return_unused_credit();
-        FrozenMemtable { table: self.0 }
     }
 }
-
-#[inline]
-fn get<R>(tree: &Tree, bound: u64, key: Key<'_>, read: impl FnOnce(Version<'_>) -> R) -> Option<R> {
-    let records = tree.arena().reading();
-    let row = records.version(tree.find(key, &records)?, bound)?;
-    let Record { seq, value, .. } = records.record(row);
-    Some(read(Version { seq, value }))
+impl fmt::Debug for Memtable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.memory().fmt(f)
+    }
 }
 
 /// A table as of one sequence number: later updates are not in it. Shares
 /// the table, which may still be written.
 #[derive(Clone)]
 pub(crate) struct TableView {
-    tree: Arc<Tree>,
+    tree: Arc<Table>,
     bound: u64,
 }
 
@@ -491,7 +190,11 @@ impl TableView {
     /// locked meanwhile, so `read` must not wait for anything.
     #[inline]
     pub(crate) fn read<R>(&self, key: Key<'_>, read: impl FnOnce(Version<'_>) -> R) -> Option<R> {
-        get(&self.tree, self.bound, key, read)
+        let row = self.tree.view(self.bound).find(key)?;
+        Some(read(Version {
+            seq: row.seq,
+            value: row.data.value().map_or(Value::Tombstone, Value::Bytes),
+        }))
     }
 
     /// Limits the view to the updates up to sequence number `bound`.
@@ -503,20 +206,71 @@ impl TableView {
     /// Puts `cursor` before the first key at or above `start`.
     #[inline]
     pub(crate) fn seek(&self, start: Key<'_>, cursor: &mut Cursor) {
-        cursor.0.seek(&self.tree, start);
+        cursor.path.seek(self.tree.view(self.bound), start);
+        cursor.at = false;
     }
 
     /// Moves `cursor` to its next update and returns whether there was one.
     #[inline]
+    #[cfg(test)]
     pub(crate) fn advance(&self, cursor: &mut Cursor) -> bool {
-        cursor.0.advance(&self.tree, self.bound)
+        self.advance_cached(cursor, &mut None)
+    }
+
+    /// Keep the record already decoded during the step when its page
+    /// can lend it for the whole scan. An open page lends only to the
+    /// cursor's copy, so no guard survives a call to the reader.
+    #[inline]
+    pub(crate) fn advance_cached<'a>(
+        &'a self,
+        cursor: &mut Cursor,
+        sealed: &mut Option<Record<'a>>,
+    ) -> bool {
+        let Some(row) = cursor.path.next(self.tree.view(self.bound)) else {
+            cursor.at = false;
+            return false;
+        };
+        cursor.at = true;
+        cursor.seq = row.seq;
+        cursor.address = row.data.address();
+        *sealed = row.data.sealed(row.seq);
+        cursor.copied = sealed.is_none();
+        if cursor.copied {
+            cursor.bytes.clear();
+            cursor.bytes.extend_from_slice(row.data.key());
+            cursor.key_len = cursor.bytes.len();
+            cursor.deleted = row.data.value().is_none();
+            if let Some(value) = row.data.value() {
+                cursor.bytes.extend_from_slice(value)
+            }
+        }
+        true
     }
 
     /// The update `cursor` is at: none before the first
     /// [`advance`](Self::advance) and after the last.
     #[inline]
     pub(crate) fn record<'a>(&'a self, cursor: &'a Cursor) -> Option<Record<'a>> {
-        cursor.0.record(&self.tree)
+        if !cursor.at {
+            return None;
+        }
+        if !cursor.copied {
+            return self
+                .tree
+                .arena
+                .read(shared::arena::Address(cursor.address))
+                .sealed(cursor.seq);
+        }
+        let (key, value) = cursor.bytes.split_at(cursor.key_len);
+        Some(Record {
+            key,
+            seq: cursor.seq,
+            value: if cursor.deleted {
+                Value::Tombstone
+            } else {
+                Value::Bytes(value)
+            },
+        })
     }
 
     /// Calls `visit` with each update at or above `start`, in ascending key
@@ -528,8 +282,9 @@ impl TableView {
     ) -> Option<R> {
         let mut cursor = Cursor::default();
         self.seek(start, &mut cursor);
-        while self.advance(&mut cursor) {
-            if let Some(found) = visit(self.record(&cursor)?) {
+        let mut sealed = None;
+        while self.advance_cached(&mut cursor, &mut sealed) {
+            if let Some(found) = visit(sealed.or_else(|| self.record(&cursor))?) {
                 return Some(found);
             }
         }
@@ -549,142 +304,103 @@ impl fmt::Debug for TableView {
 /// The view lends one update at a time from it, because the table may still
 /// be filling the memory behind it.
 #[derive(Default)]
-pub(crate) struct Cursor(Position);
+pub(crate) struct Cursor {
+    path: Path,
+    at: bool,
+    copied: bool,
+    address: u64,
+    seq: u64,
+    key_len: usize,
+    deleted: bool,
+    bytes: Vec<u8>,
+}
 
 impl Cursor {
-    /// Heap bytes this keeps for its next use.
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.0.retained_bytes()
+        self.path.retained_bytes() + self.bytes.capacity()
     }
 }
 
-/// A memtable that cannot change. Its pages are all sealed, so its records
-/// are borrowed from it.
-#[derive(Debug)]
-pub struct FrozenMemtable {
-    table: Table,
+pub(crate) struct FrozenMemtable {
+    tree: Arc<Table>,
+    last: Option<u64>,
+    memory: MemoryUsage,
 }
-
+impl fmt::Debug for FrozenMemtable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.memory.fmt(f)
+    }
+}
+impl Drop for FrozenMemtable {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
 impl FrozenMemtable {
-    /// A frozen table of `records`, whose stored keys must ascend strictly,
-    /// in any sequence order. Every node off the right edge is full, and its
-    /// last sequence number is the highest of theirs. Charged like a table
-    /// that admitted them by writes.
     pub(crate) fn from_sorted<'a>(
         records: impl IntoIterator<Item = Record<'a>>,
         pool: &ChunkPool,
-        slot: usize,
     ) -> Self {
-        let mut table = Table::new(usize::MAX, None, pool, slot);
-        for record in records {
-            let value = match record.value {
-                Value::Bytes(bytes) => Some(bytes),
+        let clock = Arc::new(Clock::default());
+        let table = Memtable::active(usize::MAX, pool, &clock);
+        for r in records {
+            let val = match r.value {
+                Value::Bytes(v) => Some(v),
                 Value::Tombstone => None,
             };
-            let key = Key::plain(record.key);
-            assert!(
-                table.len == 0 || key.order(&table.highest).is_lt(),
-                "keys ascend strictly"
-            );
-            table
-                .add(key, record.seq, value)
-                .expect("the budget is unlimited");
-            table.last_seq = table.last_seq.max(Some(record.seq));
+            let charge = r.key.len() + val.map_or(0, <[u8]>::len) + ENTRY_OVERHEAD;
+            let id = table
+                .tree
+                .reserve(1, charge, usize::MAX)
+                .expect("validated table fits");
+            table.tree.restore(id, Key::plain(r.key), val, r.seq);
+            clock.restore(clock.current().max(r.seq));
         }
-        table.budget = table.charged();
-        Memtable(table).freeze()
+        table.freeze()
     }
-
-    /// Moves this table's charge when it leaves the visible cohorts.
     pub(crate) fn retire(&self) {
-        self.table.tree.0.credit().retire();
+        self.tree.credit.retire();
     }
-
-    /// The whole table, shared.
+    pub(crate) fn retained_credit(&self) -> credit::RetainedCredit {
+        self.tree.credit.retained()
+    }
     pub(crate) fn view(&self) -> TableView {
         TableView {
-            tree: Arc::clone(&self.table.tree.0),
+            tree: self.tree.clone(),
             bound: u64::MAX,
         }
     }
-
-    fn borrow(&self, row: arena::Row) -> Record<'_> {
-        (self.table.tree.0.arena().borrow(row)).expect("a frozen table's pages are sealed")
-    }
-
-    /// Each update at or above a prefixed key, in ascending key order.
     pub(crate) fn iter_from_in(&self, start: Key<'_>) -> Records<'_> {
-        Records {
-            table: self,
-            rows: self.table.tree.0.rows_from(start),
-        }
+        let view = self.tree.view(u64::MAX);
+        let mut path = Path::default();
+        path.seek(view, start);
+        Records { view, path }
     }
-
-    /// Greatest stored key strictly below the exclusive end of a prefix.
     pub(crate) fn before(&self, end: &[u8]) -> Option<&[u8]> {
-        let row = self.table.tree.0.before(Key::plain(end))?;
-        Some(self.borrow(row).key)
+        self.tree.before(end)
     }
-
-    /// Stored keys, ascending, that cut it into parts of about equal record
-    /// counts: the separators of the first branch level with `want` of them.
     pub(crate) fn split_keys(&self, want: usize) -> Vec<&[u8]> {
-        let rows = self.table.tree.0.separators(want).into_iter();
-        rows.map(|row| self.borrow(row).key).collect()
+        self.tree.split_keys(want)
     }
-
-    /// Returns the number of keys held, including tombstones.
-    pub fn len(&self) -> usize {
-        self.table.len
+    pub(crate) fn len(&self) -> usize {
+        self.tree.len()
     }
-
-    /// Returns the sequence number a successor's updates must exceed, if any.
-    pub fn last_seq(&self) -> Option<u64> {
-        self.table.last_seq
+    pub(crate) fn memory(&self) -> MemoryUsage {
+        self.memory
     }
-
-    /// Returns the table's memory accounting.
-    pub fn memory(&self) -> MemoryUsage {
-        self.table.memory()
-    }
-
-    /// Observes this table's charge after publication, until its last view drops.
-    pub(crate) fn retained_credit(&self) -> credit::RetainedCredit {
-        self.table.tree.0.credit().retained()
+    pub(crate) fn last_seq(&self) -> Option<u64> {
+        self.last
     }
 }
 
-/// Iterates a frozen table's latest updates in ascending key order. Holds a
-/// leaf at a time inline, so creating one allocates nothing.
-pub struct Records<'a> {
-    table: &'a FrozenMemtable,
-    rows: Rows,
+pub(crate) struct Records<'a> {
+    view: shared::View<'a>,
+    path: Path,
 }
-
 impl<'a> Iterator for Records<'a> {
     type Item = Record<'a>;
-
-    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let row = self.rows.next(&self.table.table.tree.0)?;
-        Some(self.table.borrow(row))
-    }
-}
-
-impl Records<'_> {
-    /// Touches the next key in the current leaf so its arena cache line is
-    /// already in flight before this iterator advances again.
-    #[inline]
-    pub(crate) fn touch_next_key(&self) -> u8 {
-        self.rows
-            .peek()
-            .and_then(|row| self.table.borrow(row).key.first().copied())
-            .unwrap_or(0)
-    }
-}
-
-impl fmt::Debug for Records<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Records").finish_non_exhaustive()
+        let row = self.path.next(self.view)?;
+        row.data.sealed(row.seq)
     }
 }

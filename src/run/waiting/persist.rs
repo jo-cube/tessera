@@ -4,18 +4,18 @@
 use super::*;
 use crate::chunk::Chunk;
 use crate::persist::{Decoder as Input, Encoder as Output};
-use crate::run::{PersistedFilters, filter::PrefixChanges};
+use crate::run::PersistedFilters;
 use std::sync::OnceLock;
 use values::{Backing, Pages};
 
 #[derive(Default)]
 pub(crate) struct Disk {
     id: OnceLock<u128>,
-    pub stamp: OnceLock<(u64, u32)>,
+    pub stamp: OnceLock<(u64, u64)>,
 }
 
 impl Disk {
-    fn restored(id: u128, len: usize, sum: u32) -> Self {
+    fn restored(id: u128, len: usize, sum: u64) -> Self {
         Self {
             id: id.into(),
             stamp: (len as u64, sum).into(),
@@ -44,7 +44,7 @@ impl Object {
             Self::Keys(k) => k.n,
         }
     }
-    /// A small header followed by the immutable payload.
+    /// The immutable payload and its directory. Page data comes first on disk.
     pub fn parts(&self) -> (Vec<u8>, &[u8]) {
         let mut out = Output::default();
         let k = match self {
@@ -144,24 +144,25 @@ impl Files {
         dictionaries: &HashMap<u64, Arc<SharedDictionary>>,
         id: u128,
         records: usize,
-        sum: u32,
-        bytes: Vec<u8>,
+        sum: u64,
+        mut bytes: Vec<u8>,
     ) -> Option<()> {
         let disk = Disk::restored(id, bytes.len(), sum);
-        let mut input = Input(&bytes);
         if records == 0 {
-            let pooled = match input.word()? {
+            let (data, flag) = bytes.split_last_chunk()?;
+            let pooled = match u64::from_le_bytes(*flag) {
                 0 => false,
                 1 => true,
                 _ => return None,
             };
-            let len = input.0.len();
+            let len = data.len();
+            bytes.truncate(len);
             self.data.insert(
                 id,
                 Arc::new(Backing {
                     disk,
                     pooled,
-                    data: Chunk::exact(input.0),
+                    data: Chunk::exact(bytes),
                     charge: pool
                         .ledger()
                         .charge(Account::Runs, len + size_of::<Backing>()),
@@ -172,6 +173,7 @@ impl Files {
         if records > bytes.len() / 4 {
             return None;
         }
+        let mut input = Input(&bytes);
         let weight = input.word()?;
         let last = input.key()?.into_boxed_slice();
         let heads: Box<[u8]> = input.bytes()?.into();
@@ -204,7 +206,7 @@ impl Files {
             keys: input.bytes()?,
             prefix: input.bytes()?,
         };
-        let (filter, prefix, _) = filters.decode(0).ok()?;
+        let (filter, prefix) = filters.decode(0).ok()?;
         let mut sources = Vec::new();
         let count = input.count()?;
         if count > 1 << 16 {
@@ -300,156 +302,155 @@ impl Files {
     }
 }
 
-pub(crate) enum ValidationError {
-    Data,
-    Memory,
-}
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
 
-/// Bytes retained from an original page directory, up to the last
-/// referenced page. A pooled copy may cover only part of the directory.
-pub(crate) struct Extent<'a> {
-    id: usize,
-    skipped: usize,
-    bytes: &'a [u8],
-}
+    pub(crate) enum ValidationError {
+        Data,
+        Memory,
+    }
 
-/// Scans and gathers cache a page by its directory and page number.
-/// Within each directory, compare every overlap to the farthest end so far.
-pub(crate) fn consistent(extents: &mut [Extent<'_>]) -> bool {
-    extents.sort_unstable_by_key(|e| (e.id, e.skipped));
-    let Some(mut previous) = extents.first() else {
-        return true;
-    };
-    for next in &extents[1..] {
-        if previous.id == next.id {
-            let offset = next.skipped - previous.skipped;
-            if let Some(tail) = previous.bytes.get(offset..) {
-                let n = tail.len().min(next.bytes.len());
-                if tail[..n] != next.bytes[..n] {
-                    return false;
-                }
-                if n == next.bytes.len() {
-                    continue;
+    /// Bytes retained from an original page directory, up to the last
+    /// referenced page. A pooled copy may cover only part of the directory.
+    pub(crate) struct Extent<'a> {
+        id: usize,
+        skipped: usize,
+        bytes: &'a [u8],
+    }
+
+    /// Scans and gathers cache a page by its directory and page number.
+    /// Within each directory, compare every overlap to the farthest end so far.
+    pub(crate) fn consistent(extents: &mut [Extent<'_>]) -> bool {
+        extents.sort_unstable_by_key(|e| (e.id, e.skipped));
+        let Some(mut previous) = extents.first() else {
+            return true;
+        };
+        for next in &extents[1..] {
+            if previous.id == next.id {
+                let offset = next.skipped - previous.skipped;
+                if let Some(tail) = previous.bytes.get(offset..) {
+                    let n = tail.len().min(next.bytes.len());
+                    if tail[..n] != next.bytes[..n] {
+                        return false;
+                    }
+                    if n == next.bytes.len() {
+                        continue;
+                    }
                 }
             }
+            previous = next;
         }
-        previous = next;
+        true
     }
-    true
-}
 
-impl Files {
-    /// Worker results and the combined list briefly coexist.
-    pub(crate) fn validation_space(&self) -> (usize, usize) {
-        let sources = self.keys.values().map(|k| k.sources.len()).sum::<usize>();
-        let per_source = 2 * size_of::<Extent<'_>>() + size_of::<Option<Meta>>();
-        (sources, sources * per_source)
+    impl Files {
+        /// Worker results and the combined list briefly coexist.
+        pub(crate) fn validation_space(&self) -> (usize, usize) {
+            let sources = self.keys.values().map(|k| k.sources.len()).sum::<usize>();
+            let per_source = 2 * size_of::<Extent<'_>>() + size_of::<Option<Meta>>();
+            (sources, sources * per_source)
+        }
     }
-}
 
-pub(crate) fn validate(
-    stream: &Stream,
-    available: Option<usize>,
-) -> Result<Vec<Extent<'_>>, ValidationError> {
-    use ValidationError::{Data, Memory};
-    let rule = stream
-        .prefix
-        .as_ref()
-        .and_then(|p| crate::PrefixFilter::from_tag(p.tag()));
-    let mut pos = Position::seek(stream, b"").map_err(|_| Data)?.ok_or(Data)?;
-    let mut values = if available.is_some() {
-        Values::default()
-    } else {
-        Values::scan()
-    };
-    let mut last = vec![None::<Meta>; stream.sources.len()];
-    let mut previous = Vec::new();
-    let mut weight = 0;
-    let mut changes = rule.and_then(PrefixChanges::new);
-    for row in 0..stream.n {
-        let key = pos.head().0;
-        if row.is_multiple_of(keys::INTERVAL) && stream.fence(row / keys::INTERVAL) != (key, weight)
-        {
-            return Err(Data);
-        }
-        if row > 0 && previous.as_slice() >= key
-            || stream.filter_matches(&mut None, key) == Some(false)
-        {
-            return Err(Data);
-        }
-        if let (Some(changes), Some(filter)) = (&mut changes, &stream.prefix) {
-            let mut missing = false;
-            changes.for_each_new(key, |entry| {
-                if filter.levels() == 0 || filter.levels() & (1 << entry.level()) != 0 {
-                    missing |= !filter.filter().may_contain(entry.hash());
-                }
-            });
-            if missing {
+    pub(crate) fn validate(
+        stream: &Stream,
+        available: Option<usize>,
+    ) -> Result<Vec<Extent<'_>>, ValidationError> {
+        use ValidationError::{Data, Memory};
+        let mut pos = Position::seek(stream, b"").map_err(|_| Data)?.ok_or(Data)?;
+        let mut values = if available.is_some() {
+            Values::default()
+        } else {
+            Values::scan()
+        };
+        let mut last = vec![None::<Meta>; stream.sources.len()];
+        let mut previous = Vec::new();
+        let mut weight = 0;
+        let mut prefixes = stream.prefix.as_ref().map(|filter| filter.check_prefixes());
+        for row in 0..stream.n {
+            let key = pos.head().0;
+            if row.is_multiple_of(keys::INTERVAL)
+                && stream.fence(row / keys::INTERVAL) != (key, weight)
+            {
                 return Err(Data);
             }
-        }
-        previous.clear();
-        previous.extend_from_slice(key);
-        weight += pos.weight();
-        let m = pos.1.meta;
-        if m.has_page() {
-            let prior = last[m.source()].replace(m);
-            if prior.is_some_and(|p| p.addr >= m.addr) {
+            if row > 0 && previous.as_slice() >= key
+                || stream.filter_matches(&mut None, key) == Some(false)
+                || prefixes.as_mut().is_some_and(|check| !check(key))
+            {
                 return Err(Data);
             }
-            if prior.is_none_or(|p| p.page() != m.page()) {
-                // A cached page can hide a second, invalid address. Check
-                // the physical frame before using the cache or allocating.
-                let source = &stream.sources[m.source()];
-                let (start, bytes) = source.encoded(m.page()).map_err(|_| Data)?;
-                let (header, stored) = bytes.split_first_chunk().ok_or(Data)?;
-                let frame =
-                    crate::run::frame::Frame::parse(start, header, stored).map_err(|_| Data)?;
-                let len = frame.decoded_len;
-                if frame.layout.keys.is_some()
-                    || len < m.bytes()
-                    || len > values::TARGET && (m.slot() != 0 || m.bytes() != len)
-                {
+            previous.clear();
+            previous.extend_from_slice(key);
+            weight += pos.weight();
+            let m = pos.1.meta;
+            if m.has_page() {
+                let prior = last[m.source()].replace(m);
+                if prior.is_some_and(|p| p.addr >= m.addr) {
                     return Err(Data);
                 }
-                if let Some(available) = available {
-                    if len + 3 * key.len() > available {
-                        return Err(Memory);
+                if prior.is_none_or(|p| p.page() != m.page()) {
+                    // A cached page can hide a second, invalid address. Check
+                    // the physical frame before using the cache or allocating.
+                    let source = &stream.sources[m.source()];
+                    let (start, bytes) = source.encoded(m.page()).map_err(|_| Data)?;
+                    let (header, stored) = bytes.split_first_chunk().ok_or(Data)?;
+                    let frame =
+                        crate::run::frame::Frame::parse(start, header, stored).map_err(|_| Data)?;
+                    let len = frame.decoded_len;
+                    if frame.layout.keys.is_some()
+                        || len
+                            > crate::block::MAX_VALUE_LEN + usize::from(m.words(stream).is_some())
+                        || m.words(stream).is_none()
+                            && (len < m.bytes()
+                                || len > values::MAX_PAGE && (m.slot() != 0 || m.bytes() != len))
+                    {
+                        return Err(Data);
                     }
-                    values.0.reserve_page(len);
+                    if let Some(available) = available {
+                        if len + 3 * key.len() > available {
+                            return Err(Memory);
+                        }
+                        values.0.reserve_page(len);
+                    }
                 }
             }
+            let v = values
+                .0
+                .value(std::slice::from_ref(stream), 0, m)
+                .map_err(|_| Data)?;
+            if let Value::Bytes(bytes) = v
+                && let Some(d) = m.words(stream)
+                && d.words.as_ref().unwrap().validate(key, bytes) != Some(m.bytes())
+            {
+                return Err(Data);
+            }
+            if pos.advance().map_err(|_| Data)? != (row + 1 < stream.n) {
+                return Err(Data);
+            }
         }
-        values.load(&pos).map_err(|_| Data)?;
-        if pos.advance().map_err(|_| Data)? != (row + 1 < stream.n) {
+        if weight != stream.weight || previous.as_slice() != stream.last.as_ref() {
             return Err(Data);
         }
+        let mut extents = Vec::with_capacity(stream.sources.len());
+        for (source, last) in stream.sources.iter().zip(last) {
+            let end = source.pages.ends[last.ok_or(Data)?.page()] as usize;
+            let bytes = source
+                .backing
+                .data
+                .bytes()
+                .get(source.start..)
+                .and_then(|b| b.get(..end.checked_sub(source.skipped)?))
+                .ok_or(Data)?;
+            extents.push(Extent {
+                id: source.id(),
+                skipped: source.skipped,
+                bytes,
+            });
+        }
+        Ok(extents)
     }
-    if weight != stream.weight || previous.as_slice() != stream.last.as_ref() {
-        return Err(Data);
-    }
-    let mut extents = Vec::with_capacity(stream.sources.len());
-    for (source, last) in stream.sources.iter().zip(last) {
-        let end = source.pages.ends[last.ok_or(Data)?.page()] as usize;
-        let bytes = source
-            .backing
-            .data
-            .bytes()
-            .get(source.start..)
-            .and_then(|b| b.get(..end.checked_sub(source.skipped)?))
-            .ok_or(Data)?;
-        extents.push(Extent {
-            id: source.id(),
-            skipped: source.skipped,
-            bytes,
-        });
-    }
-    Ok(extents)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     fn page(pool: &ChunkPool, value: &[u8]) -> Source {
         copy(pool, value, 1)
@@ -467,8 +468,9 @@ mod tests {
     fn restore(pool: &ChunkPool, stream: Stream, padding: usize) -> Option<Stream> {
         let mut files = Files::default();
         for source in &stream.sources {
-            let mut data = vec![0; 8 + padding];
+            let mut data = vec![0; padding];
             data.extend_from_slice(source.backing.data.bytes());
+            data.extend_from_slice(&0u64.to_le_bytes());
             files.restore(pool, &HashMap::new(), source.backing.disk.id(), 0, 0, data)?;
         }
         let object = Object::Keys(stream);
@@ -579,11 +581,11 @@ mod tests {
     #[test]
     fn a_large_value_must_match_its_page_before_reserving_space() {
         let pool = ChunkPool::new(0);
-        let large = values::TARGET + 1024;
+        let large = values::MAX_PAGE + 1024;
         for (claimed, actual) in [(large, 5), (5, large), (large, large)] {
             let source = page(&pool, &vec![9; actual]);
             let stream = stream(&pool, source, claimed, &[b"a"]);
-            let result = validate(&stream, Some(values::TARGET + 128));
+            let result = validate(&stream, Some(values::MAX_PAGE + 128));
             if claimed == actual {
                 assert!(matches!(result, Err(ValidationError::Memory)));
             } else {

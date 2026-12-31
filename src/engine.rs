@@ -1,11 +1,10 @@
-//! Partitioned writes, consistent reader pins and catalog publication.
+//! Shared writes, consistent reader pins and catalog publication.
 //! Workers share the planner and build intervals outside engine locks.
 
 mod batch;
 mod catalog;
 mod checkpoint;
 mod cohorts;
-mod commits;
 mod compaction;
 #[cfg(feature = "diagnostics")]
 #[doc(hidden)]
@@ -18,8 +17,7 @@ mod ingest;
 mod keyspaces;
 mod multi;
 mod options;
-mod write_queue;
-use batch::{each, wide};
+
 mod pages;
 mod pins;
 mod planner;
@@ -41,13 +39,13 @@ mod flush_ticket_tests;
 #[cfg(test)]
 mod hooks;
 #[cfg(test)]
-mod partition_tests;
-#[cfg(test)]
 mod pins_tests;
 #[cfg(test)]
 mod record_cache_tests;
 #[cfg(test)]
 mod retirement_tests;
+#[cfg(test)]
+mod table_tests;
 
 #[cfg(test)]
 mod stress_tests;
@@ -77,7 +75,9 @@ use crate::run::{CorruptRun, Run};
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
 };
@@ -93,7 +93,7 @@ use crate::run::{
 #[cfg(test)]
 pub(crate) use keyspaces::segments_slice;
 use keyspaces::{KeyPrefix, KeyspaceState, MAX_PREFIX_LEN};
-pub use keyspaces::{KeyspaceOptions, PartitionKey, PrefixFilter};
+pub use keyspaces::{KeyspaceOptions, PrefixFilter};
 
 // Internal scheduling defaults. None is an admission/refusal limit.
 const TARGET_RUN_LEN: usize = crate::memtable::TARGET_RUN_LEN; // 64 MiB logical input per run.
@@ -104,19 +104,19 @@ const COMPACTION_WORKSPACE_BYTES: usize = 64 << 20; // Parallel builder allowanc
 /// memtable while folding the resulting stripe can rewrite older data, so
 /// a trickle of small writes never causes a rewrite every quiet period.
 const QUIET_TAIL_DIVISOR: usize = 8;
-/// Coarse step for rolling per-partition active memtable charges into the
-/// shared rotation trigger, avoiding a shared atomic update per record.
-const ACTIVE_CHARGE_STEP: usize = 64 << 10;
-
+use crate::memtable::shared::{
+    Clock,
+    arena::{STRIPE, STRIPES},
+};
 const LOCK_CHECKPOINTING: u16 = 1;
-const LOCK_PARTITION_BASE: u16 = 4;
+const LOCK_WRITER_BASE: u16 = 4;
 const LOCK_SHARED: u16 = u16::MAX;
 
-fn lock_partition_level(slot: usize) -> u16 {
-    LOCK_PARTITION_BASE + u16::try_from(slot).expect("partition index fits in u16")
+fn writer_level(slot: usize) -> u16 {
+    LOCK_WRITER_BASE + u16::try_from(slot).expect("writer stripe fits in u16")
 }
 
-/// Enforces `checkpointing → part[0] → … → part[K-1] → shared`
+/// Enforces `checkpointing → writer stripes in order → shared`
 /// in test and debug builds; zero-sized in release builds.
 #[cfg(any(test, debug_assertions))]
 mod lock_order {
@@ -180,39 +180,19 @@ impl<G: std::ops::DerefMut> std::ops::DerefMut for LockGuard<G> {
     }
 }
 
-// Only a wide group can temporarily move the state to a helper. The
-// coordinator retains the exclusive guard until the state is back.
-struct LockedPart<G>(G);
-
-impl<G: std::ops::Deref<Target = Option<PartState>>> std::ops::Deref for LockedPart<G> {
-    type Target = PartState;
-    fn deref(&self) -> &PartState {
-        self.0.as_ref().expect("partition state installed")
-    }
-}
-
-impl<G: std::ops::DerefMut<Target = Option<PartState>>> std::ops::DerefMut for LockedPart<G> {
-    fn deref_mut(&mut self) -> &mut PartState {
-        self.0.as_mut().expect("partition state installed")
-    }
-}
-
-type PartReadGuard<'a> = LockGuard<LockedPart<RwLockReadGuard<'a, Option<PartState>>>>;
-type PartWriteGuard<'a> = LockGuard<LockedPart<RwLockWriteGuard<'a, Option<PartState>>>>;
+type WriterGuard<'a> = LockGuard<MutexGuard<'a, Writer>>;
 type SharedReadGuard<'a> = LockGuard<RwLockReadGuard<'a, SharedState>>;
 type SharedWriteGuard<'a> = LockGuard<RwLockWriteGuard<'a, SharedState>>;
 
-struct PartState {
-    last_seq: u64,
-    active: Memtable,
-    /// Bytes of `active` already folded into `writes.active_charged`.
-    reported_active: usize,
+/// All stripes point at the same table. Only the accounting of bytes
+/// accepted per keyspace is local to a stripe.
+struct Writer {
+    has_deletes: bool,
+    active: Arc<Memtable>,
     accepted: BTreeMap<u32, usize>,
-    /// Keys of bulk ingests that hold their writers in this partition back
-    /// until they publish; see [`Core::wait_for_ingest_gate_since`]. Nearly always
-    /// empty.
-    ingest_gates: Vec<Arc<ingest::BatchKeys>>,
 }
+#[repr(align(128))]
+struct Stripe(Mutex<Writer>);
 
 fn accepted_bytes(keyspace: u32, key: &[u8], value: Value<'_>) -> usize {
     let value_len = match value {
@@ -220,67 +200,6 @@ fn accepted_bytes(keyspace: u32, key: &[u8], value: Value<'_>) -> usize {
         Value::Tombstone => 0,
     };
     KeyPrefix::new(keyspace).as_bytes().len() + key.len() + value_len + ENTRY_OVERHEAD
-}
-
-impl PartState {
-    fn accept(&mut self, keyspace: u32, key: &[u8], value: Value<'_>) {
-        let bytes = accepted_bytes(keyspace, key, value);
-        *self.accepted.entry(keyspace).or_default() += bytes;
-    }
-
-    /// Whether an ingest's gate holds writes of `key` back. With no gate
-    /// closed, this is one length test.
-    fn gated(&self, keyspace: u32, key: &[u8]) -> bool {
-        self.ingest_gates
-            .iter()
-            .any(|keys| keys.contains(keyspace, key))
-    }
-
-    /// Whether an ingest's gate holds back any of `batch`'s writes in this
-    /// partition.
-    fn gated_batch(&self, batch: &WriteBatch) -> bool {
-        !self.ingest_gates.is_empty()
-            && batch
-                .records()
-                .any(|(keyspace, key, _)| self.gated(keyspace, key))
-    }
-}
-
-#[repr(align(128))]
-struct Partition {
-    state: RwLock<Option<PartState>>,
-    /// Gives writers priority: a writer holds it while waiting for `state`,
-    /// and a reader passes through it only while a writer is waiting.
-    gate: Mutex<()>,
-    waiting_writers: AtomicUsize,
-    write_queue: write_queue::WriteQueue,
-    /// What readers may see of the tables.
-    commits: commits::Log,
-}
-
-impl Partition {
-    fn new(last_seq: u64, active: Memtable) -> Self {
-        let commits = commits::Log::default();
-        commits.start_at(last_seq);
-        Self {
-            state: RwLock::new(Some(PartState {
-                last_seq,
-                active,
-                reported_active: 0,
-                accepted: BTreeMap::new(),
-                ingest_gates: Vec::new(),
-            })),
-            gate: Mutex::new(()),
-            waiting_writers: AtomicUsize::new(0),
-            write_queue: write_queue::WriteQueue::default(),
-            commits,
-        }
-    }
-
-    fn pass_gate(&self) -> MutexGuard<'_, ()> {
-        // The gate guards no data, so a panic elsewhere leaves nothing wrong.
-        self.gate.lock().unwrap_or_else(PoisonError::into_inner)
-    }
 }
 
 /// Aligned so that its lock word, written by every scan, snapshot and
@@ -295,6 +214,7 @@ struct SharedState {
     /// The ID the next keyspace created gets. IDs are never reused.
     next_keyspace: u32,
     live_ids: Arc<[u32]>,
+    directory: crate::ledger::Charge,
     /// Sources removed from the state, kept track of until no snapshot holds
     /// them. A bounded sweep advances whenever a source is retired.
     retired: BTreeMap<u64, RetainedCredit>,
@@ -373,20 +293,6 @@ pub(super) struct ReaderCache {
     reading: Mutex<()>,
 }
 
-/// The engine-wide counters every write changes. 128 bytes covers the
-/// 64-byte cache lines of most cores and the 128-byte lines (or adjacent-line
-/// prefetch) of others. Each write moves this line
-/// to its core; keeping it apart from [`Gates`] and the settings means that
-/// move does not also take lines that other cores only read.
-#[repr(align(128))]
-struct WriteCounters {
-    /// Global sequence counter; allocated under partition write locks.
-    last_seq: AtomicU64,
-    /// Coarse sum of active memtable charges across partitions, folded in
-    /// once a partition's charge moves by `active_charge_step`.
-    active_charged: AtomicUsize,
-}
-
 /// Invalidates cached reader pins after a change of tables or files.
 #[repr(align(128))]
 struct Gates {
@@ -397,30 +303,20 @@ struct Core {
     /// Cancels writer admission and waits before close drains open stripes.
     closing: AtomicBool,
     chunks: ChunkPool,
-    /// Per-partition memtable state, lock, writer-priority gate and write queue.
-    partitions: Box<[Partition]>,
-    wide: wide::Queue,
-    /// Written by every write.
-    writes: WriteCounters,
-    /// Counts the commits of an engine whose readers take no partition lock.
-    commits: commits::Counter,
-    /// The active table of each partition, for such readers. Replaced by a
-    /// freeze, after the frozen tables joined the cohorts and before the
-    /// directory version moves, which comes before any write to the new ones.
-    actives: Mutex<Arc<[TableView]>>,
+    writers: Box<[Stripe; STRIPES]>,
+    clock: Arc<Clock>,
+    active: Mutex<TableView>,
+    ingesting: AtomicBool,
+    overlaps: Mutex<Vec<Arc<ingest::BatchKeys>>>,
     /// Read by every operation, written once per memtable's worth of writes.
     gates: Gates,
     /// Its lock word is written by every scan, snapshot and publication.
     shared: RwLock<SharedState>,
-    /// Per-partition delta before updating `active_charged`.
-    active_charge_step: usize,
     /// Active readers' directory caches, cleared after runs are retired.
     reader_caches: Mutex<Vec<Weak<ReaderCache>>>,
     /// Idle buffers the engine can reclaim under memory pressure.
     reader_pool: Arc<read::Pool>,
     background_threads: usize,
-    /// Routes keys to partitions; see [`Options::partition_key`].
-    partition_key: PartitionKey,
     /// Held by a checkpoint, so that checkpoints run one at a time.
     checkpointing: Mutex<()>,
     memtable_budget: usize,
@@ -449,13 +345,10 @@ struct Core {
 
 impl Core {
     fn new(options: &Options) -> Self {
-        // Slots 0..K belong to partitions 0..K; slot K serves run builders and bulk ingest.
+        // The last slot serves run builders and bulk ingest.
         Self::with_pool(
             options,
-            ChunkPool::with_slots(
-                free_reserve(options.memory_limit),
-                options.partition_count() + 1,
-            ),
+            ChunkPool::with_slots(free_reserve(options.memory_limit), STRIPES + 1),
         )
     }
 
@@ -474,13 +367,16 @@ impl Core {
             TARGET_RUN_LEN,
             options.memtable_size / BULK_INGEST_DIVISOR,
         );
-        let partitions: Box<[Partition]> = (0..options.partition_count())
-            .map(|slot| {
-                let active =
-                    Memtable::in_pool_slot(options.memtable_size, Some(last_seq), &chunks, slot);
-                Partition::new(last_seq, active)
-            })
-            .collect();
+        let clock = Arc::new(Clock::default());
+        clock.restore(last_seq);
+        let table = Arc::new(Memtable::active(options.memtable_size, &chunks, &clock));
+        let writers = Box::new(std::array::from_fn(|_| {
+            Stripe(Mutex::new(Writer {
+                has_deletes: false,
+                active: table.clone(),
+                accepted: BTreeMap::new(),
+            }))
+        }));
         let ledger = Arc::clone(chunks.ledger());
         let flush_reserve = crate::run::builder_workspace(options.block_size);
         if options.memory_limit.is_none() {
@@ -492,30 +388,24 @@ impl Core {
                 free_reserve(None),
             );
         }
-        let mut active_charge_step =
-            ACTIVE_CHARGE_STEP.min((options.memtable_size / (partitions.len() * 16)).max(1));
-        let (waves, tables) =
-            waves::Pool::new(options, &chunks, partitions.len(), &mut active_charge_step);
-        let core = Self {
+        let (waves, tables) = waves::Pool::new(options, &chunks);
+        Self {
             chunks,
             closing: AtomicBool::new(false),
-            partitions,
-            wide: wide::Queue::default(),
-            writes: WriteCounters {
-                last_seq: AtomicU64::new(last_seq),
-                active_charged: AtomicUsize::new(0),
-            },
-            commits: commits::Counter::default(),
-            actives: Mutex::new(Arc::new([])),
+            writers,
+            clock,
+            active: Mutex::new(table.view()),
+            ingesting: AtomicBool::new(false),
+            overlaps: Mutex::default(),
             gates: Gates {
                 dir_version: AtomicU64::new(0),
             },
-            active_charge_step,
             shared: RwLock::new(SharedState {
                 keyspaces: BTreeMap::new(),
                 names: BTreeMap::new(),
                 next_keyspace: 0,
                 live_ids: Arc::new([]),
+                directory: ledger.charge(crate::ledger::Account::Directory, 0),
                 retired: BTreeMap::new(),
                 retirement_next: 0,
                 retirement_cursor: 0,
@@ -526,7 +416,6 @@ impl Core {
             reader_caches: Mutex::new(Vec::new()),
             reader_pool: Arc::new(read::Pool::new(&ledger)),
             background_threads: options.background_threads,
-            partition_key: options.partition_key,
             checkpointing: Mutex::new(()),
             memtable_budget: options.memtable_size,
             ingest_gate: ingest::GateSignal::new(),
@@ -549,93 +438,18 @@ impl Core {
             resources: stats::Progress::default(),
             #[cfg(test)]
             hooks: Default::default(),
-        };
-        core.show_actives(&core.write_all_partitions());
-        core
-    }
-
-    fn partition_at(&self, slot: usize) -> &Partition {
-        &self.partitions[slot]
-    }
-
-    /// The partition `key` routes to.
-    fn partition_of(&self, key: &[u8]) -> usize {
-        self.partition_key.partition_of(key, self.partitions.len())
-    }
-
-    /// The one partition a scan of `prefix` reads, or `None` for all.
-    fn scan_partition(&self, prefix: Option<&[u8]>) -> Option<usize> {
-        self.partition_key
-            .scan_partition(prefix, self.partitions.len())
-    }
-
-    fn add_unreported(base: usize, part: &PartState) -> usize {
-        let active = part.active.memory().charged;
-        if active >= part.reported_active {
-            base.saturating_add(active - part.reported_active)
-        } else {
-            base.saturating_sub(part.reported_active - active)
         }
     }
 
-    fn est_active_charged(&self, part: &PartState) -> usize {
-        if self.partitions.len() == 1 {
-            return part.active.memory().charged;
-        }
-        Self::add_unreported(self.writes.active_charged.load(Ordering::Relaxed), part)
+    fn current_seq(&self) -> u64 {
+        self.clock.current()
     }
 
-    fn est_active_charged_multi(&self, guards: &[PartWriteGuard<'_>]) -> usize {
-        if self.partitions.len() == 1 {
-            return guards[0].active.memory().charged;
-        }
-        guards.iter().fold(
-            self.writes.active_charged.load(Ordering::Relaxed),
-            |est, g| Self::add_unreported(est, g),
-        )
+    fn writer(&self, i: usize) -> WriterGuard<'_> {
+        self.lock(writer_level(i), || self.writers[i].0.lock().expect(LOCK))
     }
-
-    /// Fold coarse deltas into `writes.active_charged` and return the
-    /// estimated global active total.
-    fn note_active_charged(&self, part: &mut PartState) -> usize {
-        let active = part.active.memory().charged;
-        if self.partitions.len() == 1 {
-            return active;
-        }
-        let step = self.active_charge_step;
-        if active >= part.reported_active.saturating_add(step) {
-            let delta = active - part.reported_active;
-            part.reported_active = active;
-            shared_writes::note(Scope::Global, 1);
-            return self
-                .writes
-                .active_charged
-                .fetch_add(delta, Ordering::AcqRel)
-                + delta;
-        }
-        if part.reported_active > active && (active == 0 || part.reported_active - active >= step) {
-            let delta = part.reported_active - active;
-            part.reported_active = active;
-            shared_writes::note(Scope::Global, 1);
-            return self
-                .writes
-                .active_charged
-                .fetch_sub(delta, Ordering::AcqRel)
-                .saturating_sub(delta);
-        }
-        self.est_active_charged(part)
-    }
-
-    fn sync_all_active_charged(&self, parts: &mut [PartWriteGuard<'_>]) -> usize {
-        let mut total = 0usize;
-        for part in parts.iter_mut() {
-            let active = part.active.memory().charged;
-            part.reported_active = active;
-            total = total.saturating_add(active);
-        }
-        shared_writes::note(Scope::Global, 1);
-        self.writes.active_charged.store(total, Ordering::Release);
-        total
+    fn lock_writers(&self) -> Vec<WriterGuard<'_>> {
+        (0..STRIPES).map(|i| self.writer(i)).collect()
     }
 
     fn is_closing(&self) -> bool {
@@ -652,10 +466,6 @@ impl Core {
 
     fn stop_writers(&self) {
         self.closing.store(true, Ordering::Release);
-        self.wide.stop();
-        for partition in &self.partitions {
-            partition.write_queue.close();
-        }
         self.ingest_gate.notify();
         self.cohorts.wake_writers();
         self.waves.wake_writers();
@@ -666,10 +476,10 @@ impl Core {
     }
 
     fn lock<G>(&self, level: u16, acquire: impl FnOnce() -> G) -> LockGuard<G> {
-        let per_partition = (LOCK_PARTITION_BASE..LOCK_SHARED).contains(&level);
+        let striped = (LOCK_WRITER_BASE..LOCK_SHARED).contains(&level);
         shared_writes::note(
-            if per_partition {
-                Scope::Partition
+            if striped {
+                Scope::Striped
             } else {
                 Scope::Global
             },
@@ -684,20 +494,6 @@ impl Core {
         }
     }
 
-    /// Applies one update to keyspace `keyspace` in partition `p` and returns
-    /// its sequence number.
-    fn update(
-        &self,
-        p: usize,
-        keyspace: u32,
-        live: &Arc<AtomicBool>,
-        key: &[u8],
-        value: Value<'_>,
-    ) -> Result<u64, UpdateError> {
-        self.validate_record(KeyPrefix::new(keyspace), key, value)?;
-        self.write_single(p, keyspace, live, key, value)
-    }
-
     fn rotation_budget(&self) -> usize {
         if let Some(limit) = self.memory_limit {
             self.memtable_budget.min(limit / 24)
@@ -706,7 +502,7 @@ impl Core {
         }
     }
 
-    /// Freezes every non-empty active table together as one cohort, respecting
+    /// Freezes the active table, respecting
     /// the frozen queue capacity.
     fn rotate_all(&self, seen: Option<u64>, need: usize, force: bool) {
         loop {
@@ -718,11 +514,11 @@ impl Core {
             if self.is_closing() || self.cohorts.failed() {
                 return;
             }
-            let mut parts = self.write_all_partitions();
+            let mut parts = self.lock_writers();
             if seen.is_some_and(|epoch| self.cohorts.current_epoch() != epoch) {
                 return;
             }
-            let total_active = self.sync_all_active_charged(&mut parts);
+            let total_active = parts[0].active.used();
             if total_active == 0 {
                 return;
             }
@@ -745,22 +541,20 @@ impl Core {
         }
     }
 
-    /// Freezes every non-empty active table together as one cohort if
+    /// Freezes the active table if
     /// `worth` holds for their charge. Otherwise return unused credit and
     /// leave the tables active. Returns whether the queue had room for a
     /// requested freeze, or `None` if none was needed. Never waits for room.
     fn freeze_if(&self, worth: impl FnOnce(usize) -> bool) -> Option<bool> {
-        let mut parts = self.write_all_partitions();
-        let active = self.sync_all_active_charged(&mut parts);
+        let mut parts = self.lock_writers();
+        let active = parts[0].active.used();
         if active == 0 {
             return None;
         }
-        if !worth(active) {
-            for part in &mut parts {
-                if !part.active.is_empty() {
-                    part.active.return_unused_credit();
-                }
-            }
+        // A small group of tombstones can release large values. Flush
+        // them under pressure even below the ordinary active floor.
+        if !worth(active) && !parts.iter().any(|writer| writer.has_deletes) {
+            parts[0].active.return_unused_credit();
             return None;
         }
         let room = self.cohorts.has_room();
@@ -788,47 +582,32 @@ impl Core {
         })
     }
 
-    /// Freeze all nonempty partitions together. Return the epoch that
-    /// writers can wait for, or none if all tables were empty.
-    fn freeze_cohort(&self, parts: &mut [PartWriteGuard<'_>], timing: bool) -> Option<u64> {
-        let mut tables: Vec<Option<Arc<FrozenMemtable>>> = Vec::with_capacity(parts.len());
-        let mut accepted: BTreeMap<u32, usize> = BTreeMap::new();
-        let mut any = false;
-        for (p, part) in parts.iter_mut().enumerate() {
-            if part.active.is_empty() {
-                tables.push(None);
-                continue;
-            }
-            let successor =
-                Memtable::in_pool_slot(self.memtable_budget, Some(part.last_seq), &self.chunks, p);
-            let table = std::mem::replace(&mut part.active, successor).freeze();
-            part.reported_active = 0;
-            for (keyspace, mass) in std::mem::take(&mut part.accepted) {
-                *accepted.entry(keyspace).or_default() += mass;
-            }
-            tables.push(Some(Arc::new(table)));
-            any = true;
-        }
-        if !any {
+    /// Writers are excluded. Seal the payload pages before exposing
+    /// the frozen table and publish its successor before admitting writes.
+    fn freeze_cohort(&self, parts: &mut [WriterGuard<'_>], timing: bool) -> Option<u64> {
+        if parts[0].active.is_empty() {
             return None;
         }
-        let frozen = self
-            .cohorts
-            .freeze(tables.into_boxed_slice(), accepted, timing);
-        shared_writes::note(Scope::Global, 1);
-        self.writes.active_charged.store(0, Ordering::Release);
-        let pool = &self.waves;
-        self.show_actives(parts);
-        pool.enqueue(self, self.cohorts.visible().last().unwrap().clone());
-        Some(frozen)
-    }
-
-    /// Hands the active tables to readers that take no partition lock. The
-    /// caller holds every partition.
-    fn show_actives(&self, parts: &[PartWriteGuard<'_>]) {
-        let actives = parts.iter().map(|part| part.active.latest()).collect();
-        *self.actives.lock().unwrap_or_else(PoisonError::into_inner) = actives;
+        let next = Arc::new(Memtable::active(
+            self.memtable_budget,
+            &self.chunks,
+            &self.clock,
+        ));
+        let table = parts[0].active.freeze();
+        let mut accepted = BTreeMap::new();
+        for part in parts {
+            part.active = next.clone();
+            part.has_deletes = false;
+            for (id, bytes) in std::mem::take(&mut part.accepted) {
+                *accepted.entry(id).or_default() += bytes;
+            }
+        }
+        let epoch = self.cohorts.freeze(table, accepted, timing);
+        *self.active.lock().expect(LOCK) = next.view();
         self.gates.dir_version.fetch_add(1, Ordering::Release);
+        self.waves
+            .enqueue(self, self.cohorts.visible().last().unwrap().clone());
+        Some(epoch)
     }
 
     #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
@@ -838,8 +617,8 @@ impl Core {
             if let Some(error) = self.waves.failure() {
                 return Err(error);
             }
-            let mut parts = self.write_all_partitions();
-            let has_active = parts.iter().any(|p| !p.active.is_empty());
+            let mut parts = self.lock_writers();
+            let has_active = !parts[0].active.is_empty();
             if has_active && !self.cohorts.has_room() {
                 drop(parts);
                 // Recheck at the top. A writer can restart a failed job
@@ -868,19 +647,8 @@ impl Core {
         self.memtable_budget.div_ceil(QUIET_TAIL_DIVISOR)
     }
 
-    /// Approximate active memtable charge across all partitions, plus its
-    /// maximum unreported slack. Must be called without holding partition or
-    /// pool locks.
     pub(super) fn active_charged_approx(&self) -> (usize, usize) {
-        if self.partitions.len() == 1 {
-            (self.read_partition_at(0).active.memory().charged, 0)
-        } else {
-            (
-                self.writes.active_charged.load(Ordering::Acquire),
-                self.active_charge_step
-                    .saturating_mul(self.partitions.len()),
-            )
-        }
+        (self.writer(0).active.used(), 0)
     }
 
     fn crossed_quiet_tail(&self, _before: usize, after: usize) {
@@ -894,78 +662,6 @@ impl Core {
     #[cfg(any(test, feature = "diagnostics"))]
     fn complete_compaction(&self) -> Result<(), BackgroundError> {
         self.waves.settle(self)
-    }
-
-    fn read_partition_at(&self, slot: usize) -> PartReadGuard<'_> {
-        self.lock(lock_partition_level(slot), || {
-            let part = self.partition_at(slot);
-            // A free lock costs one addition to the thread's own stripe; the
-            // clock and the shared wait total are for acquisitions that wait.
-            #[cfg(any(test, feature = "diagnostics"))]
-            self.resources.note_read_lock();
-            #[cfg(any(test, feature = "diagnostics"))]
-            let mut waiting = None;
-            if part.waiting_writers.load(Ordering::Acquire) != 0 {
-                #[cfg(any(test, feature = "diagnostics"))]
-                {
-                    waiting = Some(std::time::Instant::now());
-                    self.resources.gate_waits.fetch_add(1, Ordering::Release);
-                }
-                drop(part.pass_gate());
-            }
-            let guard = match part.state.try_read() {
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    #[cfg(any(test, feature = "diagnostics"))]
-                    waiting.get_or_insert_with(std::time::Instant::now);
-                    part.state.read().expect(LOCK)
-                }
-                result => result.expect(LOCK),
-            };
-            #[cfg(any(test, feature = "diagnostics"))]
-            self.resources.note_read_wait(waiting);
-            LockedPart(guard)
-        })
-    }
-
-    fn write_partition_at(&self, slot: usize) -> PartWriteGuard<'_> {
-        struct WaitingWriter<'a>(&'a AtomicUsize);
-        impl Drop for WaitingWriter<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::Release);
-            }
-        }
-        self.lock(lock_partition_level(slot), || {
-            let part = self.partition_at(slot);
-            #[cfg(any(test, feature = "diagnostics"))]
-            let start = std::time::Instant::now();
-            shared_writes::note(Scope::Partition, 2);
-            part.waiting_writers.fetch_add(1, Ordering::AcqRel);
-            let _waiting = WaitingWriter(&part.waiting_writers);
-            let _gate = part.pass_gate();
-            let guard = part.state.write().expect(LOCK);
-            #[cfg(any(test, feature = "diagnostics"))]
-            self.resources.note_write_lock(start);
-            LockedPart(guard)
-        })
-    }
-
-    fn write_partitions(&self, slots: &[usize]) -> Vec<PartWriteGuard<'_>> {
-        slots
-            .iter()
-            .map(|&slot| self.write_partition_at(slot))
-            .collect()
-    }
-
-    fn read_all_partitions(&self) -> Vec<PartReadGuard<'_>> {
-        (0..self.partitions.len())
-            .map(|slot| self.read_partition_at(slot))
-            .collect()
-    }
-
-    fn write_all_partitions(&self) -> Vec<PartWriteGuard<'_>> {
-        (0..self.partitions.len())
-            .map(|slot| self.write_partition_at(slot))
-            .collect()
     }
 
     fn read_shared(&self) -> SharedReadGuard<'_> {
@@ -997,7 +693,7 @@ fn overlap(mut bounds: Vec<(&[u8], bool)>) -> usize {
 }
 
 const LOCK: &str = "a write section holding the state lock panicked";
-/// At one update per nanosecond, 2^64 sequence numbers last 584 years.
+/// At one update per nanosecond, 2^63 sequence numbers last 292 years.
 const SEQUENCES: &str = "sequence numbers are exhausted";
 
 #[cfg(test)]

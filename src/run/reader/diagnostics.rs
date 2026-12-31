@@ -189,10 +189,7 @@ impl Run {
             filters: self.filter_bytes(),
             prefix_filters: self.prefix_filter_bytes(),
             footer: FOOTER_LEN,
-            physical: self.backing.data.held_bytes()
-                + size_of_val(&self.backing.sample_weight)
-                + size_of_val(&self.backing.raw_block_bytes)
-                + size_of_val(&self.backing.cache_id),
+            physical: self.physical_bytes(),
         }
     }
 }

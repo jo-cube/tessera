@@ -82,7 +82,7 @@ impl Pool {
     /// Freezes the active memtable when it exceeds the quiet-tail floor and
     /// writers have either been silent for `tail_period` or trickled below a
     /// quarter of the floor over `tail_period`. Otherwise returns the watch
-    /// to go on with, if any, without taking partition locks while writes
+    /// to go on with, if any, without taking writer stripes while writes
     /// continue at a normal rate.
     fn freeze_quiet_tail(&self, core: &Core, mut watch: TailWatch) -> Option<TailWatch> {
         let now = Instant::now();
@@ -110,10 +110,10 @@ impl Pool {
             watch.next_check = now + step;
             return Some(watch);
         }
-        // Acquire partition locks first to respect lock order:
-        // partitions -> shared metadata -> pool -> cohort queue.
-        let mut parts = core.write_all_partitions();
-        let total = core.sync_all_active_charged(&mut parts);
+        // Acquire writer stripes first to respect lock order:
+        // writer stripes -> shared metadata -> pool -> cohort queue.
+        let mut parts = core.lock_writers();
+        let total = parts[0].active.used();
         let seq_locked = core.current_seq();
         if core.cohorts.has_frozen() || total < min {
             return None;

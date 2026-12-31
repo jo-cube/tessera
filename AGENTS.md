@@ -8,8 +8,8 @@ maps the repository and states the rules that apply to every change.
 - `src/lib.rs` exports the library. `src/engine.rs` owns the shared engine
   state. In `src/engine/`, start at `handle.rs`, `keyspaces.rs`, `options.rs`
   and `error.rs` for the public contract.
-- Writes enter `write_queue.rs`, `batch.rs`, `batch/{wide,each}.rs` or
-  `ingest.rs`. See `commits.rs` for visibility and `cohorts.rs` for rotation.
+- Writes enter `batch.rs` or `ingest.rs`. See `memtable/shared.rs` for
+  visibility and `cohorts.rs` for rotation.
 - `planner.rs` schedules jobs. `waves.rs` and `waves/` run the pool and
   flush frozen tables. `worker.rs` defines pool status and failures.
   `catalog.rs` and `catalog/` cover file selection, interval cuts, builds,

@@ -405,6 +405,75 @@ mod tests {
     }
 
     #[test]
+    fn a_smaller_table_budget_can_drain_a_restored_open_wave() {
+        // The checkpoint was written with a larger table budget. With the
+        // new one, even the first frozen table takes us over the raw limit.
+        let space = Space {
+            open: Part {
+                tables: 1,
+                cost: 1 << 20,
+                records: 1024,
+                runs: vec![Run {
+                    size: Limits::new(4096, 1).most_waiting(),
+                    ..waiting(1, 0)
+                }],
+                ..Part::default()
+            },
+            ..Space::default()
+        };
+        let mut planner = restored(space).unwrap();
+        planner.restart(1);
+        let table = planner.add_table(4096);
+        assert_eq!(planner.flush_stop(), Some(Stop::Waiting));
+        let mut first = planner.claim().expect("the raw ceiling needs a gather");
+        assert_eq!(first.kind, Kind::Gather);
+        planner.installed(&mut first, 1);
+        assert!(planner.finish(first, 0, 0));
+        assert_eq!(planner.claim().unwrap().job, table);
+    }
+
+    #[test]
+    fn resuming_a_gather_preserves_its_waiting_charge_until_the_last_piece() {
+        let mut space = Space::default();
+        space.stripes.push(Stripe {
+            id: 1,
+            size: 128 << 10,
+            stale: 0,
+        });
+        space.sealed.push_back(Part {
+            tables: 1,
+            records: 256,
+            cost: 8192,
+            saving: 6144,
+            runs: vec![Run {
+                size: 16384,
+                ..waiting(2, 0)
+            }],
+            ..Part::default()
+        });
+        let mut planner = restored(space).unwrap();
+        let plan = Arc::new(Plan {
+            space: 1,
+            id: 3,
+            kind: Kind::Gather,
+            bottom: false,
+            inputs: vec![2],
+        });
+        planner
+            .resume(plan, &[true, false], 8192, 0, OTHER)
+            .unwrap();
+        planner.set_writers(1, Writers::Light);
+        planner.restart(1);
+        // The cost survives a checkpoint. The sampling hint starts afresh.
+        assert_eq!((planner.waiting_cost, planner.saving), (8192, 0));
+        let last = planner.claim().unwrap();
+        assert_eq!((last.job, last.index), (3, 1));
+        assert!(planner.finish(last, 8192, 0));
+        assert_eq!(planner.flush_stop(), None);
+        assert_eq!((planner.waiting_records, planner.waiting_cost), (0, 0));
+    }
+
+    #[test]
     fn a_resumed_gather_cannot_drop_deletions_above_older_waiting_keys() {
         let mut space = Space::default();
         for id in 1..=2 {

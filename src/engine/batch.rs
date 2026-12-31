@@ -1,16 +1,13 @@
 //! A batch owns its bytes and remembers insertion order. `write` commits
-//! the whole list. `write_each` may commit independent partitions separately.
+//! the whole list. Independent groups use the same admission and publication.
 
 use super::*;
+use resources::WriteKind;
 use std::ops::Range;
-
-pub(super) mod each;
-pub(super) mod wide;
 
 #[derive(Clone, Debug)]
 struct Operation {
     keyspace: u32,
-    partition: u16,
     key: Range<usize>,
     value: Option<Range<usize>>,
 }
@@ -45,8 +42,6 @@ pub struct WriteBatch {
     foreign: Option<Arc<str>>,
     /// Distinct keyspaces referenced by this batch and their live flags.
     live: Vec<(u32, Arc<std::sync::atomic::AtomicBool>)>,
-    /// Whether operations target more than one partition.
-    pub(super) multi_partition: bool,
     /// Whether any operation in this batch is a put.
     has_put: bool,
 }
@@ -59,13 +54,12 @@ impl WriteBatch {
 
     /// Appends a put of `key` in `keyspace`, copying the key and value.
     pub fn put(&mut self, keyspace: &Keyspace, key: &[u8], value: &[u8]) {
-        let partition = self.note(keyspace, key);
+        self.note(keyspace);
         self.has_put = true;
         let key = self.append(key);
         let value = Some(self.append(value));
         self.operations.push(Operation {
             keyspace: keyspace.id(),
-            partition,
             key,
             value,
         });
@@ -74,11 +68,10 @@ impl WriteBatch {
     /// Appends a delete of `key` in `keyspace`, copying the key. Deleting a
     /// missing key succeeds.
     pub fn delete(&mut self, keyspace: &Keyspace, key: &[u8]) {
-        let partition = self.note(keyspace, key);
+        self.note(keyspace);
         let key = self.append(key);
         self.operations.push(Operation {
             keyspace: keyspace.id(),
-            partition,
             key,
             value: None,
         });
@@ -94,41 +87,6 @@ impl WriteBatch {
         self.operations.is_empty()
     }
 
-    /// Copies this validated batch into `dst`, reusing `dst`'s buffers and
-    /// omitting engine-check metadata that queued execution no longer reads.
-    pub(super) fn copy_for_queue(&self, dst: &mut Self) {
-        dst.bytes.clear();
-        if dst.bytes.capacity() < self.bytes.len() {
-            dst.bytes.reserve_exact(self.bytes.len());
-        }
-        dst.bytes.extend_from_slice(&self.bytes);
-        dst.operations.clear();
-        if dst.operations.capacity() < self.operations.len() {
-            dst.operations.reserve_exact(self.operations.len());
-        }
-        dst.operations.extend_from_slice(&self.operations);
-        dst.engine = None;
-        dst.foreign = None;
-        let same_live = dst.live.len() == self.live.len()
-            && dst
-                .live
-                .iter()
-                .zip(&self.live)
-                .all(|(a, b)| a.0 == b.0 && Arc::ptr_eq(&a.1, &b.1));
-        if !same_live {
-            dst.live.clear();
-            dst.live.extend(self.live.iter().cloned());
-        }
-        dst.multi_partition = self.multi_partition;
-        dst.has_put = self.has_put;
-    }
-
-    /// Whether this batch's buffers are small enough to retain in a per-thread
-    /// queue-copy cache without holding onto oversized payloads.
-    pub(super) fn cacheable_for_queue(&self) -> bool {
-        self.bytes.capacity() <= 64 * 1024 && self.operations.capacity() <= 512
-    }
-
     /// Removes all operations while keeping both buffers' capacity.
     pub fn clear(&mut self) {
         self.bytes.clear();
@@ -136,11 +94,10 @@ impl WriteBatch {
         self.engine = None;
         self.foreign = None;
         self.live.clear();
-        self.multi_partition = false;
         self.has_put = false;
     }
 
-    fn note(&mut self, keyspace: &Keyspace, key: &[u8]) -> u16 {
+    fn note(&mut self, keyspace: &Keyspace) {
         let (engine, _) = self
             .engine
             .get_or_insert_with(|| (keyspace.engine_id(), keyspace.shared_name()));
@@ -151,31 +108,6 @@ impl WriteBatch {
         if !self.live.iter().any(|(seen, _)| *seen == id) {
             self.live.push((id, keyspace.shared_live()));
         }
-        let partition = keyspace.partition_of(key) as u16;
-        self.multi_partition |= self
-            .operations
-            .first()
-            .is_some_and(|op| op.partition != partition);
-        partition
-    }
-
-    /// Distinct partitions touched by this batch, in ascending order.
-    pub(super) fn partitions(&self) -> Vec<usize> {
-        let Some(first) = self.operations.first() else {
-            return Vec::new();
-        };
-        if !self.multi_partition {
-            return vec![usize::from(first.partition)];
-        }
-        let mut parts = Vec::new();
-        for op in &self.operations {
-            let p = usize::from(op.partition);
-            if !parts.contains(&p) {
-                parts.push(p);
-            }
-        }
-        parts.sort_unstable();
-        parts
     }
 
     fn append(&mut self, bytes: &[u8]) -> Range<usize> {
@@ -311,72 +243,158 @@ impl Core {
     /// the current one for an empty batch.
     pub(super) fn write_batch(&self, batch: &WriteBatch) -> Result<u64, UpdateError> {
         if batch.is_empty() {
-            let _parts = self.read_all_partitions();
+            let _writers = self.lock_writers();
             return Ok(self.current_seq());
         }
         let size = batch.validate(self.memtable_budget)?;
         let charge = size.charge;
-        if charge >= self.bulk_ingest_min || charge > self.memtable_budget {
+        if charge >= self.bulk_ingest_min || charge > self.memtable_budget.min(u32::MAX as usize) {
             let sorted = batch.is_sorted();
-            if sorted || charge > self.memtable_budget {
+            if sorted || charge > self.memtable_budget.min(u32::MAX as usize) {
                 return self.ingest_batch(batch, sorted, size);
             }
         }
-        if batch.multi_partition {
-            return self.write_batch_multi(batch, charge);
-        }
-        let p = usize::from(batch.operations[0].partition);
-        if batch.len() == 1 {
-            let (keyspace, key, value) = batch.records().next().unwrap();
-            return self.write_single(p, keyspace, &batch.live[0].1, key, value);
-        }
-        self.write_batch_single_partition(p, batch, charge)
+        self.apply(batch.records(), charge, WriteKind::for_batch(batch), || {
+            batch.check_live()
+        })
     }
 
-    /// Writes `batch` into `part` with pre-allocated sequences `[start, start + batch.len())`.
-    pub(super) fn write_batch_into(
+    /// Keep independent writes within the space one rotation can take.
+    /// Check every record before admitting the first group. Only advance
+    /// the retry position after a whole group has committed.
+    pub(super) fn write_each(
         &self,
-        p: usize,
-        part: &mut PartState,
         batch: &WriteBatch,
-        start: u64,
-    ) -> u64 {
-        self.write_ops_into(
-            p,
-            part,
-            batch,
-            batch.operations.iter(),
-            batch.bytes.len(),
-            start,
+        done: &mut usize,
+    ) -> Result<(), UpdateError> {
+        let total = batch.validate(self.memtable_budget)?.charge;
+        let limit = self.rotation_budget().min(u32::MAX as usize);
+        let kind = WriteKind::for_batch(batch);
+        while *done < batch.len() {
+            let (mut end, mut charge) = (batch.len(), total);
+            if total > limit {
+                end = *done;
+                charge = 0;
+                while end < batch.len() {
+                    let (id, key, value) = batch.record(end);
+                    let next = accepted_bytes(id, key, value);
+                    if end != *done && next > limit.saturating_sub(charge) {
+                        break;
+                    }
+                    charge += next;
+                    end += 1;
+                }
+            }
+            self.apply((*done..end).map(|i| batch.record(i)), charge, kind, || {
+                batch.check_live()
+            })?;
+            *done = end;
+        }
+        Ok(())
+    }
+
+    pub(super) fn update(
+        &self,
+        keyspace: u32,
+        live: &AtomicBool,
+        key: &[u8],
+        value: Value<'_>,
+    ) -> Result<u64, UpdateError> {
+        self.validate_record(KeyPrefix::new(keyspace), key, value)?;
+        self.apply(
+            std::iter::once((keyspace, key, value)),
+            accepted_bytes(keyspace, key, value),
+            WriteKind::for_single(keyspace, value),
+            || {
+                live.load(Ordering::Acquire)
+                    .then_some(())
+                    .ok_or(UpdateError::KeyspaceDropped)
+            },
         )
     }
 
-    /// Writes the operations `ops` of `batch`, holding `payload` key and value
-    /// bytes, into `part` with consecutive sequences from `start`; returns the
-    /// last.
-    fn write_ops_into<'b>(
+    /// Every retry rechecks liveness and the ingest gate under its stripe.
+    /// Release it before waiting for memory, an ingestion or a rotation.
+    fn apply<'a>(
         &self,
-        p: usize,
-        part: &mut PartState,
-        batch: &'b WriteBatch,
-        ops: impl Iterator<Item = &'b Operation>,
-        payload: usize,
-        start: u64,
-    ) -> u64 {
-        let single_prefix = (batch.live.len() == 1).then(|| KeyPrefix::new(batch.live[0].0));
-        for (offset, op) in ops.enumerate() {
-            let seq = start + offset as u64;
-            let (keyspace, key, value) = batch.operation_record(op);
-            let prefix = single_prefix.unwrap_or_else(|| KeyPrefix::new(keyspace));
-            part.active
-                .write(prefix.key(key), seq, value)
-                .expect("preflight admitted every batch operation");
-            part.accept(keyspace, key, value);
-            part.last_seq = seq;
+        ops: impl ExactSizeIterator<Item = (u32, &'a [u8], Value<'a>)> + Clone,
+        charge: usize,
+        kind: WriteKind<'_>,
+        live: impl Fn() -> Result<(), UpdateError>,
+    ) -> Result<u64, UpdateError> {
+        self.waves.pace(self, charge);
+        #[cfg(test)]
+        self.hooks.before_admit.run(());
+        let _large = self.large_write(charge);
+        let i = STRIPE.with(|s| *s);
+        let mut ceiling = None;
+        loop {
+            let mut writer = self.writer(i);
+            self.check_writing()?;
+            live()?;
+            if self.ingesting.load(Ordering::Acquire)
+                && self
+                    .overlaps
+                    .lock()
+                    .expect(LOCK)
+                    .iter()
+                    .any(|keys| ops.clone().any(|(id, key, _)| keys.contains(id, key)))
+            {
+                let gate = self.ingest_gate.generation();
+                drop(writer);
+                self.wait_for_ingest_gate_since(gate)?;
+                continue;
+            }
+            if self.memory_limit.is_some()
+                && !self.memory_admits(std::slice::from_ref(&writer), kind, ceiling, charge)
+            {
+                drop(writer);
+                ceiling = Some(self.admit_sized(kind, charge)?);
+                continue;
+            }
+            assert!(
+                ops.len() as u64 <= Clock::MAX - self.current_seq(),
+                "{SEQUENCES}"
+            );
+            let input = ops.clone().map(|(id, key, value)| {
+                (
+                    KeyPrefix::new(id),
+                    key,
+                    match value {
+                        Value::Bytes(v) => Some(v),
+                        Value::Tombstone => None,
+                    },
+                )
+            });
+            let Some(end) = writer
+                .active
+                .write_group(charge, self.rotation_budget(), input)
+            else {
+                let seen = self.cohorts.current_epoch();
+                drop(writer);
+                self.rotate_all(Some(seen), charge, true);
+                continue;
+            };
+            let mut payload = 0;
+            for (id, key, value) in ops {
+                writer.has_deletes |= matches!(value, Value::Tombstone);
+                *writer.accepted.entry(id).or_default() += accepted_bytes(id, key, value);
+                payload += key.len()
+                    + match value {
+                        Value::Bytes(v) => v.len(),
+                        Value::Tombstone => 0,
+                    };
+            }
+            self.chunks.ingested_in(i, payload);
+            self.crossed_quiet_tail(0, writer.active.used());
+            return Ok(end);
         }
-        self.chunks.ingested_in(p, payload);
-        shared_writes::note(Scope::Partition, 1);
-        part.last_seq
+    }
+}
+
+impl AsRef<[u8]> for KeyPrefix {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
     }
 }
 
@@ -386,10 +404,9 @@ mod tests {
 
     #[test]
     fn a_memtable_batch_can_use_the_last_sequence() {
-        for partitions in [1, 4] {
+        {
             let engine = Engine::in_memory(Options {
-                partitions: Some(partitions),
-                last_seq: u64::MAX - 8,
+                last_seq: Clock::MAX - 8,
                 ..Options::default()
             })
             .unwrap();
@@ -398,7 +415,7 @@ mod tests {
             for i in 0..8 {
                 batch.put(&ks, &[i], &[i]);
             }
-            assert_eq!(engine.write_seq(&batch), Ok(u64::MAX));
+            assert_eq!(engine.write_seq(&batch), Ok(Clock::MAX));
             for i in 0..8 {
                 assert_eq!(ks.get(&[i]).unwrap(), Some(vec![i]));
             }
@@ -434,16 +451,11 @@ mod tests {
         );
     }
 
-    /// A batch overwriting keys a snapshot sees, in one partition and across
-    /// several, leaves the snapshot as it was.
+    /// A batch overwriting keys a snapshot sees leaves the snapshot as it was.
     #[test]
     fn a_batch_under_a_snapshot_leaves_it_unchanged() {
-        for partitions in [1, 4] {
-            let engine = Engine::in_memory(Options {
-                partitions: Some(partitions),
-                ..Options::default()
-            })
-            .unwrap();
+        {
+            let engine = Engine::in_memory(Options::default()).unwrap();
             let ks = engine.keyspace("data").unwrap();
             let key = |i: u32| i.wrapping_mul(2_654_435_761).to_be_bytes();
             let mut batch = WriteBatch::new();

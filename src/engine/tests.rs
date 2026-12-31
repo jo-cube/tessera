@@ -7,7 +7,8 @@ use std::sync::Barrier;
 /// panic if the poison reached it, and releases the core.
 #[test]
 fn closing_with_a_poisoned_state_lock_still_releases_the_core() {
-    for options in [one_partition(), Options::default()] {
+    {
+        let options = Options::default();
         let engine = Engine::in_memory(options).unwrap();
         engine.ks().put(b"k", b"v").unwrap();
         std::thread::scope(|scope| {
@@ -25,17 +26,9 @@ fn closing_with_a_poisoned_state_lock_still_releases_the_core() {
     }
 }
 
-/// One partition, so every key meets the partition these tests lock.
-fn one_partition() -> Options {
-    Options {
-        partitions: Some(1),
-        ..Options::default()
-    }
-}
-
 #[test]
 fn scans_reuse_reader_cursor_capacity_after_early_drop_and_source_release() {
-    let engine = Engine::in_memory(one_partition()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let ks = engine.ks();
     ks.put(b"a", b"old").unwrap();
     ks.put(b"b", b"deleted").unwrap();
@@ -76,15 +69,12 @@ fn scans_reuse_reader_cursor_capacity_after_early_drop_and_source_release() {
 
 #[test]
 fn snapshots_take_no_exclusive_lock_and_share_an_unchanged_table() {
-    let engine = Engine::in_memory(one_partition()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let ks = engine.ks();
     let extra = engine.keyspace("extra").unwrap();
-    let write_locks = || engine.core.resources.write_locks.load(Ordering::Relaxed);
     let active = |snapshot: &Snapshot| snapshot.view.tables[0].clone();
 
-    let before = write_locks();
     let empty = engine.snapshot();
-    assert_eq!(write_locks(), before);
     drop(empty);
 
     ks.put(b"k1", b"v1").unwrap();
@@ -92,13 +82,11 @@ fn snapshots_take_no_exclusive_lock_and_share_an_unchanged_table() {
 
     // Snapshots after a write take only the shared lock, also while
     // another shared holder is present, and share the unchanged table.
-    let before = write_locks();
     let snap1 = engine.snapshot();
     let snap2 = engine.snapshot();
-    let held_read = engine.core.partition_at(0).state.read().unwrap();
+    let held_read = engine.core.lock_writers();
     let snap3 = engine.snapshot();
     drop(held_read);
-    assert_eq!(write_locks(), before);
     assert!(active(&snap1).same(&active(&snap2)));
     assert!(active(&snap1).same(&active(&snap3)));
     assert_eq!(snap2.reader().get(&ks, b"k1").unwrap(), Some(&b"v1"[..]));
@@ -133,10 +121,8 @@ fn snapshots_take_no_exclusive_lock_and_share_an_unchanged_table() {
 
     // A write makes the next snapshot a new view, shared until the next.
     ks.put(b"k2", b"v2").unwrap();
-    let before = write_locks();
     let snap5 = engine.snapshot();
     let snap6 = engine.snapshot();
-    assert_eq!(write_locks(), before);
     assert!(!active(&snap4).same(&active(&snap5)));
     assert!(active(&snap5).same(&active(&snap6)));
     assert_eq!(snap4.reader().get(&ks, b"k2").unwrap(), None);
@@ -154,7 +140,7 @@ fn overlapping_runs(engine: &Engine) {
 
 #[test]
 fn dropping_an_idle_engine_joins_the_worker_and_frees_the_core() {
-    let engine = Engine::in_memory(one_partition()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     overlapping_runs(&engine);
     engine.wait_for_compaction().unwrap();
     // Engine, shared state, workers and this test.
@@ -195,7 +181,7 @@ fn pooled_readers_trim_large_decoding_and_result_buffers() {
     let engine = Engine::in_memory(Options {
         memtable_size: 4 << 20,
         compression: Compression::Zstd,
-        ..one_partition()
+        ..Options::default()
     })
     .unwrap();
     let ks = engine.ks();
@@ -238,7 +224,7 @@ fn pooled_readers_trim_large_decoding_and_result_buffers() {
 
 #[test]
 fn debug_format_engine_does_not_block_or_double_panic() {
-    let engine = Engine::in_memory(one_partition()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let _ks = engine.ks();
     assert!(format!("{engine:?}").contains("test"));
 
@@ -322,7 +308,7 @@ fn every_kind_of_call_finishes_beside_a_flush_and_a_merge() {
 /// that read before the flush finds what it published.
 #[test]
 fn a_reader_follows_a_publication_whose_job_has_not_ended() {
-    let engine = Engine::in_memory(one_partition()).unwrap();
+    let engine = Engine::in_memory(Options::default()).unwrap();
     let ks = engine.ks();
     ks.put(b"old", b"v0").unwrap();
     engine.flush().unwrap();

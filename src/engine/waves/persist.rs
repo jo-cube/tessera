@@ -82,8 +82,7 @@ impl Pool {
         stripes: Vec<(u32, catalog::Runs)>,
         mut waiting: Files,
     ) -> Option<()> {
-        let parts = core.write_all_partitions();
-        core.show_actives(&parts);
+        let _writers = core.lock_writers();
         let shared = core.read_shared();
         let mut state = self.lock();
         let now = Instant::now();
@@ -107,6 +106,7 @@ impl Pool {
                 high.as_deref(),
             )?;
             let live = &shared.keyspaces[&id];
+            dictionaries::recovered(&live.dictionaries, &catalog.pin());
             self.show(id, &catalog);
             state.spaces.insert(
                 id,
@@ -123,6 +123,7 @@ impl Pool {
             );
             state.writing(core, id, live, now, Writers::Light);
         }
+        state.refresh_directory();
         state.planner.check_restored(tables, bytes)?;
         if !input.0.is_empty() || !waiting.keys.is_empty() {
             return None;

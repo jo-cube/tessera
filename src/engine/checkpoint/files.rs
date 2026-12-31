@@ -5,9 +5,57 @@
 //! length and checksum in the manifest.
 
 use super::*;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// The results for the items, in their order, up to and including the first that
+/// fails. Up to `threads` threads take one item at a time, this one included:
+/// if the system starts fewer, the others do the work.
+pub(super) fn files_in_order<I: Sync, T: Send, F: Fn(&I) -> Result<T> + Sync>(
+    items: &[I],
+    threads: usize,
+    process: F,
+) -> impl Iterator<Item = Result<T>> + use<I, T, F> {
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let work = || {
+        let mut done = Vec::new();
+        while !failed.load(Ordering::Acquire) {
+            let at = next.fetch_add(1, Ordering::AcqRel);
+            let Some(item) = items.get(at) else { break };
+            let result = process(item);
+            if result.is_err() {
+                failed.store(true, Ordering::Release);
+            }
+            done.push((at, result));
+        }
+        done
+    };
+    let mut done = std::thread::scope(|scope| {
+        let others: Vec<_> = (1..threads.min(items.len()))
+            .map_while(|_| {
+                let thread = std::thread::Builder::new();
+                thread.spawn_scoped(scope, work).ok()
+            })
+            .collect();
+        let mut done = work();
+        for thread in others {
+            done.extend(thread.join().unwrap());
+        }
+        done
+    });
+    // Items are taken in order and every taken item is finished, so nothing
+    // is missing before the first failure.
+    done.sort_unstable_by_key(|(at, _)| *at);
+    let mut going = true;
+    done.into_iter().map_while(move |(_, result)| {
+        let item = going.then_some(result);
+        going = item.as_ref().is_some_and(Result::is_ok);
+        item
+    })
+}
 
 pub(super) const DATA: &str = "data";
-pub(super) type Stamp = (u64, u32);
+pub(super) type Stamp = (u64, u64);
 
 /// Dictionaries have their own ID space. All other files share a counter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -96,7 +144,7 @@ pub(super) fn read_exactly(path: &Path, len: u64) -> Result<Vec<u8>> {
 /// Reads a file that must have the length and checksum of its manifest entry.
 pub(super) fn read_file(path: &Path, (len, sum): Stamp) -> Result<Vec<u8>> {
     let bytes = read_exactly(path, len)?;
-    if crc(&[&bytes]) != sum {
+    if checksum(&[&bytes]) != sum {
         return Err(corrupt(path, Damage::Checksum));
     }
     Ok(bytes)
@@ -137,19 +185,19 @@ pub(super) struct Summed<W> {
 }
 
 impl<W: Write> Summed<W> {
-    /// Sums whole buffers rather than the small pieces written to them.
-    pub(super) fn buffered(out: W) -> BufWriter<Self> {
-        BufWriter::new(Self {
+    /// Place below the buffer so each update can sum whole stripes.
+    pub(super) fn new(out: W) -> Self {
+        Self {
             out,
             sum: Hasher::new(),
             len: 0,
-        })
+        }
     }
 
     /// The length and checksum of what has been written.
     pub(super) fn stamp(out: &mut BufWriter<Self>) -> io::Result<Stamp> {
         out.flush()?;
-        Ok((out.get_ref().len, out.get_ref().sum.clone().finalize()))
+        Ok((out.get_ref().len, out.get_ref().sum.finalize()))
     }
 }
 
@@ -169,20 +217,17 @@ impl<W: Write> Write for Summed<W> {
 /// The length of a run file beyond the run and its filters' words.
 pub(super) const RUN_TRAILER_LEN: usize = 12;
 
-/// The length of `run`'s file.
-pub(super) fn run_file_len(run: &Run) -> u64 {
-    (run.stored_len() + run.filter_bytes() + run.prefix_filter_encoded_bytes() + RUN_TRAILER_LEN)
-        as u64
+/// The bytes after the run and its counts and before the end of the file.
+pub(super) fn filter_len(run: &Run) -> u64 {
+    (run.filter_bytes() + run.prefix_filter_encoded_bytes() + RUN_TRAILER_LEN) as u64
 }
 
 /// Writes the run, whole-key and prefix filters, then the prefix rule tag
 /// (`u64`) and whole-key filter length (`u32`). Returns the length and
-/// CRC-32 of the entire file for the manifest.
+/// XXH64 of the entire file for the manifest.
 pub(super) fn encode_run(run: &Run, out: impl Write) -> io::Result<Stamp> {
-    let mut out = Summed::buffered(out);
-    for bytes in run.chunks() {
-        out.write_all(bytes)?;
-    }
+    let mut out = BufWriter::new(Summed::new(out));
+    run.write_checkpoint(&mut out)?;
     for word in run.filter_words().chain(run.prefix_filter_words()) {
         out.write_all(&word)?;
     }
@@ -206,31 +251,34 @@ pub(super) fn split_filters(file: &[u8], run_len: usize) -> (&[u8], u64, usize) 
 /// The length of a dictionary's file beyond the dictionary.
 pub(super) const DICTIONARY_OVERHEAD: usize = 24;
 
-const DICTIONARY_MAGIC: &[u8; 8] = b"TSRDICT1";
+const DICTIONARY_MAGIC: &[u8; 8] = b"TSRDICT3";
 
-/// A file that ends with the CRC-32 of the bytes before has this CRC-32
-/// itself, whatever it holds.
-const SEALED: u32 = 0x2144_df1c;
+fn dictionary_header(dictionary: &SharedDictionary) -> Vec<u8> {
+    let mut out = Encoder(Vec::with_capacity(DICTIONARY_OVERHEAD));
+    out.0.extend_from_slice(DICTIONARY_MAGIC);
+    out.word(dictionary.id);
+    out.int(dictionary.bytes.len() as u32);
+    out.int(dictionary.stored_len() as u32);
+    out.0
+}
 
-/// The length and checksum of `dictionary`'s file.
+/// The header, training bytes and optional spellings share one manifest sum.
 pub(super) fn dictionary_stamp(dictionary: &SharedDictionary) -> Stamp {
+    let words = dictionary.words.as_ref().map_or(&[][..], |w| &w.bytes);
     (
-        (dictionary.bytes.len() + DICTIONARY_OVERHEAD) as u64,
-        SEALED,
+        (dictionary.stored_len() + DICTIONARY_OVERHEAD) as u64,
+        checksum(&[&dictionary_header(dictionary), &dictionary.bytes, words]),
     )
 }
 
-/// `dictionary`'s file: the magic number, its ID `u64`, its length `u32`, the
-/// dictionary and a CRC-32 of all that.
 pub(super) fn dictionary_file(dictionary: &SharedDictionary) -> Vec<u8> {
-    let len = dictionary.bytes.len();
-    let mut out = Encoder(Vec::with_capacity(len + DICTIONARY_OVERHEAD));
-    out.0.extend_from_slice(DICTIONARY_MAGIC);
-    out.word(dictionary.id);
-    out.int(len as u32);
-    out.0.extend_from_slice(&dictionary.bytes);
-    out.int(crc(&[&out.0]));
-    out.0
+    let mut out = dictionary_header(dictionary);
+    out.reserve_exact(dictionary.stored_len());
+    out.extend_from_slice(&dictionary.bytes);
+    if let Some(words) = &dictionary.words {
+        out.extend_from_slice(&words.bytes);
+    }
+    out
 }
 
 /// The dictionary in a file that has passed its checksum.
@@ -242,11 +290,17 @@ pub(super) fn recover_dictionary(
     let mut input = Decoder(bytes.strip_prefix(DICTIONARY_MAGIC)?);
     let same_id = input.word()? == id;
     let len = input.int()? as usize;
-    let dictionary = input.0.split_off(..len)?;
-    if !same_id || input.0.len() != 4 {
+    let stored = input.int()? as usize;
+    if !same_id || stored != input.0.len() {
         return None;
     }
-    SharedDictionary::new(id, dictionary.to_vec(), ledger)
+    let (dictionary, spellings) = input.0.split_at_checked(len)?;
+    let dict = SharedDictionary::new(id, dictionary.to_vec(), ledger)?;
+    if spellings.is_empty() {
+        Some(dict)
+    } else {
+        Some(dict.with_words(crate::run::words::Words::open(spellings)?))
+    }
 }
 
 #[cfg(test)]
@@ -266,13 +320,24 @@ mod tests {
         for id in [1, u64::MAX] {
             let dictionary =
                 SharedDictionary::new(id, trained.clone(), Arc::clone(&ledger)).unwrap();
+            let dictionary = if id == 1 {
+                dictionary
+            } else {
+                let words = crate::run::words::Words::learn(
+                    samples.iter().map(|v| (&[][..], v.as_slice())),
+                )
+                .unwrap();
+                dictionary.with_words(words)
+            };
             let bytes = dictionary_file(&dictionary);
             assert_eq!(
                 dictionary_stamp(&dictionary),
-                (bytes.len() as u64, crc(&[&bytes]))
+                (bytes.len() as u64, checksum(&[&bytes]))
             );
             let read = recover_dictionary(&bytes, id, Arc::clone(&ledger)).unwrap();
             assert_eq!(read.bytes, dictionary.bytes);
+            assert_eq!(read.memory(), dictionary.memory());
+            assert_eq!(dictionary_file(&read), bytes);
             assert!(recover_dictionary(&bytes, 2, Arc::clone(&ledger)).is_none());
             for cut in 0..bytes.len() {
                 assert!(recover_dictionary(&bytes[..cut], id, Arc::clone(&ledger)).is_none());

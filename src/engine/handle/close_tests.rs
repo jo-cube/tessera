@@ -3,46 +3,6 @@ use crate::test_support::{HANG_GUARD, Scratch};
 use std::sync::mpsc;
 
 #[test]
-fn custom_routing_leaves_close_stripes_free() {
-    use std::cell::RefCell;
-
-    thread_local! {
-        static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
-        static CALLS: RefCell<Vec<(char, bool)>> = const { RefCell::new(Vec::new()) };
-    }
-    fn route(key: &[u8]) -> Option<usize> {
-        ENGINE.with_borrow(|engine| {
-            let engine = engine.as_ref().unwrap();
-            let free = engine.shared.open[open_stripe()].0.try_write().is_ok();
-            CALLS.with_borrow_mut(|calls| calls.push((char::from(key[0]), free)));
-        });
-        Some(1)
-    }
-
-    let engine = Engine::in_memory(Options {
-        partitions: Some(2),
-        partition_key: PartitionKey::Custom(route),
-        bulk_ingest_min: Some(1),
-        ..Options::default()
-    })
-    .unwrap();
-    ENGINE.set(Some(engine.clone()));
-    let ks = engine.ks();
-    let mut reader = engine.reader();
-    ks.get(b"a").unwrap();
-    reader.get(&ks, b"b").unwrap();
-    reader.multi_get(&ks, &[b"d", b"c"]).unwrap();
-    ks.put(b"e", b"value").unwrap();
-    ks.delete(b"f").unwrap();
-    let mut batch = WriteBatch::new();
-    batch.put(&ks, b"g", b"value");
-    engine.write(&batch).unwrap();
-    ENGINE.take();
-    let expected: Vec<_> = "abdcefg".chars().map(|key| (key, true)).collect();
-    assert_eq!(CALLS.take(), expected);
-}
-
-#[test]
 fn closing_or_dropping_unlocks_a_shared_file_description() {
     for close in [false, true] {
         let scratch = Scratch::new("shared-lock-description");
@@ -179,10 +139,9 @@ fn rejected_multi_get_skips_key_conversion() {
 }
 
 #[test]
-fn close_drains_a_bulk_build_outside_the_partition_locks() {
+fn close_drains_a_bulk_build_outside_the_writer_stripes() {
     let engine = Engine::in_memory(Options {
         bulk_ingest_min: Some(1),
-        partitions: Some(1),
         ..Options::default()
     })
     .unwrap();
@@ -204,8 +163,8 @@ fn close_drains_a_bulk_build_outside_the_partition_locks() {
             .clone()
             .close_with(|i| {
                 if i == stripe {
-                    // A partition drain alone would let close pass this writer.
-                    assert!(engine.core.partition_at(0).state.try_write().is_ok());
+                    // A writer stripe drain alone would let close pass this writer.
+                    assert!(engine.core.writers[0].0.try_lock().is_ok());
                     assert!(matches!(
                         engine.shared.open[i].0.try_write(),
                         Err(std::sync::TryLockError::WouldBlock)
@@ -235,7 +194,7 @@ fn concurrent_closes_hold_every_stripe_then_wait_for_workers_and_the_lock() {
 
     let flush = engine.core.hooks.before_flush_build.stop();
     {
-        let mut parts = engine.core.write_all_partitions();
+        let mut parts = engine.core.lock_writers();
         engine.core.freeze_cohort(&mut parts, false);
     }
     flush.reached();
@@ -310,4 +269,36 @@ fn concurrent_closes_hold_every_stripe_then_wait_for_workers_and_the_lock() {
     );
     first_result.unwrap();
     second_result.unwrap();
+}
+
+#[test]
+fn close_waits_for_a_partly_linked_write() {
+    use crate::memtable::shared::{Stage, hooks::HOOK};
+    let engine = Engine::in_memory(Options::default()).unwrap();
+    let ks = engine.ks();
+    let (tx, rx) = mpsc::channel();
+    let (go, resume) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            HOOK.set(Some(Box::new(move |step| {
+                if step == Stage::Linked(1) {
+                    tx.send(open_stripe()).unwrap();
+                    resume.recv().unwrap();
+                }
+            })));
+            ks.put(b"key", b"value")
+        });
+        let stripe = rx.recv_timeout(HANG_GUARD).unwrap();
+        engine
+            .clone()
+            .close_with(|i| {
+                if i == stripe {
+                    assert!(engine.shared.open[i].0.try_write().is_err());
+                    go.send(()).unwrap();
+                }
+            })
+            .unwrap();
+        writer.join().unwrap().unwrap();
+    });
+    assert!(engine.shared.is_closed());
 }

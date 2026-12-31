@@ -476,7 +476,7 @@ pub fn run(args: &[String]) {
     assert_eq!(args[2], "0", "the RocksDB replay has no memory limit");
     let scale: u64 = args[3].parse().unwrap();
     assert!(scale > 0);
-    let names: Vec<CString> = args[6..]
+    let names: Vec<CString> = args[5..]
         .iter()
         .map(|n| CString::new(n.as_str()).unwrap())
         .collect();

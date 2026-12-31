@@ -17,6 +17,7 @@ pub struct ReadWorkspace {
     pub(super) decoder: Decoder,
     pub(super) position: BlockPosition,
     pub(super) gathered: ValueBuffer,
+    pub(super) expanded: Vec<u8>,
     pub(super) prefix: Vec<u8>,
     /// The key a cursor's range ends at, and whether that key is included.
     pub(super) end: Vec<u8>,
@@ -41,6 +42,7 @@ impl ReadWorkspace {
         self.scratch.capacity()
             + self.position.retained_bytes()
             + self.gathered.capacity()
+            + self.expanded.capacity()
             + self.prefix.capacity()
             + self.end.capacity()
     }
@@ -86,13 +88,13 @@ impl ReadWorkspace {
         self.decoder.decoded_bytes
     }
 
-    /// Bytes verified by CRC-32 across compressed frames loaded through this workspace.
+    /// Bytes verified by CRC-32 across frames loaded through this workspace.
     #[cfg(feature = "diagnostics")]
     pub fn crc_bytes(&self) -> u64 {
         self.decoder.crc_bytes
     }
 
-    /// Returns a frame's block, decoding and verifying it if it is compressed.
+    /// Returns a frame's block, decoding and verifying it.
     pub(in crate::run) fn load<'r>(
         &'r mut self,
         frame: &Frame<'r>,
@@ -132,6 +134,9 @@ impl ReadWorkspace {
 
     /// Releases a decoding buffer larger than `bytes`.
     pub(crate) fn trim(&mut self, bytes: usize) {
+        if self.expanded.capacity() > bytes {
+            self.expanded = Vec::new();
+        }
         if self.scratch.capacity() > bytes {
             self.scratch = Vec::new();
         }
@@ -152,7 +157,7 @@ impl Decoder {
         keys_only: bool,
         verified: bool,
     ) -> Result<usize, CorruptRun> {
-        if frame.codec != Codec::None && !verified {
+        if !verified {
             #[cfg(feature = "diagnostics")]
             {
                 self.crc_bytes += frame.checksummed_len() as u64;

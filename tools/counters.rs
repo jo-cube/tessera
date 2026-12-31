@@ -10,7 +10,7 @@
 //! [--tree] [--shared-writes] [SCENARIO...]`
 //!
 //! `--shared-writes` prints only the writes one operation makes, on an idle
-//! engine, to memory other threads share: engine-wide, per partition and
+//! engine, to memory other threads share: engine-wide and
 //! striped (`shared_writes` rows, means over repeated operations).
 //!
 //! With `--keyspaces N`, record `i` goes to keyspace `i % N`, so the same
@@ -748,13 +748,11 @@ fn run(s: &Scenario, variant: &str, settle: bool, threads: usize, flags: &Flags)
     );
     let m = diagnostics::maintenance(&engine);
     println!(
-        "waits,{name},{variant},{:.3},{},{:.3},{:.3},{},{}",
+        "waits,{name},{variant},{:.3},{},{:.3},{:.3}",
         m.writer_wait_ns as f64 / 1e9,
         background.compactions,
         m.flush_wait_ns as f64 / 1e9,
         m.memory_wait_ns as f64 / 1e9,
-        m.gate_waits,
-        m.write_locks,
     );
     if let Some(limit) = engine.stats().memory_limit {
         println!(
@@ -956,8 +954,7 @@ fn shared_writes() {
     }
     engine.flush().unwrap();
     engine.wait_for_compaction().unwrap();
-    let partitions = engine.engine_stats().partitions;
-    println!("shared_writes,operation,partitions,global,partition,striped");
+    println!("shared_writes,operation,global,striped");
     let row = |name: &str, op: &mut dyn FnMut(u32)| {
         let before = diagnostics::shared_writes();
         for i in 0..OPS {
@@ -966,9 +963,8 @@ fn shared_writes() {
         let used = diagnostics::shared_writes() - before;
         let mean = |count: u64| count as f64 / f64::from(OPS);
         println!(
-            "shared_writes,{name},{partitions},{:.2},{:.2},{:.2}",
+            "shared_writes,{name},{:.2},{:.2}",
             mean(used.global),
-            mean(used.partition),
             mean(used.striped)
         );
     };
@@ -1141,9 +1137,7 @@ fn main() {
     println!(
         "reads,scenario,variant,run_bytes,held_bytes,hit_decoded_per_get,miss_decoded_per_get,blocks_per_100_record_scan,stored_wa,raw_wa,flushes,runs,packed_slots,load_seconds,total_seconds"
     );
-    println!(
-        "waits,scenario,variant,writer_wait_s,compactions,flush_wait_s,memory_wait_s,gate_waits,write_locks"
-    );
+    println!("waits,scenario,variant,writer_wait_s,compactions,flush_wait_s,memory_wait_s");
     println!(
         "probe,scenario,variant,point,hit_probes,hit_blocks,hit_raw,miss_probes,miss_blocks,miss_raw,cursors,seek_blocks,blocks_per_100,max_waiting_rows,waiting_files,run_bytes,waiting_bytes,stored_records,superseded_record_share"
     );

@@ -9,7 +9,6 @@ use std::sync::atomic::Ordering;
 fn a_full_store_still_reports_a_dropped_keyspace() {
     let engine = Engine::in_memory(Options {
         memory_limit: Some(64 << 20),
-        partitions: Some(2),
         ..Options::default()
     })
     .unwrap();
@@ -25,10 +24,7 @@ fn a_full_store_still_reports_a_dropped_keyspace() {
     dropped(engine.write(&batch).unwrap_err());
     dropped(old.put(b"a", b"x").unwrap_err());
     dropped(old.delete(b"a").unwrap_err());
-    let other = (0..=255u8)
-        .find(|k| new.partition_of(&[*k]) != new.partition_of(b"a"))
-        .unwrap();
-    batch.put(&new, &[other], b"x");
+    batch.put(&new, b"b", b"x");
     dropped(engine.write(&batch).unwrap_err());
     let err = engine.write_each(&batch).unwrap_err();
     assert_eq!(err.unapplied_indices(), [0, 1, 2]);

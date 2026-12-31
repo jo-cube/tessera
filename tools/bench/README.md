@@ -24,7 +24,7 @@ check, start with one writer and the oracle.
 ```sh
 tools/bench/run.sh --case replay --oplog "$OPLOG" --oracle
 tools/bench/run.sh --case replay --oplog "$OPLOG" --threads 1,4 \
-  --partition plain,partitioned --memory off,tight --reps 3
+  --memory off,tight --reps 3
 ```
 
 On macOS prefix each long command with `caffeinate -i`. Repeat `--oplog`
@@ -33,7 +33,9 @@ for more inputs or use `TESSERA_BENCH_OPLOG` for a single input.
 in `identity.json`. For each cell a fresh process reads another
 decompression stream into RAM. Budget for the **entire decompressed log**,
 queues and optional oracle as well as the engine. Scaling reduces the
-operations selected after reading the log.
+operations selected after reading the log. Queues hold one 64-bit offset
+per selected operation. Replay reads its header from RAM before starting
+the operation timer, so the overall rate includes that work.
 
 ### Input and order
 
@@ -62,19 +64,24 @@ Writers can advance independently. Timestamps do not pace them.
 map before timing and checks the final values of all written and deleted
 keys and the total live count. It does not check intermediate gets.
 
+Set `TESSERA_BENCH_REPLAY_PACE_MB_S` to a positive integer to pace Tessera
+replay in decimal MB/s. Leave it unset to run flat out. All writers share
+one rate across cycles, counting each selected operation's key and value
+once, including keys for gets and deletes. Writers wait before timing the
+operation, using cumulative deadlines rounded down to milliseconds. A slow
+writer can catch up. Overall throughput includes these waits. Write latency
+and stall measurements exclude them.
+
 ### Matrix and outcomes
 
 | Setting | Meaning for Tessera |
 | --- | --- |
 | `--threads` | Writer counts, default 1 |
-| `--partition plain` (default) | `Prefix(0)` routes everything to one partition |
-| `--partition partitioned` | Whole keys unless `--rules FILE` maps a workload to `whole`, `prefix:N` or `until:BYTE` (first delimiter, decimal byte) |
 | `--memory off` (default) | No engine memory limit |
-| `--memory tight` | One unlimited writer calibrates each partition rule. Use `max(2 MiB, ceil(1.5 × drained_stored))` or set `TESSERA_BENCH_REPLAY_LIMIT` in bytes to skip calibration |
+| `--memory tight` | One unlimited writer calibrates the limit. Use `max(2 MiB, ceil(1.5 × drained_stored))` or set `TESSERA_BENCH_REPLAY_LIMIT` in bytes to skip calibration |
 | `--reps` | Passes through the matrix, default 1, reversing order each pass |
 | `--timeout` | Seconds per child, default 1800 |
 
-A limit can also change the [partition count](../../docs/options.md#partition-count).
 Use the same explicit limit for comparisons at a fixed budget. Inspect
 `limits.json`, the child CSV's actual options and each cell's JSON status.
 Empty, refused, failed and timed-out cells can leave partial metrics.
@@ -86,11 +93,14 @@ Calibration stays out of `results.csv`.
 1. `accepted_` samples state after the writers join. `ops_s` covers replay.
    Write latency includes the get in op 3. `write_wall_ns` and
    `longest_writer_stall_ns` cover the write call alone. Wait counters
-   sum across writers and can overlap.
+   sum across writers and can overlap. The `small_` metrics count write
+   calls with at most 4 MiB of user key and value combined, measure their
+   longest duration and count calls over 10 and 100 ms. These timers
+   exclude the read in op 3.
 2. `drain_` follows a flush and wait for runnable work. `drained_ops_s`
    includes that work. `drained_stored` measures run bytes at this point.
-3. `settled_` state follows up to 60 one-second samples. `settle_stable`
-   requires seven consecutive idle comparisons with unchanged run count,
+3. `settled_` state normally follows up to 60 one-second samples. `settle_stable`
+   requires seven consecutive idle comparisons by default with unchanged run count,
    run bytes, memtable and build charges. Check [drained and tidy](../README.md#checking-a-wave-catalog)
    separately. A quiet interval can precede another fold.
 4. `TESSERA_BENCH_REPLAY_TIDY=1` requests early folds if needed.
@@ -112,12 +122,20 @@ flag to disable it.
 
 | Suffix | Probe |
 | --- | --- |
+| `BLOCK_BYTES=N` | Set the engine's block size in bytes. The `block_size` metric records the requested target |
+| `QUIET_SECONDS=N` | Require 1 to 60 consecutive idle comparisons. Allow an initial sample before counting them |
+| `SAMPLE_MS=N` | Poll reported memory every 1 to 1000 ms for `sampled_peak_used` (default 1000). The series remains about once a second |
+| `LIVE=PATH` | Stream the final scan in keyspace and key order. Each row is a keyspace byte, little-endian `u32` key and value lengths, then their bytes |
 | `COUNTS=1` | Blocks and decoded bytes for sampled hits and short scans by keyspace |
 | `READS=1` | Timed gets and, with a matching scan rule, prefix scans. See `SCAN_SPECS` in [replay.py](replay.py) |
 | `SHORT_SCANS=1` with `READS` | Single-thread gets and ten-record range scans |
 | `STEADY=1` with `READS` | Read probes alongside updates to sampled keys |
-| `SPLIT=1` | [Attribute sampled frame bits](replay/frames.rs) to headers, lengths, keys and values |
+| `SPLIT=1` | [Attribute sampled frame bits](replay/frames.rs) to headers, lengths, keys and values. Segment rows include dictionary length, fingerprint and block count |
+| `BLOCKS=PATH` with `SPLIT` | Stream one CSV row per decoded block in the sampled segments, in order. Columns are segment number, layout flags, records, encoded value bytes before compression and total decoded bytes |
 | `DUMP=DIR` | Write uncompressed live data to a dedicated RAM disk. Allow room for several representations |
+
+Use a fresh path on a RAM disk or a named pipe with a reader for each
+`LIVE` and `BLOCKS` stream. Each process truncates its output files.
 
 ## A/B comparisons
 
@@ -198,7 +216,7 @@ Tessera stores using the suite options.
 | `BACKGROUND_THREADS`, `BLOCK_CACHE_MIB` | Both suites |
 | `MEMTABLE_MIB`, `MEMORY_MIB`, `RECORD_CACHE_MIB` | Synthetic suite |
 | `COMPRESSION=zstd\|fast-decode\|uncompressed` | Synthetic suite |
-| `ITEMS`, `ITEM_RULE=hashed\|until\|filter` | Item count and choice of routing and prefix filter for `items` |
+| `ITEMS`, `ITEM_RULE=plain\|filter` | Item count and prefix filter choice for `items` |
 | `REPLAY_MEMTABLE_MIB` | Replay |
 
 For the optional macOS adapter see [build.rs](build.rs) and

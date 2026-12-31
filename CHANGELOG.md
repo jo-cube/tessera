@@ -2,6 +2,85 @@
 
 ## Unreleased
 
+## 0.9.0 - 2026-12-31
+
+### Compatibility with 0.8.0
+
+**Rebuild in a fresh directory.** Keep the old binary and checkpoint.
+[Export with 0.8.0 and import with this release](docs/releases.md#moving-to-a-new-format),
+or replay the source log. The [checkpoint format](ARCHITECTURE.md#checkpoints)
+uses `CURRENT` 2, manifest 10, packed runs 9, tables 3 and dictionaries 3.
+Both directions fail with `ErrorKind::Corruption` before reading the
+manifest. For a directory named `store`, the errors are
+
+- This release opening 0.8.0 — `checkpoint file store/CURRENT is damaged: length 20 bytes where 32 are expected`
+- 0.8.0 opening this release — `checkpoint file store/CURRENT is damaged: length 32 bytes where 20 are expected`
+
+#### Application changes
+
+- Remove `PartitionKey` imports and `Options::partition_key` settings
+  (`WholeKey`, `Prefix`, `Segments` or `Custom`). All writers share one
+  ordered table. No routing rule or callback is needed. Keep using
+  [`PrefixFilter`](docs/options.md#keyspaceoptionsprefix_filter) to skip
+  files on scans.
+- `Engine::write_each` applies consecutive groups in input order. Even
+  operations that used to share a partition can become visible separately.
+  On failure, `Error::unapplied_indices()` gives the remaining suffix.
+  Use `Engine::write` for all-or-nothing updates. A batch charged above
+  `u32::MAX` bytes goes directly to sorted files with `write`, even with
+  a larger `memtable_size`.
+- Use `Engine::open_existing(dir, options)` when a checkpoint is required.
+  A missing directory, a file in its place or a missing `CURRENT` gives
+  `ErrorKind::NotFound` without creating anything. This converts to
+  `io::ErrorKind::NotFound`. Keep `Engine::open` to allow an empty start.
+- `Keyspace::options()` returns the current settings, including changes
+  through other handles. Copy them with
+  `target.keyspace_with(source.name(), source.options())?`.
+- Recheck tight memory budgets. `Stats::memory_used` includes more of the
+  cost of keyspaces and shared file headers. A limit that used to admit a
+  write can now refuse it.
+
+For tools using the unstable `diagnostics` feature, remove
+`EngineStats::partitions`, `SharedWrites::partition`, `wide_leader_wakes()`
+and the `Maintenance` fields `gate_waits`, `write_locks`, `write_lock_wait_ns`,
+`read_locks`, `read_lock_wait_ns`, `write_groups`, `grouped_writes` and
+`write_group_sizes`. The partition locks and write queues they measured
+have no equivalents.
+
+### Storage, reads and recovery
+
+- Compression can share repeated fields across neighbouring values and
+  encode repeated text, numbers and dates within a value. Tessera can
+  choose different encodings for different key ranges in one keyspace.
+  [Key order and batching](docs/guide.md#laying-out-data) affect the result.
+- Scans search a single active table. Readers can skip groups of newer
+  versions when reading an older snapshot.
+- Checkpoints can write independent files concurrently without a memory
+  limit. `CURRENT` identifies the exact manifest by checksum. Recovery
+  verifies file checksums and restores packed files without decoding
+  every record. Blocks and value pages still have checksums on access.
+- Fixed cases where reopening with a smaller write buffer could leave
+  flushes blocked, or a bulk load could keep using an outdated dictionary.
+  Training leaves room for writers and can retry when they pause.
+
+### Gains and costs
+
+We compared in-memory stores on public data with default options. After
+packing finished, 0.8.0 needed 2.6× as much space for timetable departures,
+1.6× for adverse event reports and about 1.2× for both scholarly works
+and vulnerability records. Company facts took the same space. Random
+masks took 5% more with this release. With four writers, Tessera usually
+accepted 1.4–2.5× as many rows per second as 0.8.0. For large text
+documents, throughput was unchanged or up to 10% lower. With one writer,
+gains were smaller, reaching about 1.5× at most. At rest, reads were
+about as fast or faster for many small structured records. They took
+1.1–1.6× as long for departures, works, event reports and random masks.
+Alongside steady writes, reads were usually faster, but single reads of
+departures and random masks took 1.2–1.4× as long. Loads usually used
+1.2–1.7× as much CPU time as 0.8.0 and up to 4× for the largest
+documents. Peak memory during loading reached 1.5× that of 0.8.0.
+Packing finishes later because some work waits for a lull in writes.
+
 ## 0.8.0 - 2026-12-23
 
 **Rebuild existing stores in a fresh directory before switching to 0.8.0.**

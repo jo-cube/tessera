@@ -12,7 +12,6 @@ fn ingestion_with_continuous_writers(memory_limit: Option<usize>) {
     for threads in [1, 2, 4] {
         for pending in 1..=2 {
             let engine = Engine::in_memory(Options {
-                partitions: Some(4),
                 memtable_size: 4096,
                 memory_limit,
                 background_threads: threads,

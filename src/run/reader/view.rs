@@ -16,7 +16,7 @@ impl<'a> RunView<'a> {
     /// The `(records, payload_bytes)` of `block` if every record has
     /// a value, or `None`. Views of borrowed bytes report
     /// `None` for every block.
-    pub(in crate::run) fn settled_block(self, block: usize) -> Option<(usize, usize)> {
+    pub(crate) fn settled_block(self, block: usize) -> Option<(usize, usize)> {
         self.settled.and_then(|counts| counts.block(block))
     }
 
@@ -25,19 +25,6 @@ impl<'a> RunView<'a> {
     /// block is settled.
     pub(in crate::run) fn copies_forward(self) -> bool {
         self.settled.is_some() && self.slice.is_none()
-    }
-
-    /// Returns the decoded length of the largest block, which is the most a
-    /// reader of this run must hold for one block. A view of a [`Run`] reads
-    /// the length recorded when the run was built or validated; a view of
-    /// borrowed bytes checks every frame header without decoding.
-    pub fn largest_block_len(self) -> Result<usize, CorruptRun> {
-        if let Some(largest) = self.largest_block {
-            return Ok(largest);
-        }
-        (0..self.table.len()).try_fold(0, |largest, block| {
-            Ok(largest.max(self.frame(block)?.decoded_len))
-        })
     }
 
     /// Returns the bytes used by the table and key area.

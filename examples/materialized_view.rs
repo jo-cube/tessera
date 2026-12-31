@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use tessera::{Engine, Keyspace, Options, PartitionKey, Snapshot, WriteBatch};
+use tessera::{Engine, Keyspace, Options, Snapshot, WriteBatch};
 
 const CUSTOMERS: [&str; 4] = ["ada", "grace", "katherine", "margaret"];
 const INITIAL_PER_CUSTOMER: u32 = 50;
@@ -136,12 +136,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut options = Options::default();
     options.record_cache_size = 4 << 20;
-    // Every key starts with its customer (`ada/...`): each customer scan
-    // stays on one partition. A poll can update several partitions.
-    options.partition_key = PartitionKey::Segments {
-        delim: b'/',
-        count: 1,
-    };
     let engine = Engine::open(&dir, options)?;
     let (rows, by_status, agg) = open_view(&engine)?;
 

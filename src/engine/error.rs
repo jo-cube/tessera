@@ -28,6 +28,8 @@ pub enum ErrorKind {
     KeyspaceDropped,
     /// The keyspace belongs to another engine.
     UnknownKeyspace,
+    /// [`Engine::open_existing`](crate::Engine::open_existing) found no committed checkpoint.
+    NotFound,
     /// Another engine or process holds the directory's `LOCK`.
     Locked,
     /// A filesystem or thread startup failure.
@@ -37,7 +39,7 @@ pub enum ErrorKind {
     Corruption,
     /// The engine was closed.
     Stopped,
-    /// A worker failed, a write-queue applier panicked, or a write or
+    /// A worker failed, or a write or
     /// checkpoint was refused because an earlier panic stopped background
     /// work.
     Background,
@@ -209,7 +211,7 @@ impl From<Error> for io::Error {
                 io::ErrorKind::InvalidInput
             }
             ErrorKind::MemoryLimit => io::ErrorKind::OutOfMemory,
-            ErrorKind::KeyspaceDropped => io::ErrorKind::NotFound,
+            ErrorKind::KeyspaceDropped | ErrorKind::NotFound => io::ErrorKind::NotFound,
             ErrorKind::Locked => io::ErrorKind::ResourceBusy,
             ErrorKind::Corruption => io::ErrorKind::InvalidData,
             ErrorKind::Stopped | ErrorKind::Background => io::ErrorKind::Other,
@@ -226,7 +228,7 @@ impl From<UpdateError> for Error {
             UpdateError::MemoryLimit { .. } => ErrorKind::MemoryLimit,
             UpdateError::KeyspaceDropped => ErrorKind::KeyspaceDropped,
             UpdateError::Stopped => ErrorKind::Stopped,
-            UpdateError::Worker | UpdateError::ApplierPanicked => ErrorKind::Background,
+            UpdateError::Worker => ErrorKind::Background,
         };
         Self::new(kind, error.to_string())
     }

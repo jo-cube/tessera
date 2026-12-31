@@ -25,128 +25,6 @@ pub(crate) fn segments_slice(bytes: &[u8], delim: u8, count: usize) -> Option<&[
     None
 }
 
-/// Which bytes of a key route it to a memtable partition: the engine-wide
-/// rule set by [`Options::partition_key`].
-///
-/// The engine hashes the routing bytes, never the keyspace name or ID, so
-/// keys sharing them land in one partition across all keyspaces. A key the
-/// rule does not fit (shorter than [`Prefix`](Self::Prefix), with fewer than
-/// `count` occurrences of `delim` in [`Segments`](Self::Segments), or where
-/// [`Custom`](Self::Custom) returns `None` or a length past the key) is routed
-/// by its whole key instead.
-///
-/// The rule governs memtable partitioning only; it does not affect persisted
-/// runs or run-level filters (see [`PrefixFilter`]). It decides what one
-/// partition can serve alone:
-///
-/// - A [`WriteBatch`] whose keys share routing bytes can use one partition's
-///   write queue. Rotation and ingestion can still involve other partitions.
-/// - [`Reader::prefix`] reads one partition when its prefix contains a
-///   complete partition key, and [`Reader::range`] when the longest common
-///   prefix of its two bounds does. Other scans, and every scan under
-///   [`WholeKey`](Self::WholeKey), read all partitions.
-///
-/// # Examples
-///
-/// ```
-/// use tessera::{Engine, Options, PartitionKey};
-///
-/// // Keys look like `user42/orders/17`: route by the part before the first `/`.
-/// let mut options = Options::default();
-/// options.partition_key = PartitionKey::Segments { delim: b'/', count: 1 };
-/// let engine = Engine::in_memory(options)?;
-/// let orders = engine.keyspace("orders")?;
-/// orders.put(b"user42/orders/17", b"open")?;
-/// // No `/`: routed by the whole key.
-/// orders.put(b"version", b"1")?;
-///
-/// // A scan of `user42/` reads one partition.
-/// let mut reader = engine.reader();
-/// let mut scan = reader.prefix(&orders, b"user42/");
-/// assert_eq!(scan.next()?.map(|(key, _)| key.to_vec()), Some(b"user42/orders/17".to_vec()));
-/// # Ok::<(), tessera::Error>(())
-/// ```
-#[derive(Clone, Copy, Debug, Default)]
-#[non_exhaustive]
-pub enum PartitionKey {
-    /// The whole key (the default). Point writes and lookups spread across
-    /// partitions; prefix and range scans read all partitions.
-    #[default]
-    WholeKey,
-    /// The first `n` bytes of the key.
-    Prefix(usize),
-    /// The bytes before the `count`-th occurrence of `delim` (`count >= 1`).
-    Segments {
-        /// The delimiter byte separating segments.
-        delim: u8,
-        /// How many leading segments form the partition key (at least 1).
-        count: usize,
-    },
-    /// A pure function of the key returning the length of its partition key
-    /// (the engine hashes the key's first `n` bytes), or `None` if the key has
-    /// none. If it returns `n` for a scan prefix, it must return `n` for every
-    /// key starting with that prefix, or scans may miss keys.
-    ///
-    /// Equality compares function addresses (see [`std::ptr::fn_addr_eq`]).
-    Custom(fn(&[u8]) -> Option<usize>),
-}
-
-impl PartialEq for PartitionKey {
-    fn eq(&self, other: &Self) -> bool {
-        match (*self, *other) {
-            (Self::Prefix(a), Self::Prefix(b)) => a == b,
-            (
-                Self::Segments {
-                    delim: da,
-                    count: ca,
-                },
-                Self::Segments {
-                    delim: db,
-                    count: cb,
-                },
-            ) => da == db && ca == cb,
-            (Self::WholeKey, Self::WholeKey) => true,
-            (Self::Custom(a), Self::Custom(b)) => std::ptr::fn_addr_eq(a, b),
-            _ => false,
-        }
-    }
-}
-impl Eq for PartitionKey {}
-
-impl PartitionKey {
-    /// The routing bytes the rule finds in `bytes`, or `None` if it finds none.
-    pub(crate) fn slice(self, bytes: &[u8]) -> Option<&[u8]> {
-        match self {
-            Self::WholeKey => None,
-            Self::Prefix(n) => bytes.get(..n),
-            Self::Segments { delim, count } => segments_slice(bytes, delim, count),
-            Self::Custom(f) => f(bytes).and_then(|n| bytes.get(..n)),
-        }
-    }
-
-    /// The partition of `key` among `count`: its routing bytes hashed, or the
-    /// whole key hashed when the rule finds none.
-    pub(super) fn partition_of(self, key: &[u8], count: usize) -> usize {
-        if count <= 1 {
-            return 0;
-        }
-        let routed = self.slice(key).unwrap_or(key);
-        (crate::run::key_hash(routed) as usize) % count
-    }
-
-    /// The one partition holding every key that starts with `prefix`, or
-    /// `None` if they may lie in any. A key the rule does not fit cannot start
-    /// with a prefix it fits, so whole-key routing never hides one.
-    pub(super) fn scan_partition(self, prefix: Option<&[u8]>, count: usize) -> Option<usize> {
-        if count <= 1 {
-            return Some(0);
-        }
-        prefix
-            .and_then(|prefix| self.slice(prefix))
-            .map(|s| (crate::run::key_hash(s) as usize) % count)
-    }
-}
-
 /// Which prefix of a key a keyspace indexes in its runs' prefix Bloom filters:
 /// the per-keyspace rule set through [`KeyspaceOptions`].
 ///
@@ -397,7 +275,7 @@ pub(super) struct KeyspaceState {
     pub(super) dictionaries: Arc<crate::run::DictionaryContext>,
     pub(super) name: Arc<str>,
 
-    /// Cleared when the keyspace is dropped; read lock-free under a partition lock.
+    /// Cleared when the keyspace is dropped; read lock-free under a writer stripe.
     pub(super) live: Arc<std::sync::atomic::AtomicBool>,
     /// Canonical [`PrefixFilter::tag`] for this keyspace; shared with its
     /// handles so scans read the current rule lock-free.
@@ -406,7 +284,11 @@ pub(super) struct KeyspaceState {
 
 impl KeyspaceState {
     pub(super) fn dictionary_storage(&self) -> usize {
-        self.dictionaries.active().map_or(0, |d| d.bytes.len())
+        self.dictionaries
+            .current()
+            .iter()
+            .map(|d| d.stored_len())
+            .sum()
     }
 
     pub(super) fn prefix_filter(&self) -> PrefixFilter {
@@ -428,6 +310,21 @@ impl SharedState {
     /// The live keyspace `id`, or [`UpdateError::KeyspaceDropped`].
     pub(super) fn keyspace(&self, id: u32) -> Result<&KeyspaceState, UpdateError> {
         self.keyspaces.get(&id).ok_or(UpdateError::KeyspaceDropped)
+    }
+
+    /// Charge the two map entries, live ID and shared allocations for each
+    /// live keyspace. The maps do not expose their unused node capacity.
+    pub(super) fn refresh_directory(&mut self) {
+        self.live_ids = self.keyspaces.keys().copied().collect();
+        let entry = size_of::<(u32, KeyspaceState)>()
+            + size_of::<(Arc<str>, u32)>()
+            + size_of::<u32>()
+            + size_of::<crate::run::DictionaryContext>()
+            + size_of::<AtomicBool>()
+            + size_of::<AtomicU64>()
+            + 4 * 2 * size_of::<usize>(); // Arc counts for name, context and two flags.
+        let names = self.names.keys().map(|name| name.len()).sum::<usize>();
+        self.directory.resize(self.keyspaces.len() * entry + names);
     }
 
     /// Creates keyspace `name` with the next ID.
@@ -459,7 +356,7 @@ impl SharedState {
         self.names.insert(Arc::clone(&name), id);
         self.keyspaces
             .insert(id, KeyspaceState::new(name, prefix_filter));
-        self.live_ids = self.keyspaces.keys().copied().collect();
+        self.refresh_directory();
         dir_version.fetch_add(1, Ordering::Release);
         Ok(id)
     }
@@ -473,7 +370,7 @@ impl SharedState {
             .remove(&id)
             .expect("named keyspaces are live");
         space.live.store(false, Ordering::Release);
-        self.live_ids = self.keyspaces.keys().copied().collect();
+        self.refresh_directory();
         dir_version.fetch_add(1, Ordering::Release);
         true
     }
@@ -484,7 +381,7 @@ impl Core {
     /// was live. Snapshots keep what they hold. Its memtable records stay
     /// charged until the next flush leaves them out.
     ///
-    /// Holding every partition lock and the state lock keeps any in-flight
+    /// Holding every writer stripe and the state lock keeps any in-flight
     /// write from reading or publishing after this; a batch built outside the
     /// lock checks its keyspaces when it publishes. It does not wait for a
     /// flush or compaction in progress: each checks the keyspace under the
@@ -493,7 +390,7 @@ impl Core {
         if !self.read_shared().names.contains_key(name) {
             return false;
         }
-        let _parts = self.write_all_partitions();
+        let _parts = self.lock_writers();
         let mut shared = self.write_shared();
         let Some(&id) = shared.names.get(name) else {
             return false;

@@ -4,7 +4,7 @@
 //! moment: its [`Mode`], every frozen [`Table`], every keyspace, and the watch
 //! over the active table ([`Tail`]).
 //!
-//! Lock order is partitions, shared metadata, pool, cohort queue. A worker
+//! Lock order is writer stripes, shared metadata, pool, cohort queue. A worker
 //! never holds the pool while choosing cuts, building a file, training a
 //! dictionary or releasing a replaced picture.
 //!
@@ -39,17 +39,12 @@ use tail::{TAIL_PERIOD, Tail, TailWatch};
 mod tests;
 
 impl Pool {
-    pub(super) fn new(
-        options: &Options,
-        chunks: &ChunkPool,
-        parts: usize,
-        step: &mut usize,
-    ) -> (Box<Self>, usize) {
+    pub(super) fn new(options: &Options, chunks: &ChunkPool) -> (Box<Self>, usize) {
         let mut limits = Limits::new(options.memtable_size as u64, options.background_threads);
         let budget = options.memory_limit.map(|limit| {
             let share = (limit / 12).min(320 << 20);
             let deletes = (limit / 64).clamp(512 << 10, 8 << 20).min(limit / 16);
-            chunks.limit_arena(limit, parts);
+            chunks.limit_arena(limit, STRIPES);
             chunks.ledger().configure_limits(
                 share,
                 0,
@@ -57,7 +52,6 @@ impl Pool {
                 deletes,
                 chunks.reserve_limit(),
             );
-            *step = (*step).min((limit / (384 * parts)).max(1));
 
             let b = Budget::new(chunks, options.block_size, limit);
             limits.table = limits.table.min(limit as u64);
@@ -78,6 +72,7 @@ impl Pool {
                 large: Mutex::new(()),
                 work: Condvar::new(),
                 done: Condvar::new(),
+                pacing: AtomicU64::new(0),
                 published: AtomicU64::new(0),
                 pictures: Mutex::default(),
                 tail_period: TAIL_PERIOD,
@@ -86,12 +81,15 @@ impl Pool {
                 hooks: Default::default(),
                 state: Mutex::new(State {
                     planner: Planner::new(limits),
+                    directory: chunks.ledger().charge(Account::Directory, 0),
                     tables: BTreeMap::new(),
                     spaces: BTreeMap::new(),
                     deadlines: std::collections::BTreeSet::new(),
                     tidies: std::collections::BTreeSet::new(),
                     train_check: std::collections::BTreeSet::new(),
+                    deferred: BTreeMap::new(),
                     training: false,
+                    issued: 0,
                     reserved: 0,
                     mode: Mode::Working,
                     tail: Tail::Off,
@@ -120,7 +118,10 @@ pub(super) struct Pool {
     pictures: Mutex<Pictures>,
     /// Wakes a worker: there is something to do, or a new deadline.
     work: Condvar,
-    /// Wakes writers that wait for memory, and whoever waits for the pool.
+    /// Gather pacing the active table, or zero. Changes under the pool
+    /// lock. A writer checks this before it joins either queue.
+    pacing: AtomicU64,
+    /// Wakes writers that wait for memory or progress, and pool waiters.
     done: Condvar,
     /// All writes through this sequence are in the catalogs.
     published: AtomicU64,
@@ -166,6 +167,7 @@ impl Pictures {
 
 struct State {
     planner: Planner,
+    directory: crate::ledger::Charge,
     tables: BTreeMap<Id, Table>,
     spaces: BTreeMap<u32, Space>,
     /// When to ask whether each keyspace has fallen silent.
@@ -174,7 +176,11 @@ struct State {
     tidies: std::collections::BTreeSet<(Instant, u32)>,
     /// Keyspaces to ask whether a dictionary training is due, one at a time.
     train_check: std::collections::BTreeSet<u32>,
+    /// One more look per keyspace when the pool has its writer room back.
+    deferred: BTreeMap<u32, usize>,
     training: bool,
+    /// Bytes requested since the pacing gather was chosen.
+    issued: usize,
     /// Memory set aside for the tasks under way, beside what they have charged
     /// already. Kept until retired pictures and the worker's scratch have dropped.
     reserved: usize,
@@ -235,8 +241,7 @@ pub(super) struct Space {
 /// postpone a quiet space only until this watch expires.
 struct Silence {
     at: Instant,
-    until: Instant,
-    through: u64,
+    deferred: bool,
 }
 
 impl Space {
@@ -290,6 +295,13 @@ enum Task {
 const SILENCE: Duration = Duration::from_secs(1);
 
 impl State {
+    /// The live catalog entries and the planner map that indexes them.
+    fn refresh_directory(&mut self) {
+        let entry = size_of::<(u32, Space)>() + size_of::<(u32, Arc<Picture>)>();
+        self.directory
+            .resize(self.spaces.len() * entry + self.planner.space_bytes());
+    }
+
     fn writing(
         &mut self,
         core: &Core,
@@ -313,12 +325,12 @@ impl State {
                     tidy: None,
                 },
             );
+            self.refresh_directory();
         }
         let space = self.spaces.get_mut(&id).unwrap();
         let previous = space.silence.replace(Silence {
             at: now + SILENCE,
-            until: now + TAIL_PERIOD,
-            through: core.current_seq(),
+            deferred: false,
         });
         if let Some((at, _)) = space.tidy.take() {
             self.tidies.remove(&(at, id));
@@ -330,7 +342,7 @@ impl State {
         self.planner.set_writers(id, writers);
     }
 
-    fn quiet(&mut self, now: Option<Instant>, growing: Option<u64>) {
+    fn quiet(&mut self, now: Option<Instant>, tail_pending: bool) {
         while let Some(&(deadline, id)) = self.deadlines.first() {
             if now.is_some_and(|now| deadline > now) {
                 break;
@@ -338,14 +350,16 @@ impl State {
             self.deadlines.pop_first();
             let space = self.spaces.get_mut(&id).unwrap();
             let mut watch = space.silence.take().unwrap();
-            // A slow stream can fill the next table over several checks.
-            // Require both a substantial active tail and fresh writes.
-            if let (Some(now), Some(through)) = (now, growing)
-                && now < watch.until
-                && through != watch.through
+            // Give the active tail one chance to join the last gather.
+            // The watch may first notice silence on its next check, then
+            // needs a full tail period. Bound the delay even if other
+            // keyspaces keep writing into the same table.
+            if let Some(now) = now
+                && tail_pending
+                && !watch.deferred
             {
-                watch.through = through;
-                watch.at = (now + SILENCE).min(watch.until);
+                watch.deferred = true;
+                watch.at = now + SILENCE + TAIL_PERIOD;
                 self.deadlines.insert((watch.at, id));
                 space.silence = Some(watch);
                 continue;
@@ -388,16 +402,33 @@ impl State {
         }
     }
 
+    fn at_rest(&self, own: usize) -> bool {
+        self.reserved == own
+            && self.deadlines.is_empty()
+            && self.tables.is_empty()
+            && matches!(self.tail, Tail::Off)
+    }
+
+    fn next_training(&self) -> Option<u32> {
+        self.train_check.first().copied().or_else(|| {
+            if self.at_rest(0) {
+                self.deferred.keys().next().copied()
+            } else {
+                None
+            }
+        })
+    }
+
     fn is_idle(&self) -> bool {
         self.reserved == 0
             && !matches!(self.tail, Tail::Checking)
             && (self.parked()
-                || self.planner.idle() && !self.training && self.train_check.is_empty())
+                || self.planner.idle() && !self.training && self.next_training().is_none())
     }
 
     /// Whether a worker could begin something, memory permitting.
     fn has_work(&self) -> bool {
-        self.planner.ready() || !self.training && !self.train_check.is_empty()
+        self.planner.ready() || !self.training && self.next_training().is_some()
     }
 
     /// Whether a deadline comes before anyone wakes up.
@@ -471,13 +502,42 @@ impl State {
         let Some(space) = self.spaces.get(&id) else {
             return;
         };
-        let active = space.context.active().map(|d| d.id);
-        let stale = space.catalog.pin().stale_dict_stripes(active);
+        let active = space.context.current();
+        let stale = space.catalog.pin().stale_dict_stripes(&active);
         self.planner.set_stale(id, &stale);
     }
 }
 
 impl Pool {
+    /// Reserve a place by starting byte, once per request. A request
+    /// larger than one share can pass as soon as its first byte fits.
+    pub(super) fn pace(&self, core: &Core, charge: usize) {
+        let id = self.pacing.load(Ordering::Acquire);
+        if id == 0 {
+            return;
+        }
+        let mut s = self.lock();
+        if self.pacing.load(Ordering::Relaxed) != id {
+            return;
+        }
+        let start = s.issued;
+        s.issued = start.saturating_add(charge);
+        #[cfg(feature = "diagnostics")]
+        let mut wait = None;
+        while self.pacing.load(Ordering::Relaxed) == id
+            && !core.is_closing()
+            && !s.stop
+            && !s.failed()
+            && s.planner
+                .gather_allowance(id)
+                .is_some_and(|limit| start >= limit)
+        {
+            #[cfg(feature = "diagnostics")]
+            wait.get_or_insert_with(|| core.resources.waiting());
+            s = usable(self.done.wait(s));
+        }
+    }
+
     pub(super) fn wake_writers(&self) {
         drop(self.lock());
         self.done.notify_all();
@@ -546,10 +606,8 @@ impl Pool {
             self.set_tail(&mut s, Tail::Off);
         }
         let now = Instant::now();
-        let size = cohort
-            .tables()
-            .map(|t| (t.memory().payload + t.len() * crate::run::RECORD_INPUT_OVERHEAD) as u64)
-            .sum();
+        let t = &cohort.table;
+        let size = (t.memory().payload + t.len() * crate::run::RECORD_INPUT_OVERHEAD) as u64;
         // Recovery can also enqueue the active tail after a full queue.
         // Backlog at handover measures whether this machine can keep up.
         let writers = if s.planner.idle() {
@@ -564,11 +622,17 @@ impl Pool {
             s.writing(core, id, live, now, writers);
         }
         let job = s.planner.add_table(size);
+        if self.budget.is_none()
+            && let Some(id) = s.planner.blocking_gather()
+        {
+            s.issued = 0;
+            self.pacing.store(id, Ordering::Release);
+        }
         s.tables.insert(
             job,
             Table {
-                // Freeze still owns all partition locks. Even a wide write
-                // reserves its sequences under those locks.
+                // Freeze still owns all writer stripes. All rows in this table
+                // have a final stamp by this point.
                 through,
                 cohort,
                 built: Built::Uncut,
@@ -578,7 +642,7 @@ impl Pool {
         self.work.notify_one();
     }
 
-    /// The caller holds the touched partitions and shared metadata and
+    /// The caller holds all writer stripes and shared metadata and
     /// has drained all older cohorts. Swap the pictures under a single
     /// lock so even a lock-free cut sees the entire batch or none of it.
     pub(super) fn ingest(
@@ -586,17 +650,16 @@ impl Pool {
         core: &Core,
         shared: &SharedState,
         batches: Vec<(u32, catalog::Batch)>,
-        commit: impl FnOnce(u64),
     ) -> Result<(u64, Vec<Arc<Picture>>), UpdateError> {
         let _witness = Witness(self, core);
         let mut s = self.lock();
         // The pool can fail between the last admission and taking its
         // lock. Check under the lock before spending a sequence.
         self.check_locked(core, &mut s)?;
-        let Some(seq) = core.try_alloc_seqs(1) else {
+        if core.current_seq() == Clock::MAX {
             drop(s);
             panic!("{SEQUENCES}");
-        };
+        }
         let mut retired = Vec::with_capacity(batches.len());
         let mut next = Vec::with_capacity(batches.len());
         let now = Instant::now();
@@ -610,9 +673,14 @@ impl Pool {
                 space.published_high = space.high.clone();
             }
             let size = batch.report(id).0.size;
-            if core.encoding.codec == Codec::Zstd {
+            let stale = if core.encoding.codec == Codec::Zstd {
                 space.context.arrive(size);
-            }
+                let active = space.context.current();
+                s.train_check.insert(id);
+                batch.has_stale_run(&active)
+            } else {
+                false
+            };
             let (table, stripe) = s.planner.ingest(id, size, above);
             let catalog = &mut s.spaces.get_mut(&id).unwrap().catalog;
             retired.push(
@@ -621,19 +689,22 @@ impl Pool {
                     .expect("ordered ingestion"),
             );
             next.push((id, catalog.pin()));
-            if core.encoding.codec == Codec::Zstd {
-                s.train_check.insert(id);
+            if stale {
+                // Training may already have refreshed the previous stripe
+                // while the writer was building its extension.
+                s.refresh_stale(core, id);
             }
         }
         let mut pictures = self.pictures.lock().unwrap();
         for (id, picture) in next {
             pictures.insert(id, picture);
         }
-        commit(seq);
+
         // Pin steps 1 and 5. Only extend an unbroken published prefix.
         // A disjoint put may have taken an earlier sequence and still
         // need its table. Publish coverage after invalidating old pictures.
         core.gates.dir_version.fetch_add(1, Ordering::Release);
+        let seq = core.clock.draw(1).expect(SEQUENCES);
         if self.published.load(Ordering::Relaxed) == seq - 1 {
             self.published.store(seq, Ordering::Release);
         }
@@ -708,7 +779,10 @@ impl Pool {
         #[cfg(test)]
         self.hooks.under_lock.run(());
         s.planner.drop_space(id);
+        s.refresh_directory();
+        self.advance_writers(&s);
         s.train_check.remove(&id);
+        s.deferred.remove(&id);
         if let Some((at, _)) = space.tidy {
             s.tidies.remove(&(at, id));
         }
@@ -752,7 +826,7 @@ impl Pool {
         }
         if !s.failed() {
             s.unpark();
-            s.quiet(None, None);
+            s.quiet(None, false);
             self.work.notify_one();
         }
         while !s.is_idle() && !s.failed() && !s.stop {
@@ -774,7 +848,7 @@ impl Pool {
             return Ok(false);
         }
         let before = s.status.compactions;
-        s.quiet(Some(at), None);
+        s.quiet(Some(at), false);
         drop(s);
         self.settle(core)?;
         Ok(self.lock().status.compactions > before)
@@ -840,8 +914,8 @@ impl Pool {
         #[cfg(test)]
         let now = s.frozen_time.unwrap_or(now);
         if !s.deadlines.is_empty() || !s.tidies.is_empty() {
-            let growing = (!matches!(s.tail, Tail::Off)).then(|| core.current_seq());
-            s.quiet(Some(now), growing);
+            let tail_pending = !matches!(s.tail, Tail::Off);
+            s.quiet(Some(now), tail_pending);
         }
         if let Tail::Armed(watch) = s.tail
             && now >= watch.next_check
@@ -850,14 +924,27 @@ impl Pool {
             return Some(Task::Tail(watch));
         }
         let mut drain = false;
+        let mut defer = false;
         if let Some(b) = self.budget {
             let used = core.chunks.ledger().totals().used();
-            let left = b.usable.saturating_sub(used).saturating_sub(s.reserved);
+            let free = b.usable.saturating_sub(used);
+            let left = free.saturating_sub(s.reserved);
+            // Wait for promised build space before asking for a trial.
+            // A flush must still be able to claim the next piece.
+            if !s.training
+                && !s.train_check.is_empty()
+                && s.reserved != 0
+                && left < dictionaries::FIRST_ROOM + b.training_reserve
+            {
+                #[cfg(test)]
+                self.hooks.on_training_wait.run(());
+                defer = true;
+            }
             scratch.limit_gather(b.cache);
             if left < b.slot && s.has_work() {
-                // Only wait for work already in flight, never for
-                // writers or for a reader to release a picture.
-                if s.reserved != 0 {
+                // Wait only for builds. A trainer already pays for its
+                // workspace and can lend its slot to the last builder.
+                if s.reserved > usize::from(s.training) * b.slot {
                     return None;
                 }
                 // With no sibling, let the output occupy the open
@@ -866,12 +953,12 @@ impl Pool {
                 let fixed = b.piece.max(crate::chunk::CHUNK_BYTES)
                     + scratch_bytes(core.target_block_compressed, core.memory_limit);
                 drain = !s.tables.is_empty();
-                if !drain && left < fixed {
+                if !drain && free < fixed {
                     s.mode = Mode::Parked;
                     self.done.notify_all();
                     return None;
                 }
-                scratch.limit_gather(b.cache.min(left.saturating_sub(fixed)));
+                scratch.limit_gather(b.cache.min(free.saturating_sub(fixed)));
             }
             s.unpark();
         }
@@ -879,7 +966,8 @@ impl Pool {
         // for flushes and merges, or when there is nothing else to do.
         let spare = s.planner.stop().is_none() && s.planner.running() + 1 < core.background_threads;
         let training = |s: &mut State| {
-            let id = (!s.training).then(|| s.train_check.pop_first())??;
+            let id = (!defer && !s.training).then(|| s.next_training())??;
+            s.train_check.remove(&id);
             s.training = true;
             Some(Task::Train(id))
         };
@@ -1045,6 +1133,7 @@ impl Pool {
 
     /// Wakes all who wait for the pool, once its mode says that it failed.
     fn tell_failure(&self, core: &Core) {
+        self.pacing.store(0, Ordering::Release);
         core.cohorts.set_failed(true);
         self.done.notify_all();
     }
@@ -1052,26 +1141,60 @@ impl Pool {
     fn train_space(&self, core: &Core, id: u32) -> Result<(), CompactionError> {
         // Claim against one publication. A later flush must count towards
         // the next training even if this worker has yet to start sampling.
-        let job = {
-            let s = self.lock();
-            s.spaces.get(&id).and_then(|space| {
+        let (job, at_rest) = {
+            let mut s = self.lock();
+            let at_rest = self.budget.is_some_and(|b| s.at_rest(b.slot));
+            let retry = if at_rest {
+                s.deferred.remove(&id)
+            } else {
+                None
+            };
+            let job = s.spaces.get(&id).and_then(|space| {
+                // A published piece can still hold its dispatch slot while
+                // dropping inputs. Its remaining bytes are already charged.
+                let reserved = self.budget.map_or(0, |b| {
+                    if at_rest {
+                        // Keep a flush slot in case writes resume.
+                        b.slot
+                    } else {
+                        (s.planner.running() * b.slot).saturating_add(b.training_reserve)
+                    }
+                });
                 core.claim_training(
                     space.catalog.pin(),
                     space.context.clone(),
                     space.live.clone(),
                     space.silence.is_none(),
+                    dictionaries::TrainingRoom {
+                        reserved,
+                        at_rest,
+                        retry,
+                    },
                 )
-            })
+            });
+            (job, at_rest)
         };
         let claimed = job.is_some();
+        let short = job.as_ref().and_then(|job| job.short);
         let changed = job.map_or(Ok(false), |job| core.train(job))?;
         let mut s = self.lock();
         s.training = false;
         // Much can arrive during a training. Gathers then wait for the next.
-        let again = s.spaces.get(&id).is_some_and(|space| {
+        let due = s.spaces.get(&id).is_some_and(|space| {
             let still = space.silence.is_none();
-            claimed && dictionaries::due(&space.context, &space.catalog.pin(), still).is_some()
+            (claimed || self.budget.is_some() && !at_rest)
+                && dictionaries::due(&space.context, &space.catalog.pin(), still).is_some()
         });
+        if !at_rest && self.budget.is_some() && s.spaces.contains_key(&id) {
+            if let Some(bytes) = short {
+                s.deferred.insert(id, bytes);
+            } else if claimed {
+                s.deferred.remove(&id);
+            } else if due {
+                s.deferred.insert(id, 0);
+            }
+        }
+        let again = claimed && due;
         if again {
             s.train_check.insert(id);
         }
@@ -1129,14 +1252,13 @@ impl Pool {
         let space = &s.spaces[&id];
         let work = space.catalog.take(piece).map_err(catalog_error)?;
         let bottom = work.is_bottom();
-        let dictionary = space.context.active();
+        let captured = space.context.current();
         let prefix = space.prefix_rule();
-        let captured = dictionary.as_ref().map(|d| d.id);
         drop(s);
         drop(old);
         let output = work
-            .build_with(&core.chunks, scratch, prefix, || {
-                packed(core, dictionary.as_ref(), bottom, prefix)
+            .build_with(&core.chunks, scratch, prefix, &captured, |dictionary| {
+                packed(core, dictionary, bottom, prefix)
             })
             .map_err(data_error)?;
         #[cfg(any(test, feature = "diagnostics"))]
@@ -1157,8 +1279,7 @@ impl Pool {
             self.show(id, &space.catalog);
             // Pin step 5. Invalidate a cached picture after the swap.
             core.gates.dir_version.fetch_add(1, Ordering::Release);
-            let dict_raced =
-                piece.kind != Kind::Merge && space.context.active().map(|d| d.id) != captured;
+            let dict_raced = piece.kind != Kind::Merge && !space.context.current().same(&captured);
             #[cfg(any(test, feature = "diagnostics"))]
             {
                 #[cfg(feature = "diagnostics")]
@@ -1206,7 +1327,18 @@ impl Pool {
         }
     }
 
+    fn advance_writers(&self, s: &State) {
+        let id = self.pacing.load(Ordering::Relaxed);
+        if id != 0 {
+            if s.planner.stop() != Some(planner::Stop::Waiting) || s.planner.plan(id).is_none() {
+                self.pacing.store(0, Ordering::Release);
+            }
+            self.done.notify_all();
+        }
+    }
+
     fn changed(&self, s: &mut State) {
+        self.advance_writers(s);
         if s.is_idle() {
             // The last piece can leave a reservation or training behind.
             // Count the pass once at the actual transition to idle.

@@ -17,7 +17,7 @@ impl Core {
     /// core alone.
     fn put(&self, key: &[u8], value: &[u8]) -> Result<u64, UpdateError> {
         let (id, live) = self.test_keyspace();
-        self.update(self.partition_of(key), id, &live, key, Value::Bytes(value))
+        self.update(id, &live, key, Value::Bytes(value))
     }
 
     /// Keyspace "test"'s ID and live flag, creating it if needed.
@@ -44,7 +44,6 @@ fn estimates(progress: &Ledger) -> (usize, usize) {
 fn an_impossible_request_does_not_flush_unrelated_data() {
     let engine = Engine::in_memory(Options {
         memory_limit: Some(8 << 20),
-        partitions: Some(1),
         ..Options::default()
     })
     .unwrap();
@@ -112,7 +111,6 @@ fn workspace_allowances_saturate() {
 fn fixture(rounds: u8) -> Engine {
     let engine = Engine::in_memory(Options {
         memory_limit: Some(32 << 20),
-        partitions: Some(1),
         memtable_size: 64 << 10,
         target_run_len: 8 << 10,
         compression: Compression::Uncompressed,
@@ -168,12 +166,10 @@ fn assert_memtable_ledger(core: &Core, credit_bound: usize) {
 
 #[test]
 fn memtable_ledger_follows_writes_freeze_views_and_final_drop() {
-    // One partition: one partition's unused credit.
     let core = Core::new(&Options {
         memtable_size: 1 << 20,
         target_run_len: 8 << 10,
         compression: Compression::Uncompressed,
-        partitions: Some(1),
         ..Options::default()
     });
     let engine = Engine::start(core, &Options::default(), None, None).unwrap();
@@ -270,13 +266,11 @@ fn admitted_charge_respects_ceiling_reserve_and_credit_step_bound() {
         memtable_size: 4 << 20,
         target_run_len: 1 << 20,
         compression: Compression::Uncompressed,
-        partitions: Some(2),
         ..Options::default()
     })
     .unwrap();
     let ks = engine.keyspace("bounded").unwrap();
-    // Pre-warm both partitions so each already holds a checked-out 1 MiB
-    // chunk (no fresh chunk checkout from an empty reserve during the race).
+    // Start with a nonempty table and a partly used step of arena credit.
     for i in 0..32u32 {
         ks.put(&i.to_be_bytes(), b"seed").unwrap();
     }
@@ -286,7 +280,7 @@ fn admitted_charge_respects_ceiling_reserve_and_credit_step_bound() {
     let pin_bytes = writer_ceiling.saturating_sub(base).saturating_sub(1024);
     let _pin = engine.core.chunks.ledger().charge(Account::Runs, pin_bytes);
     let step = crate::memtable::credit::STEP;
-    let parts = engine.core.partitions.len();
+    let parts = engine.core.writers.len();
     let max_puts = writer_ceiling + parts * step;
     let max_with_reserve = writer_ceiling + reserve + parts * step;
 
@@ -372,7 +366,6 @@ fn chunks_returned_during_admission_do_not_restart_it() {
 fn a_full_writer_with_only_a_small_table_to_flush_is_refused() {
     let core = Core::new(&Options {
         memory_limit: Some(32 << 20),
-        partitions: Some(1),
         memtable_size: 4 << 20,
         compression: Compression::Uncompressed,
         ..Options::default()
@@ -460,7 +453,7 @@ fn write_during_cleanup(room: usize, write: impl FnOnce(&Engine) -> Result<u64, 
     let engine = fixture(0);
     let core = &engine.core;
     core.put(b"key", &[1; 4096]).unwrap();
-    let charged = core.read_partition_at(0).active.memory().charged;
+    let charged = core.writer(0).active.memory().charged;
     let (parked, park) = mpsc::channel();
     let (resume, resumed) = mpsc::channel::<()>();
     let resumed = std::sync::Mutex::new(resumed);
@@ -617,14 +610,20 @@ fn remaining_options_validate_their_ranges() {
     let engine = start(Core::new(&Options::default()), 0);
     assert_eq!(engine.write_seq(&WriteBatch::new()), Ok(0));
     let ks = engine.keyspace("limited").unwrap();
+    let used = engine.engine_stats().directory_bytes;
+    assert!(used > 0);
     assert_eq!(
         ks.put_seq(b"a", b"v"),
-        Err(UpdateError::MemoryLimit { used: 0, limit: 0 })
+        Err(UpdateError::MemoryLimit { used, limit: 0 })
     );
     assert_eq!(
         ks.put(b"a", b"v").unwrap_err().kind(),
         ErrorKind::MemoryLimit
     );
+    assert_eq!(engine.engine_stats().used, used);
+    drop(ks);
+    assert!(engine.drop_keyspace("limited").unwrap());
+    assert_eq!(engine.engine_stats().used, 0);
 }
 
 #[test]

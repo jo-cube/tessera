@@ -39,23 +39,20 @@ fn table_files(dir: &Path) -> Vec<String> {
     names
 }
 
-fn partitions(count: usize) -> Options {
-    Options {
-        partitions: Some(count),
-        ..Options::default()
-    }
+fn options() -> Options {
+    Options::default()
 }
 
 /// Puts and deletes in runs, a frozen cohort and the active tables of
 /// several keyspaces, one of them dropped: the checkpoint changes no run,
-/// table or charge, and recovery, under another partition count, holds
+/// table or charge, and recovery holds
 /// the same records, before and after it flushes the unflushed ones. Until
 /// then, the recovered cohorts keep their table files: a checkpoint lists
 /// them again and writes none.
 #[test]
 fn a_checkpoint_flushes_nothing_and_recovers_unflushed_records() {
     let dir = scratch("tables-unflushed");
-    let engine = Engine::in_memory(partitions(4)).unwrap();
+    let engine = Engine::in_memory(options()).unwrap();
     let a = engine.keyspace("a").unwrap();
     let b = engine.keyspace("b").unwrap();
     let doomed = engine.keyspace("doomed").unwrap();
@@ -89,10 +86,10 @@ fn a_checkpoint_flushes_nothing_and_recovers_unflushed_records() {
     assert_eq!(tables.iter().map(|t| t.records).sum::<u64>(), 7);
     drop(pause);
 
-    let (core, _) = recover(&dir, &partitions(3)).unwrap().unwrap();
+    let (core, _) = recover(&dir, &options()).unwrap().unwrap();
     // Held until resumed below, so the recovered cohorts stay unflushed.
     std::mem::forget(core.waves.hooks.pause_flushes());
-    let recovered = Engine::start(core, &partitions(3), None, None).unwrap();
+    let recovered = Engine::start(core, &options(), None, None).unwrap();
     assert_eq!(recovered.keyspaces(), ["a", "b"]);
     assert_eq!(every_keyspace(&recovered), expected);
     let cohorts = recovered.core.cohorts.visible();
@@ -172,7 +169,7 @@ fn table_headers_preserve_the_full_sequence_and_length_ranges() {
             value: crate::block::Value::Bytes(&value[..v]),
         };
         let entry = encode_table(&mut bytes, 1, 2, (0, u64::MAX), |write| write(record)).unwrap();
-        assert_eq!(bytes.len(), 56 + header + k + v + 12);
+        assert_eq!(bytes.len(), 56 + header + k + v + 16);
         let decoded = decode_table(&bytes, &entry).unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].key, record.key);
@@ -304,10 +301,10 @@ fn the_table_count_must_fit_the_records_before_allocation() {
         })
     })
     .unwrap();
-    let trailer = bytes.len() - 12;
+    let trailer = bytes.len() - 16;
     entry.records = u64::MAX;
     bytes[trailer..trailer + 8].copy_from_slice(&entry.records.to_le_bytes());
-    entry.sum = crc(&[&bytes[..trailer + 8]]);
+    entry.sum = checksum(&[&bytes[..trailer + 8]]);
     bytes[trailer + 8..].copy_from_slice(&entry.sum.to_le_bytes());
     assert!(matches!(decode_table(&bytes, &entry), Err(Damage::TABLE)));
 }
@@ -315,7 +312,7 @@ fn the_table_count_must_fit_the_records_before_allocation() {
 #[test]
 fn a_table_cannot_have_more_records_than_sequence_numbers() {
     let dir = scratch("table-count");
-    let engine = Engine::in_memory(partitions(1)).unwrap();
+    let engine = Engine::in_memory(options()).unwrap();
     engine.ks().put(b"k", &[0; 32]).unwrap();
     engine.checkpoint_to(&dir).unwrap();
     let mut image = manifest(&dir);

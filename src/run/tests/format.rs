@@ -342,7 +342,7 @@ fn assemble_frames_with_min(
     run.extend_from_slice(&(min_key.len() as u32).to_le_bytes());
     run.extend_from_slice(&0u64.to_le_bytes());
     run.extend_from_slice(&0u32.to_le_bytes());
-    run.extend_from_slice(&8u32.to_le_bytes());
+    run.extend_from_slice(&9u32.to_le_bytes());
     run.extend_from_slice(b"TSRA");
     reseal_index(&mut run);
     run
@@ -442,7 +442,7 @@ fn a_run_is_exactly_the_documented_bytes() {
         &[1, 0, 0, 0],
         &[0; 8],
         &crc32fast::hash(&[&[0;8][..], &[0,0,0,0,4,0,0,0], &[30,0,0,0,7,0,0,0], b"a\0\0a\0\0b"].concat()).to_le_bytes(),
-        &[8, 0, 0, 0],
+        &[9, 0, 0, 0],
         b"TSRA",
     ]
     .concat();
@@ -531,7 +531,8 @@ fn oversized_records_occupy_their_own_blocks() {
         );
         let stored = run.as_bytes();
         let view = RunView::open(&stored).unwrap();
-        assert_eq!(view.largest_block_len(), Ok(largest));
+        let lengths = (0..view.block_count()).map(|i| view.frame(i).unwrap().decoded_len);
+        assert_eq!(lengths.max(), Some(largest));
     }
 }
 
@@ -698,9 +699,9 @@ fn malformed_structures_are_rejected() {
     let cases: &[(&str, Mutation, RunCorruption)] = &[
         ("magic", |b, l| b[l.footer + 39] ^= 1, InvalidMagic),
         ("zero version", |b, l| put_u32(b, l.footer + 32, 0), UnsupportedVersion),
-        ("previous version", |b, l| put_u32(b, l.footer + 32, 7), UnsupportedVersion),
+        ("previous version", |b, l| put_u32(b, l.footer + 32, 8), UnsupportedVersion),
         ("older version", |b, l| put_u32(b, l.footer + 32, 5), UnsupportedVersion),
-        ("next version", |b, l| put_u32(b, l.footer + 32, 9), UnsupportedVersion),
+        ("next version", |b, l| put_u32(b, l.footer + 32, 10), UnsupportedVersion),
         ("maximum version", |b, l| put_u32(b, l.footer + 32, u32::MAX), UnsupportedVersion),
         ("index offset past end", |b, l| put_u32(b, l.footer, l.footer as u32 + 1), InvalidFooter),
         ("index offset overflow", |b, l| put_u32(b, l.footer, u32::MAX), InvalidFooter),
@@ -944,11 +945,10 @@ fn every_bit_flip_in_a_frame_is_detected() {
     }
 }
 
-/// Decoding a frame verifies it first; a raw frame is read in place and is
-/// checked only by full validation.
+/// A damaged frame does not prevent a lookup in a different block.
 #[test]
-fn lookups_verify_only_frames_they_decode() {
-    for codec in COMPRESSED {
+fn lookups_verify_only_frames_they_load() {
+    for codec in CODECS {
         let mut bytes = three_block_bytes(codec);
         let last_stored_byte = frame_ranges(&bytes)[1].1 - 1;
         bytes[last_stored_byte] ^= 1;
@@ -964,12 +964,6 @@ fn lookups_verify_only_frames_they_decode() {
             RunCorruption::ChecksumMismatch
         );
     }
-
-    let mut bytes = three_block_bytes(Codec::None);
-    bytes[4] ^= 1;
-    let view = RunView::open(&bytes).unwrap();
-    let mut workspace = LookupWorkspace::default();
-    assert!(view.get(b"apple", &mut workspace).unwrap().is_some());
 }
 
 // Bounded decoding.
@@ -1238,4 +1232,67 @@ fn separators_shorten_keys_without_hiding_boundaries() {
         Run::recover(bytes).unwrap_err().kind,
         RunCorruption::InvalidIndex
     );
+}
+
+#[test]
+fn checkpoint_counts_match_the_walk_and_restore_identical_run_bytes() {
+    use crate::chunk::ChunkPool;
+    use crate::run::PersistedFilters;
+    let mut random = crate::test_support::Rng(897);
+    let noise: Vec<u8> = (0..100_000).map(|_| random.next() as u8).collect();
+    let mut mixed = sample_records(1000);
+    mixed[99].1 = None;
+    mixed[401].1 = Some(noise);
+    let sets = [
+        vec![rec(b"", Some(b""))],
+        vec![rec(b"x", None)],
+        sample_records(5000),
+        mixed,
+    ];
+    for codec in CODECS {
+        for set in &sets {
+            for target in [1, 512, 1 << 18] {
+                let run = build(codec, set, target);
+                let mut bytes = Vec::new();
+                run.write_checkpoint(&mut bytes).unwrap();
+                let end = run.stored_len();
+                assert_eq!(&bytes[..end], run.as_bytes());
+                let width = bytes[end + 49] as usize;
+                assert_eq!(bytes.len(), end + 54 + width * run.block_count());
+                let open = |bytes| {
+                    Run::open_checkpoint(
+                        bytes,
+                        PersistedFilters {
+                            keys: &[],
+                            prefix: &[],
+                            tag: 0,
+                        },
+                        &ChunkPool::new(0),
+                        None,
+                    )
+                };
+                let restored = open(bytes.clone()).unwrap();
+                assert_eq!(restored.as_bytes(), run.as_bytes());
+                assert_eq!(all(&restored), *set);
+                assert_eq!(restored.logical_len(), run.logical_len());
+                assert_eq!(restored.reclaimable(), run.reclaimable());
+                // Toggle the physical tombstone flag without changing a frame.
+                bytes[end + 48] ^= 1;
+                assert_eq!(open(bytes).unwrap_err().kind, RunCorruption::InvalidIndex);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_raw_or_compressed_block_is_checked_when_loaded() {
+    for codec in CODECS {
+        let run = build(codec, &sample_records(256), 2048).damaged_at(4);
+        let error = walk(run.view()).unwrap_err();
+        assert_eq!(error.kind, RunCorruption::ChecksumMismatch);
+        let error = run
+            .get(b"key00000", &mut LookupWorkspace::default())
+            .unwrap_err();
+        assert_eq!(error.kind, RunCorruption::ChecksumMismatch);
+    }
 }

@@ -40,31 +40,38 @@ upgrading or rolling back.
 
 ### Moving to a new format
 
-Tessera 0.8.0 cannot open checkpoints from 0.7.0 or earlier. Opening a
-0.7.0 checkpoint returns `ErrorKind::Corruption` with the reason
-`unsupported manifest version 6`. The engine leaves the checkpoint files
-in place. There is no in-place conversion. A directory without `CURRENT` [opens empty](guide.md#opening-and-backups),
-so check that the old executable sees the expected state before exporting.
+**From 0.8.0, rebuild in a fresh directory.** The two releases cannot
+open each other's checkpoints. The [compatibility notes](../CHANGELOG.md#compatibility-with-080)
+give the exact `CURRENT` errors and the API changes. Leave the original
+files together. Replacing or deleting `CURRENT` cannot convert a store.
 
-1. Pause writes. Checkpoint with the old release and record the matching
-   input position. Close it, back up the whole directory and keep the old
-   executable. Record the intended prefix filters from your configuration.
-   The public API lists names but has no getter for the filter rule.
-2. Rebuild from the source log, or export with the old executable. For an
-   export, enumerate `engine.keyspaces()`, open each with `existing_keyspace`
-   and use `snapshot.reader()` with `reader.range(&space, ..)`. Consume
-   each pair before calling `next()?` again. Preserve empty keyspaces and
-   arbitrary bytes, for example with length-prefixed fields. Distinguish
-   `None` from `Some(Vec::new())` in `engine.metadata()`.
-3. With the new release, create a **fresh directory**. Reapply the intended
-   [keyspace options](options.md#keyspace-options) and import in bounded
-   batches. Check the [record limit](guide.md#limits) for the new IDs.
-   Use `checkpoint_with` for matching metadata or `checkpoint` if
-   there was none. Close the engine.
-4. Reopen and compare the names, contents and resume position with the
-   source before switching traffic. Keep the old checkpoint until you can
-   recover the new one and replay any later writes. To roll back after
-   accepting writes, replay those changes against the old format too.
+1. **Save the source.** Pause writes and keyspace changes. Take a checkpoint
+   with 0.8.0 and record the matching input position. Close the store,
+   back up the whole directory and keep the 0.8.0 executable. Record the
+   prefix filters from your configuration. Version 0.8.0 has no getter
+   for them.
+2. **Export with 0.8.0.** Check that `CURRENT` exists before calling
+   `Engine::open`, which otherwise starts empty. Verify the expected
+   keyspaces and resume position. Take one snapshot and make a reader
+   with `snapshot.reader()`. For each name in `engine.keyspaces()`, save
+   the name even if the keyspace is empty. Look it up with
+   `existing_keyspace` and scan `reader.range(&space, ..)`. Write each
+   key and value before calling `next()?` again. Length-prefixed bytes
+   preserve empty fields and arbitrary binary data. Save `engine.metadata()`
+   separately, distinguishing `None` from `Some(Vec::new())`. Close the store.
+3. **Import with the target release.** Open the fresh directory with
+   `Engine::open`. Recreate each keyspace with `keyspace_with` and its
+   [saved settings](options.md#keyspace-options). Use bounded batches
+   and `Engine::write`. IDs can change, so allow for the
+   [keyspace prefix](guide.md#limits). If you have the complete source log,
+   you can replay it to the saved position instead of exporting and importing.
+4. **Save and verify.** Call `checkpoint_with` for present metadata,
+   including an empty blob, or `checkpoint` for none. Close and reopen with
+   `Engine::open_existing`. Compare the names, `Keyspace::options()`,
+   every ordered key and value, metadata and resume position against the
+   source and recorded settings before switching traffic. Keep the old
+   store and later input. Rolling back after accepting writes requires
+   replaying those changes with 0.8.0.
 
 ## Supported platforms
 

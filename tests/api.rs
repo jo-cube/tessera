@@ -369,6 +369,36 @@ fn a_dropped_keyspace_refuses_its_handles_and_its_name_can_be_reused() {
 }
 
 #[test]
+fn keyspace_options_follow_changes_through_other_handles_and_survive_reopen() {
+    use crate::{KeyspaceOptions, PrefixFilter};
+
+    let scratch = Scratch::new("keyspace-options");
+    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
+    let users = engine.keyspace("users").unwrap();
+    assert_eq!(users.options(), KeyspaceOptions::default());
+    let saved = KeyspaceOptions::default().prefix_filter(PrefixFilter::SegmentsUpTo {
+        delim: b'/',
+        count: 2,
+    });
+    let other = engine.clone().keyspace_with("users", saved).unwrap();
+    assert_eq!(users.options(), saved);
+    engine.checkpoint().unwrap();
+
+    let changed = KeyspaceOptions::default().prefix_filter(PrefixFilter::Prefix(3));
+    engine.keyspace_with("users", changed).unwrap();
+    assert_eq!(other.options(), changed);
+    drop((users, other));
+    engine.close().unwrap();
+
+    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
+    let source = engine.existing_keyspace("users").unwrap().unwrap();
+    assert_eq!(source.options(), saved);
+    let to = Engine::in_memory(Options::default()).unwrap();
+    let copy = to.keyspace_with(source.name(), source.options()).unwrap();
+    assert_eq!(copy.options(), saved);
+}
+
+#[test]
 fn existing_keyspace_finds_a_keyspace_and_never_creates_one() {
     let engine = Engine::in_memory(Options::default()).unwrap();
     assert!(engine.existing_keyspace("users").unwrap().is_none());
@@ -546,6 +576,126 @@ fn a_snapshot_clone_reads_the_same_state_after_the_original_is_dropped() {
         .join()
         .unwrap();
     assert_eq!(held, Some(b"old".to_vec()));
+}
+
+#[test]
+fn open_existing_leaves_paths_without_a_checkpoint_untouched() {
+    use std::fs;
+    use std::path::Path;
+
+    let scratch = Scratch::new("no-checkpoint");
+    let dir = &scratch.0;
+    let entries = || {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let refused = |path: &Path, kind| {
+        let before = entries();
+        let error = Engine::open_existing(path, Options::default()).unwrap_err();
+        assert_eq!(error.kind(), kind, "{error}");
+        assert_eq!(entries(), before);
+        if kind == ErrorKind::NotFound {
+            assert_eq!(error.path(), Some(path));
+            assert_eq!(
+                std::io::Error::from(error).kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+    };
+    refused(&dir.join("missing/store"), ErrorKind::NotFound);
+    refused(dir, ErrorKind::NotFound);
+    let file = dir.join("notes");
+    fs::write(&file, b"keep me").unwrap();
+    refused(&file, ErrorKind::NotFound);
+    refused(dir, ErrorKind::NotFound);
+    assert_eq!(fs::read(file).unwrap(), b"keep me");
+
+    let current = dir.join("CURRENT");
+    fs::write(&current, b"unrelated").unwrap();
+    refused(dir, ErrorKind::Corruption);
+    fs::remove_file(&current).unwrap();
+    Engine::open(dir, Options::default())
+        .unwrap()
+        .close()
+        .unwrap();
+    refused(dir, ErrorKind::NotFound);
+
+    let engine = Engine::open(dir, Options::default()).unwrap();
+    engine.keyspace("data").unwrap().put(b"k", b"v").unwrap();
+    engine.checkpoint().unwrap();
+    engine.close().unwrap();
+    fs::remove_file(current).unwrap();
+    fs::remove_file(dir.join("LOCK")).unwrap();
+    refused(dir, ErrorKind::NotFound);
+    assert!(
+        Engine::open(dir, Options::default())
+            .unwrap()
+            .keyspaces()
+            .is_empty()
+    );
+}
+
+#[test]
+fn open_existing_shares_recovery_and_errors_with_open() {
+    let scratch = Scratch::new("open-existing");
+    let dir = &scratch.0;
+    let options = Options::default();
+    let both_refuse = |options, kind| {
+        let existing = Engine::open_existing(dir, options).unwrap_err();
+        let usual = Engine::open(dir, options).unwrap_err();
+        assert_eq!(existing.kind(), kind, "{existing}");
+        assert_eq!(existing.kind(), usual.kind());
+        assert_eq!(existing.path(), usual.path());
+        assert_eq!(existing.to_string(), usual.to_string());
+    };
+    both_refuse(
+        Options {
+            background_threads: 0,
+            ..options
+        },
+        ErrorKind::Config,
+    );
+    let engine = Engine::open(dir, options).unwrap();
+    engine.checkpoint().unwrap();
+    both_refuse(options, ErrorKind::Locked);
+    engine.close().unwrap();
+
+    let engine = Engine::open_existing(dir, options).unwrap();
+    assert!(engine.keyspaces().is_empty());
+    let mut rng = crate::test_support::Rng(42);
+    let value: Vec<_> = (0..64 * 1024).map(|_| rng.next() as u8).collect();
+    engine.keyspace("data").unwrap().put(b"k", &value).unwrap();
+    let metadata = vec![42; 1 << 20];
+    engine.checkpoint_with(&metadata).unwrap();
+    engine.close().unwrap();
+    let limited = Options {
+        memory_limit: Some(2 << 20),
+        ..options
+    };
+    both_refuse(limited, ErrorKind::MemoryLimit);
+
+    // A copy can be complete even if it omits the advisory lock file.
+    let lock = dir.join("LOCK");
+    std::fs::remove_file(&lock).unwrap();
+    assert_eq!(
+        Engine::open_existing(dir, limited).unwrap_err().kind(),
+        ErrorKind::MemoryLimit
+    );
+    assert!(!lock.try_exists().unwrap());
+    let engine = Engine::open_existing(dir, options).unwrap();
+    both_refuse(options, ErrorKind::Locked);
+    assert_eq!(engine.metadata(), Some(metadata));
+    assert_eq!(
+        engine.keyspace("data").unwrap().get(b"k").unwrap(),
+        Some(value)
+    );
+    engine.close().unwrap();
+    std::fs::write(dir.join("CURRENT"), b"short").unwrap();
+    both_refuse(options, ErrorKind::Corruption);
 }
 
 #[test]
@@ -734,25 +884,10 @@ fn errors_convert_to_io_errors_of_the_closest_kind() {
     check(engine.checkpoint().unwrap_err(), io::ErrorKind::Other);
 }
 
-/// A custom rule names each key's partition key by its length: keys of one
-/// tenant share a partition and scan together, keys the rule does not fit
-/// hash whole, and a reopen under another rule reads everything.
 #[test]
-fn a_custom_partition_key_routes_each_tenant_to_one_partition() {
-    /// The tenant before the first `/` of keys that start with `t`.
-    fn tenant(key: &[u8]) -> Option<usize> {
-        if key.first() != Some(&b't') {
-            return None;
-        }
-        key.iter().position(|&byte| byte == b'/')
-    }
-    let scratch = Scratch::new("custom-partition-key");
-    let options = Options {
-        partitions: Some(4),
-        partition_key: crate::PartitionKey::Custom(tenant),
-        ..Options::default()
-    };
-    let engine = Engine::open(&scratch.0, options).unwrap();
+fn tenant_prefix_scans_survive_flush_and_reopen() {
+    let scratch = Scratch::new("tenants");
+    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     let ks = engine.keyspace("data").unwrap();
     let mut model = Model::new();
     for tenant in 0..8 {
@@ -768,32 +903,16 @@ fn a_custom_partition_key_routes_each_tenant_to_one_partition() {
     }
     for tenant in 0..8 {
         let prefix = format!("t{tenant}/");
-        let partitions: std::collections::BTreeSet<usize> = model
-            .keys()
-            .filter(|key| key.starts_with(prefix.as_bytes()))
-            .map(|key| ks.partition_of(key))
-            .collect();
-        assert_eq!(partitions.len(), 1, "{prefix}");
         let found = collect(engine.reader().prefix(&ks, prefix.as_bytes()));
         assert_eq!(found, oracle_prefix(&model, prefix.as_bytes()));
     }
-    let tenants: std::collections::BTreeSet<usize> = (0..8)
-        .map(|tenant| ks.partition_of(format!("t{tenant}/").as_bytes()))
-        .collect();
-    assert!(tenants.len() > 1, "every tenant in one partition");
     engine.flush().unwrap();
     assert_eq!(collect(engine.reader().range(&ks, ..)), model);
     engine.checkpoint().unwrap();
     engine.close().unwrap();
 
-    let engine = Engine::open(
-        &scratch.0,
-        Options {
-            partitions: Some(2),
-            ..Options::default()
-        },
-    )
-    .unwrap();
+    drop(ks);
+    let engine = Engine::open(&scratch.0, Options::default()).unwrap();
     let ks = engine.keyspace("data").unwrap();
     assert_eq!(collect(engine.reader().range(&ks, ..)), model);
     assert_eq!(

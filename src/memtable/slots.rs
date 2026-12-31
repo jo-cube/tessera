@@ -1,5 +1,5 @@
-//! An append-only array that its readers index without a lock while its one
-//! writer adds to it. It grows by segments, each as long as all before it, so
+//! An append-only array that its readers index without a lock while writers
+//! add to it. It grows by segments, each as long as all before it, so
 //! that nothing already handed out moves.
 use std::sync::OnceLock;
 
@@ -22,6 +22,10 @@ impl<T: Default> Slots<T> {
         let n = u64::from(index) + FIRST;
         let segment = n.ilog2() - FIRST.ilog2();
         (segment as usize, (n - (FIRST << segment)) as usize)
+    }
+
+    pub(super) fn allocated(count: usize) -> usize {
+        ((count + FIRST as usize).next_power_of_two() - FIRST as usize) * size_of::<T>()
     }
 
     /// The slot at `index`, or `None` if its segment was never added.

@@ -126,7 +126,7 @@ fn run_reader_point(
     let stop = AtomicBool::new(false);
     let ready = AtomicUsize::new(0);
     let go = AtomicBool::new(false);
-    let m0 = store.maintenance();
+
     let (span, results, written) = thread::scope(|s| {
         let mut handles = Vec::with_capacity(threads);
         for tid in 0..threads {
@@ -258,7 +258,7 @@ fn run_reader_point(
         out.emit(case, "offered_rec_s", format!("{BG_WRITER_RATE:.0}"));
         out.emit(case, "written_records", written);
     }
-    if let (Some(b), Some(a)) = (m0, store.maintenance()) {
+    if store.engine().is_some() {
         out.emit(
             case,
             "decoded_bytes_per_get",
@@ -269,8 +269,6 @@ fn run_reader_point(
             "blocks_per_get",
             format!("{:.4}", total_blk as f64 / total_ops.max(1) as f64),
         );
-        out.emit(case, "gate_waits", a.gate_waits - b.gate_waits);
-        out.emit(case, "write_locks", a.write_locks - b.write_locks);
     }
     assert_eq!(total_bad, 0, "reader_scale oracle mismatch in {case}");
 }
@@ -291,7 +289,6 @@ fn emit_merge_work(out: &Out, case: &str, store: &Store) {
 /// Every writer count visits exactly the same keys. The final batch on
 /// each thread includes the tail, even when the count is not a multiple.
 pub fn writer_scale(data: &Data, out: &Out) {
-    use tessera::diagnostics::EngineDiagnostics;
     let n = data.recs.len();
     for (call, size) in [
         ("put", 1),
@@ -349,7 +346,6 @@ pub fn writer_scale(data: &Data, out: &Out) {
             let drain_s = drain.elapsed().as_secs_f64();
             span.finish(out, case, n, 0);
             out.emit(case, "written_records", n);
-            out.emit(case, "partitions", engine.engine_stats().partitions);
             out.emit(case, "write_wall_s", format!("{write_wall:.6}"));
             out.emit(case, "write_ops_s", format!("{:.0}", n as f64 / write_wall));
             out.emit(
@@ -365,12 +361,6 @@ pub fn writer_scale(data: &Data, out: &Out) {
             out.lat(case, &h);
             emit_merge_work(out, case, &store);
             let m = store.maintenance().unwrap();
-            out.emit(case, "write_locks", m.write_locks);
-            out.emit(case, "write_groups", m.write_groups);
-            out.emit(case, "grouped_writes", m.grouped_writes);
-            for (bucket, calls) in m.write_group_sizes.into_iter().enumerate() {
-                out.emit(case, &format!("write_group_bucket_{bucket}"), calls);
-            }
             for (name, ns) in [
                 ("flush_busy_s", m.flush_busy_ns),
                 ("merge_busy_s", m.merge_busy_ns),
@@ -467,7 +457,7 @@ pub fn zipf_workloads(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
     for &(case, write_pct) in &[("zipf_mix_95_5", 5usize), ("zipf_mix_50_50", 50)] {
         let before = store.counters();
         let claimed = AtomicUsize::new(0);
-        let m0 = store.maintenance();
+
         let span = Span::new();
         let parts: Vec<MixPart> = thread::scope(|s| {
             let handles: Vec<_> = (0..4u64)
@@ -565,16 +555,12 @@ pub fn zipf_workloads(store: &Store, data: &Data, rng: &mut Rng, out: &Out) {
                 format!("{:.2}", wh.value_at_quantile(q) as f64 / 1e3),
             );
         }
-        if let (Some(b), Some(a)) = (m0, store.maintenance()) {
+        if store.engine().is_some() {
             out.emit(
                 case,
                 "decoded_bytes_per_get",
                 format!("{:.1}", total_dec as f64 / total_reads.max(1) as f64),
             );
-            out.emit(case, "gate_waits", a.gate_waits - b.gate_waits);
-            out.emit(case, "write_locks", a.write_locks - b.write_locks);
-            out.emit(case, "write_groups", a.write_groups - b.write_groups);
-            out.emit(case, "grouped_writes", a.grouped_writes - b.grouped_writes);
         }
         store.drain();
         super::amplification(out, case, before, store.counters());

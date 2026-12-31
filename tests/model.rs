@@ -12,8 +12,8 @@ use std::thread;
 use super::{BackgroundError, Compression};
 use crate::engine::checkpoint::tests::paused_when_pinned;
 use crate::engine::{
-    Engine, Error, ErrorKind, Keyspace, KeyspaceOptions, Options, PartitionKey, PrefixFilter,
-    Reader, Snapshot, WriteBatch,
+    Engine, Error, ErrorKind, Keyspace, KeyspaceOptions, Options, PrefixFilter, Reader, Snapshot,
+    WriteBatch,
 };
 use crate::memtable::ENTRY_OVERHEAD;
 use crate::test_support::{HANG_GUARD, Rng, Scratch, campaign_seed, edge_keys, near, wait_until};
@@ -60,21 +60,7 @@ fn pick<T: Copy>(rng: &mut Rng, among: &[T]) -> T {
     among[rng.below(among.len())]
 }
 
-/// Up to the second slash, for a rule that no other option expresses.
-fn two_segments(key: &[u8]) -> Option<usize> {
-    let mut slashes = key.iter().enumerate().filter(|&(_, &byte)| byte == b'/');
-    slashes.nth(1).map(|(at, _)| at)
-}
-
 fn draw_options(rng: &mut Rng) -> Options {
-    let slash = |count| PartitionKey::Segments { delim: b'/', count };
-    let keys = [
-        PartitionKey::WholeKey,
-        PartitionKey::Prefix(4),
-        slash(1),
-        slash(2),
-        PartitionKey::Custom(two_segments),
-    ];
     Options {
         memory_limit: pick(rng, &[None, None, Some(64 << 20)]),
         memtable_size: pick(rng, &[1_500, 8 << 10, 32 << 10, 256 << 10]),
@@ -90,8 +76,7 @@ fn draw_options(rng: &mut Rng) -> Options {
         block_size: pick(rng, &[1, 128, 1 << 10, 4 << 10]),
         record_cache_size: pick(rng, &[0, 4 << 10, 64 << 10]),
         block_cache_size: pick(rng, &[0, 64 << 10, 256 << 10]),
-        partition_key: pick(rng, &keys),
-        partitions: Some(pick(rng, &[1, 2, 4, 8])),
+
         target_run_len: pick(rng, &[512, 8 << 10, 1 << 20]),
         bulk_ingest_min: pick(rng, &[None, Some(512)]),
         ..Options::default()
@@ -522,6 +507,133 @@ impl Life<'_> {
         self.checkpoint();
     }
 
+    /// Sort repeated text before the training rows so the first cut can share it.
+    /// Keep one snapshot across replacements and deletions.
+    fn repeated(&mut self) {
+        let docs = self.keyspace(DOCS);
+        for round in 0..2 {
+            let changes = (0..256)
+                .step_by(if round == 0 { 1 } else { 5 })
+                .map(|i| {
+                    let key = format!("card/{i:04}");
+                    let value = format!(
+                        r#"{{"key":"{key}","revision":{round},"body":"{}"}}"#,
+                        "xyz".repeat(100)
+                    );
+                    (
+                        DOCS,
+                        key.into_bytes(),
+                        (round == 0 || i % 3 != 0).then(|| value.into_bytes()),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let batch = self.batch(&changes);
+            let written = self.engine.write(&batch);
+            self.wrote(changes, written);
+            self.compact();
+            if round == 0 {
+                let picture = self.engine.core.waves.picture(docs.id()).unwrap();
+                if picture.packed_runs().iter().any(|run| run.has_columns()) {
+                    self.reach("a column block".into());
+                }
+                self.take_snapshot();
+            }
+        }
+        self.checkpoint();
+    }
+
+    /// Pin a snapshot through a list extension, a replacement and folds.
+    /// Install the dictionaries directly to exercise all generations
+    /// independently of the training threshold and the order of jobs.
+    fn word_generations(&mut self) {
+        let name = "lists";
+        let ks = self.keyspace(name);
+        let context = self.engine.core.read_shared().keyspaces[&ks.id()]
+            .dictionaries
+            .clone();
+        for (round, label) in ["row", "column", "entry"].into_iter().enumerate() {
+            let values: Vec<Vec<u8>> = (0..256)
+                .map(|i| {
+                    (0..16)
+                        .map(|j| format!("{label}: n={}, date=2000-02-{:02}, ", i * 31 + j, j + 1))
+                        .collect::<String>()
+                        .into_bytes()
+                })
+                .collect();
+            let old = context.active();
+            let base = old.as_ref().and_then(|d| d.words.as_deref());
+            let words = crate::run::words::Words::grow(
+                if round == 1 { base } else { None },
+                values.iter().map(|v| (&[][..], v.as_slice())),
+            )
+            .unwrap();
+            if let Some(old) = base {
+                assert_eq!(words.bytes.starts_with(&old.bytes), round == 1);
+                assert_ne!(words.bytes.len(), old.bytes.len());
+            }
+            let d = crate::run::SharedDictionary::train(
+                &values.concat(),
+                &values.iter().map(Vec::len).collect::<Vec<_>>(),
+                crate::run::MIN_DICTIONARY,
+                self.engine.core.chunks.ledger().clone(),
+            )
+            .unwrap()
+            .with_words(words);
+            context.install_for_test(d.clone());
+            if round != 0 {
+                // Move both cuts through an existing file while snapshots
+                // retain the previous encoding of the same keys.
+                let cuts = [64 + round, 192 - round].map(|i| format!("card/{i:04}").into_bytes());
+                context.state.lock().unwrap().current =
+                    crate::run::Dictionaries::alternating(Some(d), None, cuts.into()).unwrap();
+            }
+            let changes: Vec<_> = values
+                .into_iter()
+                .enumerate()
+                .step_by(1 + round * 2)
+                .map(|(i, v)| {
+                    let value = match i {
+                        0 => Some(vec![]),
+                        3 => Some(vec![0xff, 0, 0]),
+                        6 if round != 0 => None,
+                        _ => Some(v),
+                    };
+                    (name, format!("card/{i:04}").into_bytes(), value)
+                })
+                .collect();
+            let batch = self.batch(&changes);
+            let written = self.engine.write(&batch);
+            self.wrote(changes, written);
+            self.compact();
+            assert!(
+                self.engine
+                    .core
+                    .waves
+                    .picture(ks.id())
+                    .unwrap()
+                    .packed_runs()
+                    .iter()
+                    .any(|r| r.dictionary().is_some_and(|d| d.words.is_some()))
+            );
+            if round != 0 {
+                let runs = self
+                    .engine
+                    .core
+                    .waves
+                    .picture(ks.id())
+                    .unwrap()
+                    .packed_runs();
+                assert!(runs.iter().any(|r| r.dictionary().is_none()));
+            }
+            self.check();
+            if round < 2 {
+                self.take_snapshot();
+                self.checkpoint();
+            }
+        }
+        self.checkpoint();
+    }
+
     /// Ends in a close or a crash. Neither writes anything.
     fn end(mut self) -> State {
         self.check();
@@ -596,6 +708,175 @@ fn collect(mut scan: crate::engine::Scan<'_>) -> Vec<(Vec<u8>, Vec<u8>)> {
     found
 }
 
+fn check_rows(reader: &mut Reader<'_>, ks: &Keyspace, rows: &[(Vec<u8>, Vec<u8>)]) {
+    for (key, value) in rows {
+        assert_eq!(reader.get(ks, key).unwrap(), Some(value.as_slice()));
+    }
+    let keys: Vec<_> = rows.iter().rev().map(|(k, _)| k.as_slice()).collect();
+    let values: Vec<_> = rows.iter().rev().map(|(_, v)| Some(v.as_slice())).collect();
+    assert_eq!(&*reader.multi_get(ks, &keys).unwrap(), values);
+    assert_eq!(collect(reader.range(ks, ..)), rows);
+    for group in rows.chunk_by(|a, b| a.0[0] == b.0[0]) {
+        assert_eq!(collect(reader.prefix(ks, &group[0].0[..1])), group);
+    }
+}
+
+enum RowForm {
+    Words,
+    Mixed,
+    Columns,
+    Plain,
+    Raw,
+}
+
+fn fresh_rows(engine: &Engine, ks: &Keyspace, form: &RowForm) -> Vec<(Vec<u8>, Vec<u8>)> {
+    use crate::run::{MIN_DICTIONARY, SharedDictionary, words::Words};
+
+    let mut rows = Records::new();
+    let text = if matches!(form, RowForm::Columns) {
+        "ab".repeat(160)
+    } else {
+        "plain text".into()
+    };
+    let mut add = |key: String, id: u32| {
+        let value = format!("title={text}; id={id}; date=2000-02-29; amount=12.34;");
+        rows.insert(key.into_bytes(), value.into_bytes());
+    };
+    // Keep enough neighbours of each shape together for a column block.
+    for i in 1000..1128 {
+        add(i.to_string(), i);
+        add(format!("{}/item", i + 1000), i + 1000);
+        add(format!("item/{}", i + 3000), i + 3000);
+    }
+    add("7".into(), 7);
+    // Cross the inline key boundary in both directions.
+    add(format!("8234567/{}", "a".repeat(16)), 8234567);
+    add(format!("8234568/{}", "a".repeat(17)), 8234568);
+    add(format!("3456789/{}", "x".repeat(512)), 3456789);
+    add(format!("{}/9876543", "y".repeat(512)), 9876543);
+    if matches!(form, RowForm::Words | RowForm::Mixed) {
+        let words = Words::learn(rows.iter().map(|(k, v)| (k.as_slice(), v.as_slice()))).unwrap();
+        let mut packer = crate::run::words::Packer::default();
+        for (key, value) in &rows {
+            // Ensure these spellings actually depend on their keys.
+            assert_eq!(words.validate(b"", packer.pack(&words, key, value)), None);
+        }
+        let dict = SharedDictionary::train(
+            &rows.values().flatten().copied().collect::<Vec<_>>(),
+            &rows.values().map(Vec::len).collect::<Vec<_>>(),
+            MIN_DICTIONARY,
+            engine.core.chunks.ledger().clone(),
+        )
+        .unwrap()
+        .with_words(words);
+        let context = engine.core.read_shared().keyspaces[&ks.id()]
+            .dictionaries
+            .clone();
+        context.install_for_test(dict.clone());
+        if matches!(form, RowForm::Mixed) {
+            context.state.lock().unwrap().current = crate::run::Dictionaries::alternating(
+                None,
+                Some(dict),
+                vec![b"2".to_vec(), b"item/4050".to_vec()],
+            )
+            .unwrap();
+        }
+    }
+    rows.insert(b"empty".to_vec(), vec![]);
+    rows.insert(b"tiny".to_vec(), vec![0xff]);
+    rows.insert(b"text".to_vec(), b"no digits here".to_vec());
+    let mut rng = Rng(42);
+    rows.insert(
+        b"noise".to_vec(),
+        (0..65536).map(|_| rng.next() as u8).collect(),
+    );
+    rows.into_iter().collect()
+}
+
+#[test]
+fn fresh_rows_read_back_in_every_encoding() {
+    use RowForm::*;
+    for form in [Words, Mixed, Columns, Plain, Raw] {
+        let options = Options {
+            background_threads: 1,
+            compression: if matches!(form, Raw) {
+                Compression::Uncompressed
+            } else {
+                Compression::Zstd
+            },
+            ..Options::default()
+        };
+        let engine = Engine::in_memory(options).unwrap();
+        let pool = &engine.core.waves;
+        pool.freeze_time();
+        let ks = engine.ks();
+        let rows = fresh_rows(&engine, &ks, &form);
+        // Descending writes keep the first flush out of the append path.
+        for (k, v) in rows.iter().rev() {
+            ks.put(k, v).unwrap();
+        }
+        let check = |e: &Engine, reader: &mut Reader<'_>, space: &Keyspace| {
+            check_rows(reader, space, &rows);
+            check_rows(&mut e.snapshot().reader(), space, &rows);
+        };
+        let mut reader = engine.reader();
+        assert_eq!(engine.engine_stats().frozen_tables, 0);
+        check(&engine, &mut reader, &ks);
+        let pause = pool.hooks.pause_flushes();
+        assert_eq!(engine.core.freeze_if(|_| true), Some(true));
+        check(&engine, &mut reader, &ks);
+        drop(pause);
+        engine.flush().unwrap();
+        assert_eq!(pool.picture(ks.id()).unwrap().waiting_rows(), 1);
+        check(&engine, &mut reader, &ks);
+        let scratch = Scratch::new("fresh-rows");
+        engine.checkpoint_to(&scratch.0).unwrap();
+        engine.wait_for_compaction().unwrap();
+        let picture = pool.picture(ks.id()).unwrap();
+        assert_eq!(picture.waiting_rows(), 0);
+        let runs = picture.packed_runs();
+        assert!(!runs.is_empty());
+        assert_eq!(
+            runs.iter().any(|r| r.has_columns()),
+            matches!(form, Columns)
+        );
+        assert_eq!(
+            runs.iter()
+                .any(|r| r.dictionary().is_some_and(|d| d.words.is_some())),
+            matches!(form, Words | Mixed)
+        );
+        check(&engine, &mut reader, &ks);
+        drop(reader);
+        drop(ks);
+        drop(engine);
+
+        // Hold the first gather before it can replace the recovered files.
+        let (core, metadata) = super::checkpoint::recover(&scratch.0, &options)
+            .unwrap()
+            .unwrap();
+        let gather = core.hooks.after_build.stop();
+        let reopened = Engine::start(core, &options, None, metadata).unwrap();
+        let _hold = gather;
+        let space = reopened.ks();
+        let recovered = reopened.core.waves.picture(space.id()).unwrap();
+        assert_eq!(recovered.waiting_rows(), 1);
+        assert!(recovered.packed_runs().is_empty());
+        check(&reopened, &mut reopened.reader(), &space);
+        if matches!(form, Mixed) {
+            let active = reopened.core.read_shared().keyspaces[&space.id()]
+                .dictionaries
+                .current();
+            assert_eq!(
+                active.ranges.unwrap().cuts,
+                [b"2".to_vec(), b"item/4050".to_vec()]
+            );
+            drop(_hold);
+            reopened.wait_for_compaction().unwrap();
+            check(&reopened, &mut reopened.reader(), &space);
+        }
+    }
+}
+
 /// Compares gets, a multi-get, and scans of everything, of a prefix and of a
 /// range with `records`. The probes lie on and beside all kinds of keys.
 fn check_reads(
@@ -611,6 +892,20 @@ fn check_reads(
     };
     assert_eq!(collect(reader.range(ks, ..)), part(&|_| true));
     let mut probes: Vec<_> = (0..12).map(|_| near(rng, keys)).collect();
+    if records.contains_key(b"card/0001".as_slice()) {
+        for (probe, key) in probes.iter_mut().zip([
+            "card/0001",
+            "card/0201",
+            "card/0",
+            "card/0110",
+            "card/0000",
+            "card/0211",
+            "card/0255",
+            "card/0005",
+        ]) {
+            *probe = key.as_bytes().to_vec();
+        }
+    }
     probes.push(probes[0].clone());
     // Twice, so that the second may be served by a cache.
     for probe in probes.iter().chain(&probes) {
@@ -692,7 +987,18 @@ fn play(
     let keys = edge_keys(&mut rng, 200, max_key);
     let mut saved = State::default();
     for number in 0..lives {
-        let options = draw_options(&mut rng);
+        let mut options = draw_options(&mut rng);
+        if dictionary && number == 1 {
+            // Keep enough neighbours in one file to test a shared text
+            // under both caches. Later lives reopen it under other options.
+            options.compression = Compression::Zstd;
+            options.block_size = 1 << 10;
+            options.target_run_len = 1 << 20;
+            options.bulk_ingest_min = Some(512);
+            options.memtable_size = 256 << 10;
+            options.block_cache_size = 256 << 10;
+            options.record_cache_size = 64 << 10;
+        }
         let engine = Engine::open(&scratch.0, options).unwrap();
         assert_eq!(engine.core.current_seq(), saved.seq, "seed {seed}");
         let mut life = Life {
@@ -710,6 +1016,8 @@ fn play(
         life.check();
         if dictionary && number == 1 {
             life.train();
+            life.repeated();
+            life.word_generations();
         }
         for _ in 0..steps {
             if life.step() {
@@ -728,6 +1036,7 @@ fn assert_reached(reached: &Reached) {
         "a block cache",
         "a record too large for a table",
         "a dictionary",
+        "a column block",
         "writes beside a checkpoint",
     ];
     let mut states = checkpoints.chain(panics).chain(others.map(String::from));
@@ -756,4 +1065,72 @@ fn long_a_store_holds_what_was_written_through_panics_crashes_and_other_options(
         play(campaign_seed(seed), (5, 150), max_key, true, &mut reached);
     }
     assert_reached(&reached);
+}
+
+#[test]
+fn a_cut_moves_during_a_fold_and_survives_reopening() {
+    let scratch = Scratch::new("moving-cut");
+    let options = Options {
+        background_threads: 1,
+        ..Options::default()
+    };
+    let engine = Engine::in_memory(options).unwrap();
+    let ks = engine.ks();
+    let rows = fresh_rows(&engine, &ks, &RowForm::Mixed);
+    let mut batch = WriteBatch::new();
+    for (key, value) in &rows {
+        batch.put(&ks, key, value);
+    }
+    let pool = &engine.core.waves;
+    pool.freeze_time();
+    engine.ingest_sorted(&batch).unwrap();
+    let context = engine.core.read_shared().keyspaces[&ks.id()]
+        .dictionaries
+        .clone();
+    let clean = |active: &crate::run::Dictionaries| {
+        let pic = pool.picture(ks.id()).unwrap();
+        assert!(
+            pic.stale_dict_stripes(active)
+                .iter()
+                .all(|&(_, bytes)| bytes == 0)
+        );
+    };
+    clean(&context.current());
+    let active = crate::run::Dictionaries::alternating(
+        None,
+        context.current().iter().next().cloned(),
+        vec![b"2001".to_vec()],
+    )
+    .unwrap();
+    let built = engine.core.hooks.after_build.stop();
+    engine.ingest_sorted(&batch).unwrap();
+    thread::scope(|s| {
+        s.spawn(|| pool.tidy(&engine.core));
+        built.reached();
+        context.state.lock().unwrap().current = active.clone();
+        engine
+            .keyspace_with(
+                ks.name(),
+                KeyspaceOptions::default().prefix_filter(PrefixFilter::Prefix(1)),
+            )
+            .unwrap();
+        check_rows(&mut engine.reader(), &ks, &rows);
+        built.release();
+    });
+    clean(&active);
+    check_rows(&mut engine.reader(), &ks, &rows);
+    engine.checkpoint_to(&scratch.0).unwrap();
+    drop(ks);
+    engine.close().unwrap();
+    let reopened = Engine::open(&scratch.0, options).unwrap();
+    let ks = reopened.ks();
+    reopened.core.waves.tidy(&reopened.core);
+    assert!(
+        reopened.core.read_shared().keyspaces[&ks.id()]
+            .dictionaries
+            .current()
+            .same(&active)
+    );
+    check_rows(&mut reopened.reader(), &ks, &rows);
+    assert_eq!(reopened.checkpoint_to(&scratch.0).unwrap().runs_written, 0);
 }

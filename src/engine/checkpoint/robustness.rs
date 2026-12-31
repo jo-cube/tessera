@@ -1,5 +1,5 @@
 //! Mutate real checkpoint files, then exercise both validation and recovery.
-use super::tests::{committed, manifest};
+use super::tests::{committed, manifest, select, write_manifest};
 use super::*;
 use crate::block::Value;
 use crate::engine::{Compression, Engine, ErrorKind};
@@ -35,6 +35,13 @@ fn contents(engine: &Engine) -> Model {
         assert_eq!(reader.get(&ks, &key).unwrap(), expected);
     }
     records
+}
+
+/// The verbatim run and the offset of its block table.
+fn packed_run<'a>(file: &'a [u8], entry: &RunEntry) -> (&'a [u8], usize) {
+    let len = u32::from_le_bytes(*file[..entry.run_len as usize].last_chunk().unwrap()) as usize;
+    let table = u32::from_le_bytes(file[len - 40..len - 36].try_into().unwrap()) as usize;
+    (&file[..len], table)
 }
 
 fn run_fields(bytes: &[u8]) -> Vec<(usize, usize)> {
@@ -97,7 +104,7 @@ fn validate_run(bytes: &[u8]) {
 /// A table file's header IDs and range, its first record's lengths and
 /// sequence, and its record count.
 fn table_fields(bytes: &[u8]) -> Vec<(usize, usize)> {
-    let mut fields = vec![(8, 8), (24, 8), (40, 8), (48, 8), (bytes.len() - 12, 8)];
+    let mut fields = vec![(8, 8), (24, 8), (40, 8), (48, 8), (bytes.len() - 16, 8)];
     if bytes[59] & 0x40 != 0 {
         fields.extend([(56, 2), (58, 2), (60, 4)]);
     } else {
@@ -107,13 +114,20 @@ fn table_fields(bytes: &[u8]) -> Vec<(usize, usize)> {
 }
 
 fn reseal(bytes: &mut [u8]) {
-    let body = bytes.len() - 4;
-    let sum = crc(&[&bytes[..body]]);
+    let body = bytes.len() - 8;
+    let sum = checksum(&[&bytes[..body]]);
     bytes[body..].copy_from_slice(&sum.to_le_bytes());
 }
 
 // Use the valid seed's boundaries so broken offsets cannot guide this helper.
 fn reseal_run(bytes: &mut [u8], original: &[u8]) {
+    let crc = |parts: &[&[u8]]| {
+        let mut hasher = crc32fast::Hasher::new();
+        for part in parts {
+            hasher.update(part);
+        }
+        hasher.finalize()
+    };
     let footer = original.len() - 40;
     let u32_at = |at| u32::from_le_bytes(original[at..at + 4].try_into().unwrap()) as usize;
     let table = u32_at(footer);
@@ -155,10 +169,10 @@ fn boundary_lengths(
 
     let check = |path: &Path, original: &[u8], bytes: &[u8], manifest_bytes: &[u8]| {
         fs::write(path, bytes).unwrap();
-        fs::write(manifest_path, manifest_bytes).unwrap();
+        write_manifest(&scratch.0, manifest.generation, manifest_bytes);
         let result = catch_unwind(AssertUnwindSafe(|| Engine::open(&scratch.0, options)));
         fs::write(path, original).unwrap();
-        fs::write(manifest_path, original_manifest).unwrap();
+        write_manifest(&scratch.0, manifest.generation, original_manifest);
         let error = match result.expect("boundary-length recovery panicked") {
             Ok(engine) => {
                 let _ = engine.close();
@@ -175,7 +189,7 @@ fn boundary_lengths(
             continue;
         }
         let mut bytes = original_manifest[..len.min(original_manifest.len())].to_vec();
-        if bytes.len() >= 4 {
+        if bytes.len() >= 8 {
             reseal(&mut bytes);
         }
         check(manifest_path, original_manifest, &bytes, &bytes);
@@ -187,30 +201,30 @@ fn boundary_lengths(
         let mut updated = Manifest::decode(original_manifest).unwrap();
         updated.runs[0].len = len as u64;
         updated.runs[0].run_len = 0;
-        updated.runs[0].sum = crc(&[&bytes]);
+        updated.runs[0].sum = checksum(&[&bytes]);
         let manifest_bytes = updated.encode().unwrap();
         check(&run_path, &run_original, &bytes, &manifest_bytes);
     }
 
-    // Table file lengths across header (56), trailer (12) and record-header (8 and 16) boundaries.
+    // Table file lengths across header (56), trailer (16) and record-header (8 and 16) boundaries.
     for len in 0..=96 {
         if len == table_original.len() {
             continue;
         }
         let mut bytes = table_original[..len.min(table_original.len())].to_vec();
         bytes.resize(len, 0);
-        if bytes.len() >= 12 {
-            let count_at = bytes.len() - 12;
+        if bytes.len() >= 16 {
+            let count_at = bytes.len() - 16;
             bytes[count_at..count_at + 8].copy_from_slice(&0u64.to_le_bytes());
             reseal(&mut bytes);
         }
         let mut updated = Manifest::decode(original_manifest).unwrap();
         updated.tables[0].len = len as u64;
         updated.tables[0].records = 0;
-        updated.tables[0].sum = if bytes.len() >= 4 {
-            crc(&[&bytes[..bytes.len() - 4]])
+        updated.tables[0].sum = if bytes.len() >= 8 {
+            checksum(&[&bytes[..bytes.len() - 8]])
         } else {
-            crc(&[&bytes])
+            checksum(&[&bytes])
         };
         let manifest_bytes = updated.encode().unwrap();
         check(&table_path, &table_original, &bytes, &manifest_bytes);
@@ -289,13 +303,13 @@ fn mutations(iterations: usize, seed: u64) {
                 fs::remove_file(old).unwrap();
                 fs::write(FileId::Data(id).path(&scratch.0), &bytes).unwrap();
                 entry.id = id;
-                // A table's entry holds the CRC-32 its file ends with.
-                entry.sum = crc(&[&bytes[..bytes.len() - 4]]);
+                // A table's entry holds the XXH64 its file ends with.
+                entry.sum = checksum(&[&bytes[..bytes.len() - 8]]);
             }
             if manifest.waiting.is_empty() {
                 manifest.next_run_id = (manifest.runs.len() + manifest.tables.len()) as u64 + 1;
             }
-            fs::write(&manifest_path, manifest.encode().unwrap()).unwrap();
+            select(&scratch.0, &manifest);
             assert!(!manifest.runs.is_empty() && !manifest.tables.is_empty());
             assert_eq!(
                 manifest
@@ -336,7 +350,7 @@ fn mutations(iterations: usize, seed: u64) {
                     4 => &[8, 8, 8, 8, 8],
                     _ => unreachable!(),
                 };
-                for &n in [1, 8, 8, 8, 4].iter().chain(widths) {
+                for &n in [1, 8, 8, 8, 8].iter().chain(widths) {
                     manifest_fields.push((at, n));
                     at += n;
                 }
@@ -353,14 +367,11 @@ fn mutations(iterations: usize, seed: u64) {
                 let run_len = entry.run_len as usize;
                 // Raw validators are exercised even when outer file checksums
                 // would prevent recovery from reaching the run decoder.
-                let mut raw = mutate(
-                    &run_file[..run_len],
-                    &run_fields(&run_file[..run_len]),
-                    iteration,
-                    &mut rng,
-                );
-                if iteration % 2 == 0 && raw.len() == run_len {
-                    reseal_run(&mut raw, &run_file[..run_len]);
+                let (original_run, index) = packed_run(&run_file, entry);
+                let frames = &run_file[..index];
+                let mut raw = mutate(original_run, &run_fields(original_run), iteration, &mut rng);
+                if iteration % 2 == 0 && raw.len() == original_run.len() {
+                    reseal_run(&mut raw, original_run);
                 }
                 validate_run(&raw);
                 let table = &manifest.tables[rng.below(manifest.tables.len())];
@@ -369,7 +380,16 @@ fn mutations(iterations: usize, seed: u64) {
                 let (path, original, fields) = match iteration % 4 {
                     0 => (&current_path, &current, vec![(8, 8)]),
                     1 => (&manifest_path, &original_manifest, manifest_fields.clone()),
-                    2 => (&run_path, &run_file, run_fields(&run_file[..run_len])),
+                    2 => (
+                        &run_path,
+                        &run_file,
+                        vec![
+                            (4, 4),
+                            (index, 4),
+                            (original_run.len(), 8),
+                            (run_len - 4, 4),
+                        ],
+                    ),
                     _ => (&table_path, &table_file, table_fields(&table_file)),
                 };
                 let mut mutated = mutate(original, &fields, iteration, &mut rng);
@@ -391,31 +411,33 @@ fn mutations(iterations: usize, seed: u64) {
                         .iter_mut()
                         .find(|t| t.id == table.id)
                         .unwrap();
-                    entry.sum = crc(&[&mutated[..mutated.len() - 4]]);
-                    fs::write(&manifest_path, updated.encode().unwrap()).unwrap();
+                    entry.sum = checksum(&[&mutated[..mutated.len() - 8]]);
+                    select(&scratch.0, &updated);
                 }
                 if resealed && path == &run_path {
-                    reseal_run(&mut mutated[..run_len], &run_file[..run_len]);
+                    reseal_run(&mut mutated[..original_run.len()], original_run);
                     let mut updated = Manifest::decode(&original_manifest).unwrap();
                     updated
                         .runs
                         .iter_mut()
                         .find(|r| r.id == entry.id)
                         .unwrap()
-                        .sum = crc(&[&mutated]);
-                    fs::write(&manifest_path, updated.encode().unwrap()).unwrap();
+                        .sum = checksum(&[&mutated]);
+                    select(&scratch.0, &updated);
                 }
-                fs::write(path, &mutated).unwrap();
-                let footer = run_file[run_len - 40..].first_chunk().unwrap();
-                let frames = &run_file[..u32::from_le_bytes(*footer) as usize];
+                if path == &manifest_path && resealed {
+                    write_manifest(&scratch.0, manifest.generation, &mutated);
+                } else {
+                    fs::write(path, &mutated).unwrap();
+                }
                 let in_frames = path == &run_path && !mutated.starts_with(frames);
                 let result = catch_unwind(AssertUnwindSafe(|| Engine::open(&scratch.0, options)));
                 fs::write(path, original).unwrap();
-                fs::write(&manifest_path, &original_manifest).unwrap();
+                write_manifest(&scratch.0, manifest.generation, &original_manifest);
                 match result.expect("mutated recovery panicked") {
                     Ok(recovered) => {
                         let actual = contents(&recovered);
-                        // CRC-preserving metadata changes may change the ceiling
+                        // Checksum-preserving metadata changes may change the ceiling
                         // or ordering, but all read paths must still agree.
                         if !resealed {
                             assert_eq!(actual, expected);
@@ -493,10 +515,7 @@ impl Saved {
     /// so that its ID is 3 and the next ID is 4, with one run each and a table
     /// file of four records of "a".
     fn keyspaces(name: &str) -> Self {
-        let options = Options {
-            partitions: Some(1),
-            ..Options::default()
-        };
+        let options = Options::default();
         let engine = Engine::in_memory(options).unwrap();
         let put = |space: &str, key: &[u8], value: &[u8]| {
             let ks = engine.keyspace(space).unwrap();
@@ -545,14 +564,21 @@ impl Saved {
         let originals: Vec<_> = (files.iter())
             .map(|(path, _)| fs::read(path).unwrap())
             .collect();
+        let replace = |path: &Path, bytes: &[u8]| {
+            if path.ends_with(MANIFEST) {
+                write_manifest(dir, self.manifest.generation, bytes);
+            } else {
+                fs::write(path, bytes).unwrap();
+            }
+        };
         for (path, bytes) in files {
-            fs::write(path, bytes).unwrap();
+            replace(path, bytes);
         }
         let before = super::tests::files(dir);
         let result = catch_unwind(AssertUnwindSafe(|| Engine::open(dir, Options::default())));
         assert_eq!(before, super::tests::files(dir), "recovery changed files");
         for ((path, _), original) in files.iter().zip(originals) {
-            fs::write(path, original).unwrap();
+            replace(path, &original);
         }
         let error = match result.expect("recovery panicked") {
             Ok(_) => panic!("recovery accepted {message}"),
@@ -578,7 +604,7 @@ impl Saved {
         let manifest = self.with(|m| {
             m.runs[0].len = bytes.len() as u64;
             m.runs[0].run_len = run_len;
-            m.runs[0].sum = crc(&[&bytes]);
+            m.runs[0].sum = checksum(&[&bytes]);
         });
         let (path, _) = committed(&self.scratch.0);
         self.refuses(&[(self.run().0, bytes), (path, manifest)], message);
@@ -597,7 +623,7 @@ impl Saved {
         let manifest = self.with(|m| {
             change(m);
             m.tables[0].len = bytes.len() as u64;
-            m.tables[0].sum = crc(&[&bytes[..bytes.len() - 4]]);
+            m.tables[0].sum = checksum(&[&bytes[..bytes.len() - 8]]);
         });
         let table = FileId::Data(self.manifest.tables[0].id).path(&self.scratch.0);
         let (path, _) = committed(&self.scratch.0);
@@ -624,6 +650,8 @@ fn a_manifest_whose_fields_disagree_is_refused_with_the_reason() {
     let set = |bytes: &mut Vec<u8>, at: usize, value: u32| {
         bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
     };
+
+    invalid(&|m| m.last_seq = Clock::MAX + 1);
 
     // The keyspaces: their names, IDs and table.
     fields("a run belongs to a keyspace that is not listed", &|m| {
@@ -671,6 +699,15 @@ fn a_manifest_whose_fields_disagree_is_refused_with_the_reason() {
     };
     fields(KEYSPACES, &|m| m.keyspaces[0].dictionaries = vec![entry(0)]);
     fields(KEYSPACES, &|m| m.keyspaces[0].active_dictionary = 7);
+    fields(KEYSPACES, &|m| {
+        m.keyspaces[0].ranges = Some((7, vec![vec![1]]))
+    });
+    for cuts in [vec![vec![]], vec![vec![2], vec![2]], vec![vec![2], vec![1]]] {
+        fields(KEYSPACES, &|m| {
+            m.keyspaces[0].dictionaries.push(entry(7));
+            m.keyspaces[0].ranges = Some((7, cuts.clone()));
+        });
+    }
     let twice = saved.with(|m| {
         for space in &mut m.keyspaces[..2] {
             space.dictionaries = vec![entry(7)];
@@ -682,9 +719,9 @@ fn a_manifest_whose_fields_disagree_is_refused_with_the_reason() {
 
     // Dictionary IDs and lengths must fit the dictionary reader. The
     // owner of each dictionary must exist.
-    for (offset, width) in [(9, 8), (21, 4), (29, 4)] {
+    for (offset, width) in [(9, 8), (21, 4), (33, 4)] {
         let mut bytes = saved.with(|m| m.keyspaces[0].dictionaries.push(entry(7)));
-        let at = MANIFEST_HEADER_LEN + table + 45 * saved.manifest.runs.len() + offset;
+        let at = MANIFEST_HEADER_LEN + table + 49 * saved.manifest.runs.len() + offset;
         bytes[at..at + width].fill(255);
         reseal(&mut bytes);
         assert_eq!(Manifest::decode(&bytes).unwrap_err(), Damage::ORDER);
@@ -700,7 +737,7 @@ fn a_manifest_whose_fields_disagree_is_refused_with_the_reason() {
     invalid(&|m| m.runs[1].id = m.runs[0].id);
     // A view must name a file. First uses follow file order. Only the
     // catalog knows which keys the views together must cover.
-    let views = runs + 45 * saved.manifest.runs.len() + 69 * saved.manifest.tables.len();
+    let views = runs + 49 * saved.manifest.runs.len() + 73 * saved.manifest.tables.len();
     bytes(ORDER, &|b| b[views + 12] = 2);
     invalid(&|m| m.views[0].run = m.runs.len());
     invalid(&|m| m.views[0].bounds = Some((b"z".to_vec(), b"a".to_vec())));
@@ -738,7 +775,7 @@ fn a_manifest_whose_fields_disagree_is_refused_with_the_reason() {
     // The rest: no catalog, no next ID, a table with an empty range, another
     // generation or number of records.
     bytes(ORDER, &|b| {
-        let end = b.len() - 4 - lengths.metadata as usize;
+        let end = b.len() - 8 - lengths.metadata as usize;
         b.drain(end - lengths.catalog as usize..end);
         set(b, 80, 0);
     });
@@ -790,14 +827,14 @@ fn a_table_file_with_records_that_cannot_be_is_refused() {
     // A record header that reaches into the trailer.
     for remaining in 1..16 {
         let mut bytes = original[..second].to_vec();
-        bytes[48..56].copy_from_slice(&u64::MAX.to_le_bytes());
+        bytes[48..56].copy_from_slice(&Clock::MAX.to_le_bytes());
         bytes.extend(vec![0; remaining]);
         bytes.extend_from_slice(&1u64.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
         reseal(&mut bytes);
         let listed = |m: &mut Manifest| {
-            m.last_seq = u64::MAX;
-            m.tables[0].to = u64::MAX;
+            m.last_seq = Clock::MAX;
+            m.tables[0].to = Clock::MAX;
             m.tables[0].records = 1;
         };
         saved.refuses_table(bytes, listed, TABLE);
@@ -862,8 +899,7 @@ fn filtered(name: &str, rule: crate::PrefixFilter, keys: impl Iterator<Item = St
     Saved::new(name, engine)
 }
 
-/// A filter that would hide a key from reads is found when a store opens,
-/// although its sums match: the filters are compared with the keys.
+/// The full walk in tests compares filters with keys even when sums match.
 #[test]
 fn filters_that_disagree_with_their_run_or_rule_are_refused() {
     let set = |bytes: &mut Vec<u8>, at: usize, value: u64| {
@@ -928,13 +964,137 @@ fn filters_that_disagree_with_their_run_or_rule_are_refused() {
 #[test]
 fn recovery_names_an_unsupported_manifest_version() {
     let saved = Saved::keyspaces("manifest-version");
-    for version in [0, 1, 2, 3, 4, 5, 6, 8, u32::MAX] {
+    for version in (0..MANIFEST_VERSION).chain([MANIFEST_VERSION + 1, u32::MAX]) {
         let bytes = saved.with_bytes(|b| b[8..12].copy_from_slice(&version.to_le_bytes()));
         let message = format!("unsupported manifest version {version}");
         // Whatever its length.
         saved.refuses_manifest(bytes[..12].to_vec(), &message);
         saved.refuses_manifest(bytes, &message);
     }
-    let bytes = saved.with_bytes(|b| b[12..16].copy_from_slice(&2u32.to_le_bytes()));
-    saved.refuses_manifest(bytes, "unsupported manifest flags 0x2");
+    let bytes = saved.with_bytes(|b| b[12..16].copy_from_slice(&4u32.to_le_bytes()));
+    saved.refuses_manifest(bytes, "unsupported manifest flags 0x4");
+}
+
+/// A copied file can have a good checksum of its own. CURRENT and
+/// MANIFEST must agree even at the same generation in two stores.
+#[test]
+fn opening_names_each_changed_or_misplaced_checkpoint_file() {
+    fn files(dir: &Path, byte: u8) -> Vec<PathBuf> {
+        let engine = Engine::in_memory(Options {
+            compression: Compression::Uncompressed,
+            ..Options::default()
+        })
+        .unwrap();
+        let space = engine.ks();
+        let mut batch = crate::WriteBatch::new();
+        for i in 0..128u32 {
+            batch.put(&space, &i.to_be_bytes(), &[byte; 512]);
+        }
+        engine.ingest_sorted(&batch).unwrap();
+        space.put(b"table", &[byte; 64]).unwrap();
+        let samples: Vec<_> = (0..2000)
+            .map(|i| format!("item {i} costs {} units", i % 97))
+            .collect();
+        let sizes: Vec<_> = samples.iter().map(String::len).collect();
+        let mut bytes = Vec::with_capacity(4096);
+        zstd_safe::train_from_buffer(&mut bytes, samples.concat().as_bytes(), &sizes).unwrap();
+        let dictionary =
+            SharedDictionary::new(byte.into(), bytes, engine.core.chunks.ledger().clone()).unwrap();
+        let dictionaries = engine.core.read_shared().keyspaces[&space.id()]
+            .dictionaries
+            .clone();
+        dictionaries.state.lock().unwrap().current =
+            crate::run::Dictionaries::single(Some(dictionary));
+        engine.checkpoint_to(dir).unwrap();
+        drop(space);
+        engine.close().unwrap();
+        let (path, manifest) = committed(dir);
+        // Exchange two whole frames, including their individual CRCs.
+        let entry = &manifest.runs[0];
+        let path_run = FileId::Data(entry.id).path(dir);
+        let bytes = fs::read(&path_run).unwrap();
+        let (_, index) = packed_run(&bytes, entry);
+        let offset = |i: usize| {
+            let at = index + 8 * i;
+            u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
+        };
+        let mut swapped = bytes.clone();
+        swapped[..offset(2)].rotate_left(offset(1));
+        fs::write(&path_run, swapped).unwrap();
+        refused(dir, &path_run);
+        fs::write(path_run, bytes).unwrap();
+        vec![
+            dir.join(CURRENT),
+            path,
+            FileId::Dictionary(byte.into()).path(dir),
+            FileId::Data(manifest.runs[0].id).path(dir),
+            FileId::Data(manifest.tables[0].id).path(dir),
+        ]
+    }
+    fn waiting(dir: &Path, byte: u8) -> Vec<PathBuf> {
+        let engine = super::waiting_tests::waiting_with_value(dir, byte);
+        let old = fs::read(dir.join(CURRENT)).unwrap();
+        engine.checkpoint_to(dir).unwrap();
+        // The gather was stopped deliberately.
+        drop(engine);
+        let files = manifest(dir).waiting;
+        assert_eq!(files.len(), 2);
+        let path = dir.join(CURRENT);
+        let current = fs::read(&path).unwrap();
+        fs::write(&path, old).unwrap();
+        // The matching earlier manifest and all its files are still here.
+        let restored = Engine::open_existing(dir, Options::default()).unwrap();
+        assert_eq!(restored.metadata().as_deref(), Some(b"empty".as_slice()));
+        restored.close().unwrap();
+        fs::write(path, current).unwrap();
+        files
+            .into_iter()
+            .map(|w| FileId::Data(w.id).path(dir))
+            .collect()
+    }
+    fn refused(dir: &Path, path: &Path) {
+        let error = Engine::open_existing(dir, Options::default()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Corruption, "{error}");
+        assert_eq!(error.path(), Some(path), "{error}");
+    }
+    for make in [files, waiting] {
+        let left = Scratch::new("damaged");
+        let right = Scratch::new("other");
+        for (path, other) in make(&left.0, 1).into_iter().zip(make(&right.0, 2)) {
+            let bytes = fs::read(&path).unwrap();
+            let n = bytes.len();
+            let mut changed = bytes.clone();
+            changed[n / 2] ^= 1;
+            let mut span = bytes.clone();
+            for b in &mut span[n / 4..n / 2] {
+                *b ^= 0xff;
+            }
+            let mut swapped = bytes.clone();
+            let width = n / 4;
+            swapped[..2 * width].rotate_left(width);
+            let mut longer = bytes.clone();
+            longer.push(0);
+            for damage in [changed, span, swapped, bytes[..n - 1].to_vec(), longer] {
+                assert_ne!(bytes, damage, "{}", path.display());
+                fs::write(&path, damage).unwrap();
+                refused(&left.0, &path);
+            }
+            // With two valid but mismatched files, the manifest is the
+            // one that fails the check against CURRENT.
+            let copied = fs::read(other).unwrap();
+            assert_ne!(bytes, copied);
+            fs::write(&path, copied).unwrap();
+            let expected = if path.ends_with(CURRENT) {
+                checkpoint_dir(&left.0, 1).join(MANIFEST)
+            } else {
+                path.clone()
+            };
+            refused(&left.0, &expected);
+            fs::write(path, bytes).unwrap();
+        }
+        Engine::open_existing(&left.0, Options::default())
+            .unwrap()
+            .close()
+            .unwrap();
+    }
 }

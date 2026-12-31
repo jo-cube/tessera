@@ -62,24 +62,18 @@ fn discard(dir: &Path, generation: u64) {
 /// One keyspace of a checkpoint image.
 struct ImageKeyspace {
     waiting: BTreeMap<u128, Object>,
-    active_dictionary: Option<Arc<SharedDictionary>>,
+    active: crate::run::Dictionaries,
     prefix_filter: crate::PrefixFilter,
     id: u32,
     name: Arc<str>,
     runs: catalog::Runs,
 }
 
-/// A table of a checkpoint image and the last sequence number in it.
-struct ImageTable {
-    table: TableView,
-    last: Option<u64>,
-}
-
-/// One unflushed cohort of a checkpoint image: its frozen tables, or
-/// views of the active tables.
+/// A frozen or active table at the checkpoint ceiling.
 struct ImageCohort {
     id: u128,
-    tables: Vec<ImageTable>,
+    table: TableView,
+    last: Option<u64>,
 }
 
 struct Image {
@@ -109,9 +103,9 @@ impl Core {
     /// section that writers, flush publication and ingestion cannot enter.
     /// Refused once a panic has left the schedule half changed.
     fn checkpoint_image(&self) -> Result<Image> {
-        let parts = self.write_all_partitions();
+        let parts = self.lock_writers();
         let shared = self.read_shared();
-        // Freezing needs every partition lock and publication needs the
+        // Freezing needs every writer stripe and publication needs the
         // shared write lock, so the visible cohorts, the active tables and
         // the runs are one cut.
         let mut cohorts: Vec<ImageCohort> = self
@@ -120,26 +114,18 @@ impl Core {
             .iter()
             .map(|cohort| ImageCohort {
                 id: cohort.id,
-                tables: (cohort.tables())
-                    .map(|table| ImageTable {
-                        table: table.view(),
-                        last: table.last_seq(),
-                    })
-                    .collect(),
+
+                table: cohort.table.view(),
+                last: cohort.table.last_seq(),
             })
             .collect();
-        let active: Vec<_> = parts
-            .iter()
-            .filter(|part| !part.active.is_empty())
-            .map(|part| ImageTable {
-                table: part.active.view(),
-                last: part.active.last_seq(),
-            })
-            .collect();
+        let active = &parts[0].active;
         if !active.is_empty() {
             cohorts.push(ImageCohort {
                 id: self.cohorts.active_id(),
-                tables: active,
+
+                table: active.view(),
+                last: active.last_seq(),
             });
         }
         let waves = self.waves.checkpoint().ok_or_else(|| {
@@ -155,7 +141,7 @@ impl Core {
                 .iter()
                 .map(|(&id, space)| ImageKeyspace {
                     waiting: Default::default(),
-                    active_dictionary: space.dictionaries.active(),
+                    active: space.dictionaries.current(),
                     prefix_filter: space.prefix_filter(),
                     id,
                     name: Arc::clone(&space.name),
@@ -177,6 +163,12 @@ struct Commit<'a> {
     report: CheckpointReport,
 }
 
+struct Stored {
+    id: FileId,
+    stamp: Stamp,
+    reused: bool,
+}
+
 impl<'a> Commit<'a> {
     fn new(
         dir: &'a Path,
@@ -186,7 +178,12 @@ impl<'a> Commit<'a> {
         metadata: Option<&[u8]>,
     ) -> Self {
         let keyspaces = image.keyspaces.iter().map(|space| KeyspaceEntry {
-            active_dictionary: space.active_dictionary.as_ref().map_or(0, |d| d.id),
+            active_dictionary: space.active.first.as_ref().map_or(0, |d| d.id),
+            ranges: space
+                .active
+                .ranges
+                .as_ref()
+                .map(|r| (r.other.as_ref().map_or(0, |d| d.id), r.cuts.clone())),
             prefix_filter: space.prefix_filter,
             dictionaries: Vec::new(),
             id: space.id,
@@ -226,8 +223,20 @@ impl<'a> Commit<'a> {
         }
     }
 
-    /// Sync the data directory before writing the manifest.
-    fn write(&mut self, image: &mut Image, previous: Option<&Manifest>) -> Result<()> {
+    /// Sync the data directory, write the manifest and return its checksum.
+    fn write(
+        &mut self,
+        image: &mut Image,
+        previous: Option<&Manifest>,
+        workers: usize,
+    ) -> Result<u64> {
+        // A test stopping the writer at a file boundary owns its thread.
+        #[cfg(test)]
+        let workers = if ON_STEP.with(|hook| hook.borrow().is_some()) {
+            1
+        } else {
+            workers
+        };
         self.manifest.catalog = image.catalog().ok_or_else(|| {
             let error = io::Error::other("inconsistent checkpoint catalog");
             write_error(self.dir)(error)
@@ -235,8 +244,8 @@ impl<'a> Commit<'a> {
         let path = self.dir.join(DATA);
         fs::create_dir_all(&path).map_err(write_error(&path))?;
         self.dictionaries(image)?;
-        self.runs(image)?;
-        self.waiting(image)?;
+        self.runs(image, workers)?;
+        self.waiting(image, workers)?;
         self.tables(image, previous)?;
         sync_dir(&path).map_err(write_error(&path))?;
         self.manifest()
@@ -245,12 +254,12 @@ impl<'a> Commit<'a> {
     /// Puts data file `id` in the data folder. Use the one there if its length is that of
     /// the `known` stamp, else a new one from `fill`, which returns its stamp.
     fn file(
-        &mut self,
+        dir: &Path,
         id: FileId,
         known: Option<Stamp>,
         fill: impl FnOnce(&File) -> io::Result<Stamp>,
-    ) -> Result<Stamp> {
-        let path = id.path(self.dir);
+    ) -> Result<Stored> {
+        let path = id.path(dir);
         let stored = match known {
             Some((len, _)) => is_stored(&path, len).map_err(write_error(&path))?,
             None => false,
@@ -259,8 +268,16 @@ impl<'a> Commit<'a> {
             Some(stamp) if stored => stamp,
             _ => write_file(&path, fill).map_err(write_error(&path))?,
         };
+        Ok(Stored {
+            id,
+            stamp,
+            reused: stored,
+        })
+    }
+
+    fn account(&mut self, Stored { id, stamp, reused }: Stored) -> Stamp {
         let report = &mut self.report;
-        let (bytes, runs) = if stored {
+        let (bytes, runs) = if reused {
             (&mut report.bytes_reused, &mut report.runs_reused)
         } else {
             (&mut report.bytes_written, &mut report.runs_written)
@@ -271,7 +288,7 @@ impl<'a> Commit<'a> {
             report.runs += 1;
             report.largest_run_bytes = report.largest_run_bytes.max(stamp.0 as usize);
         }
-        Ok(stamp)
+        stamp
     }
 
     /// The dictionaries each keyspace's files and its next flush use.
@@ -282,17 +299,20 @@ impl<'a> Commit<'a> {
                 Object::Keys(keys) => Some(keys.dictionaries()),
                 Object::Pages(_) => None,
             });
-            let used: BTreeMap<u64, _> = (space.active_dictionary.iter())
+            let used: BTreeMap<u64, _> = space
+                .active
+                .iter()
                 .chain(packed)
                 .chain(waiting.flatten())
                 .map(|dictionary| (dictionary.id, dictionary))
                 .collect();
             for (id, dictionary) in used {
                 let stamp = dictionary_stamp(dictionary);
-                let (len, sum) = self.file(FileId::Dictionary(id), Some(stamp), |mut out| {
+                let file = Self::file(self.dir, FileId::Dictionary(id), Some(stamp), |mut out| {
                     out.write_all(&dictionary_file(dictionary))?;
                     Ok(stamp)
                 })?;
+                let (len, sum) = self.account(file);
                 let len = len as u32;
                 self.manifest.keyspaces[at]
                     .dictionaries
@@ -303,32 +323,16 @@ impl<'a> Commit<'a> {
     }
 
     /// The packed runs. Views of parts of one run share its file.
-    fn runs(&mut self, image: &Image) -> Result<()> {
+    fn runs(&mut self, image: &Image, workers: usize) -> Result<()> {
         let mut ordinals = HashMap::new();
+        let mut runs = Vec::new();
         for space in &image.keyspaces {
             for (row, run) in &space.runs {
-                let (id, sum) = run.checkpoint(new_run_id);
-                let index = match ordinals.entry(*id) {
-                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        let known = sum.get().map(|&sum| (run_file_len(run), sum));
-                        let (len, crc) =
-                            self.file(FileId::Data(*id), known, |out| encode_run(run, out))?;
-                        let _ = sum.set(crc);
-                        self.manifest.records += run.len() as u64;
-                        let index = self.manifest.runs.len();
-                        self.manifest.runs.push(RunEntry {
-                            id: *id,
-                            len,
-                            sum: crc,
-                            keyspace: space.id,
-                            dictionary: run.dictionary().map_or(0, |d| d.id),
-                            run_len: run.stored_len() as u32,
-                        });
-                        e.insert(index);
-                        index
-                    }
-                };
+                let (id, stamp) = run.checkpoint(new_run_id);
+                let index = *ordinals.entry(*id).or_insert_with(|| {
+                    runs.push((space.id, run, *id, stamp));
+                    runs.len() - 1
+                });
                 self.manifest.views.push(View {
                     run: index,
                     row: *row,
@@ -336,24 +340,58 @@ impl<'a> Commit<'a> {
                 });
             }
         }
+        let dir = self.dir;
+        let files = files_in_order(&runs, workers, |&(_, run, id, stamp)| {
+            Self::file(dir, FileId::Data(id), stamp.get().copied(), |out| {
+                encode_run(run, out)
+            })
+        });
+        for ((keyspace, run, id, stamp), file) in runs.into_iter().zip(files) {
+            let (len, sum) = self.account(file?);
+            let _ = stamp.set((len, sum));
+            self.manifest.records += run.len() as u64;
+            self.manifest.runs.push(RunEntry {
+                id,
+                len,
+                sum,
+                keyspace,
+                dictionary: run.dictionary().map_or(0, |d| d.id),
+                run_len: (len - filter_len(run))
+                    .try_into()
+                    .map_err(|_| write_error(self.dir)(io::Error::other("run file too long")))?,
+            });
+        }
         Ok(())
     }
 
-    /// The value pages, then the key files, which name pages listed before
-    /// them.
-    fn waiting(&mut self, image: &Image) -> Result<()> {
+    /// Page identities are fixed when pinning the catalog. Files can be
+    /// written independently, but the manifest always lists pages first.
+    fn waiting(&mut self, image: &Image, workers: usize) -> Result<()> {
         let objects = || image.keyspaces.iter().flat_map(|s| s.waiting.values());
         let pages = objects().filter(|object| object.records() == 0);
-        for object in pages.chain(objects().filter(|object| object.records() != 0)) {
+        let ordered: Vec<_> = pages
+            .chain(objects().filter(|object| object.records() != 0))
+            .collect();
+        let dir = self.dir;
+        let files = files_in_order(&ordered, workers, |&object| {
             let disk = object.disk();
             let known = disk.stamp.get().copied();
-            let (len, sum) = self.file(FileId::Data(disk.id()), known, |mut out| {
+            Self::file(dir, FileId::Data(disk.id()), known, |mut out| {
                 let (header, data) = object.parts();
-                out.write_all(&header)?;
-                out.write_all(data)?;
+                let parts = match object {
+                    Object::Pages(_) => [data, header.as_slice()],
+                    Object::Keys(_) => [header.as_slice(), data],
+                };
+                for part in parts {
+                    out.write_all(part)?;
+                }
                 let len = (header.len() + data.len()) as u64;
-                Ok((len, crc(&[&header, data])))
-            })?;
+                Ok((len, checksum(&parts)))
+            })
+        });
+        for (object, file) in ordered.into_iter().zip(files) {
+            let disk = object.disk();
+            let (len, sum) = self.account(file?);
             let _ = disk.stamp.set((len, sum));
             let records = object.records() as u64;
             self.manifest.records += records;
@@ -392,7 +430,7 @@ impl<'a> Commit<'a> {
                 self.manifest.tables.push(entry.clone());
             }
             // A frozen cohort's files may already hold all its records.
-            if (cohort.tables.iter()).all(|table| table.last.is_none_or(|last| last <= from)) {
+            if cohort.last.is_none_or(|last| last <= from) {
                 continue;
             }
             let listed = |record: &Record<'_>| {
@@ -400,19 +438,18 @@ impl<'a> Commit<'a> {
                     && KeyPrefix::split(record.key).is_some_and(|(id, _)| live.contains(&id))
             };
             let start = Key::plain(&[]);
-            let written_since = cohort.tables.iter().any(|image| {
-                let found = image.table.find_from(start, |r| listed(&r).then_some(()));
-                found.is_some()
-            });
-            if !written_since {
+            if cohort
+                .table
+                .find_from(start, |r| listed(&r).then_some(()))
+                .is_none()
+            {
                 continue;
             }
             let records = |write: &mut dyn FnMut(Record<'_>) -> io::Result<()>| {
-                let failed = cohort.tables.iter().find_map(|image| {
-                    (image.table)
-                        .find_from(start, |r| if listed(&r) { write(r).err() } else { None })
-                });
-                failed.map_or(Ok(()), Err)
+                cohort
+                    .table
+                    .find_from(start, |r| if listed(&r) { write(r).err() } else { None })
+                    .map_or(Ok(()), Err)
             };
             let id = new_run_id();
             let path = FileId::Data(id).path(self.dir);
@@ -429,7 +466,7 @@ impl<'a> Commit<'a> {
     }
 
     /// The manifest, once it passes the checks that opening will make.
-    fn manifest(&mut self) -> Result<()> {
+    fn manifest(&mut self) -> Result<u64> {
         // The counter is above every ID it gave, unless it started a fresh
         // namespace since. Recovery takes it from here.
         let counter = RUN_IDS.lock().unwrap_or_else(PoisonError::into_inner).1;
@@ -447,9 +484,12 @@ impl<'a> Commit<'a> {
         write_synced(&path, |mut out| out.write_all(&bytes)).map_err(write_error(&path))?;
         self.report.bytes_written += bytes.len() as u64;
         self.report.records += self.manifest.records;
+        #[cfg(test)]
+        recover::check_written(self.dir, self.manifest.generation)?;
         reached(Step::Manifest).map_err(write_error(&path))?;
         sync_dir(&folder).map_err(write_error(&folder))?;
-        sync_dir(self.dir).map_err(write_error(self.dir))
+        sync_dir(self.dir).map_err(write_error(self.dir))?;
+        Ok(manifest_sum(&bytes))
     }
 
     /// Removes what neither this generation nor the one before it needs, once
@@ -521,12 +561,20 @@ impl Core {
         reached(Step::Pinned).map_err(write_error(dir))?;
         let tmp = dir.join(CURRENT_TMP);
         let mut commit = Commit::new(dir, generation, previous.as_ref(), &image, metadata);
-        commit
-            .write(&mut image, previous.as_ref())
-            .and_then(|()| {
-                write_synced(&tmp, |mut out| out.write_all(&encode_current(generation)))
-                    .and_then(|()| reached(Step::Rename))
-                    .map_err(write_error(&tmp))
+        let workers = if self.memory_limit.is_some() {
+            1
+        } else {
+            self.background_threads
+        };
+        let sum = commit
+            .write(&mut image, previous.as_ref(), workers)
+            .and_then(|sum| {
+                write_synced(&tmp, |mut out| {
+                    out.write_all(&encode_current(generation, sum))
+                })
+                .and_then(|()| reached(Step::Rename))
+                .map_err(write_error(&tmp))?;
+                Ok(sum)
             })
             .inspect_err(|_| discard(dir, generation))?;
         if let Err(error) = fs::rename(&tmp, dir.join(CURRENT)) {
@@ -537,7 +585,7 @@ impl Core {
             // removes it unless CURRENT names it.
             let failed = write_error(dir)(error);
             return Err(match current_generation(dir).ok().flatten() {
-                Some(named) if named == generation => {
+                Some(named) if named == (generation, sum) => {
                     let _ = sync_dir(dir);
                     failed.with_committed(commit.report)
                 }

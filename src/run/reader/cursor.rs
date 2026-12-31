@@ -84,6 +84,7 @@ pub struct RunCursor<'a> {
     /// first, because its values are probably wanted: the last block gave up
     /// one, or the reader said so.
     expects_values: bool,
+    expanded: bool,
 }
 
 /// The block a cursor is walking.
@@ -343,8 +344,17 @@ impl<'a> RunCursor<'a> {
     /// gathered or its shared suffix copied, even in a fully decoded block.
     /// Must precede [`head_record`](Self::head_record).
     pub(in crate::run) fn load_value(&mut self) -> Result<(), CorruptRun> {
+        self.load_for(|_, _, _| false).map(|_| ())
+    }
+
+    /// Returns whether the builder can take the encoded value directly.
+    pub(in crate::run) fn load_for(
+        &mut self,
+        copy: impl FnOnce(&SharedDictionary, &[u8], &mut Vec<u8>) -> bool,
+    ) -> Result<bool, CorruptRun> {
+        self.expanded = false;
         if self.head.is_none_or(|head| head.tombstone) {
-            return Ok(());
+            return Ok(false);
         }
         self.expects_values = true;
         let block = self.loaded.as_mut().expect("a head has a loaded block");
@@ -359,9 +369,26 @@ impl<'a> RunCursor<'a> {
         if block.layout.needs_gather() {
             workspace
                 .position
-                .fetch_value(block.view(&workspace.scratch));
+                .fetch_value(block.view(&workspace.scratch))
+                .map_err(|error| block.frame.block_error(error))?;
         }
-        Ok(())
+        if let Some(d) = self.view.dictionary
+            && let Some(words) = &d.words
+        {
+            let values = block.raw_values.unwrap_or_else(|| {
+                block
+                    .layout
+                    .values(loaded_bytes(&workspace.scratch, &block.frame))
+            });
+            let v = workspace.position.value_bytes(values);
+            if copy(d, v, &mut workspace.expanded) {
+                self.expanded = !workspace.expanded.is_empty();
+                return Ok(true);
+            }
+            words.unpack(workspace.position.key(), v, &mut workspace.expanded);
+            self.expanded = true;
+        }
+        Ok(false)
     }
 
     /// Returns the run's first key if nothing has been decoded since the
@@ -400,6 +427,8 @@ impl<'a> RunCursor<'a> {
         let workspace = &*self.workspace;
         let value = if head.tombstone {
             Value::Tombstone
+        } else if self.expanded {
+            Value::Bytes(&workspace.expanded)
         } else {
             assert!(!block.keys_only, "a value is loaded before it is read");
             let values = block.raw_values.unwrap_or_else(|| {
@@ -493,6 +522,7 @@ impl<'a> RunView<'a> {
             failure: None,
             head: None,
             expects_values: true,
+            expanded: false,
         }
     }
 }

@@ -156,6 +156,8 @@ struct World {
     flush_micros: Micros,
     keys: Keys,
     packing: u64,
+    /// Whether flush samples predict a further halving at gather.
+    saves_half: bool,
     spaces: u32,
     planner: Planner,
     rng: Rng,
@@ -203,6 +205,7 @@ impl World {
             flush_micros: flush_micros(),
             keys: scenario.keys,
             packing: scenario.packing,
+            saves_half: false,
             spaces: scenario.spaces,
             planner,
             rng: Rng(7),
@@ -310,6 +313,11 @@ impl World {
                         space,
                         size: size / u64::from(self.spaces),
                         waiting_cost: size / u64::from(self.spaces) / self.packing,
+                        saving: if self.saves_half {
+                            size / u64::from(self.spaces) / self.packing / 2
+                        } else {
+                            0
+                        },
                         records: size / u64::from(self.spaces) / RECORD,
                         above: self.keys == Keys::Ordered,
                     })
@@ -699,6 +707,41 @@ fn play_and_check(machine: Machine, scenario: &Scenario) {
     }
     if scenario.name == "random 3B" {
         assert!(outcome.flatness >= 0.9);
+    }
+}
+
+#[test]
+fn waiting_room_follows_the_records_still_to_gather() {
+    for spaces in [1, 32] {
+        let scenario = Scenario {
+            name: "changing record costs".to_string(),
+            base: 0,
+            spaces,
+            keys: Keys::New,
+            packing: 32,
+            steps: vec![],
+            compressions: 3.0,
+        };
+        let limits = Limits::new(TABLE, FIVE.workers);
+        let mut world = World::new(FIVE, limits, &scenario);
+        world.saves_half = true;
+        // Each wave costs one table after just over 32 flushes. Even
+        // a second wave and the two started flushes fit in this load.
+        let load = Step::Load(128 * (TABLE / RECORD));
+        world.step(load);
+        assert!(world.totals.gathered > 0.0);
+        assert!(world.peak_waiting <= (2 * 33 + limits.tables as u64) * TABLE);
+        world.step(Step::Settle);
+        assert_eq!(world.planner.waiting_cost, 0);
+
+        // The very same waiting charge fits in a single wave when
+        // a gather no longer promises to save space.
+        world.saves_half = false;
+        let before = world.totals.gathered;
+        world.step(load);
+        assert_eq!(world.totals.gathered, before);
+        world.step(Step::Settle);
+        assert_eq!(world.planner.waiting_cost, 0);
     }
 }
 

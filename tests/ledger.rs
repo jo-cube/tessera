@@ -1,7 +1,8 @@
 //! Compare admission charges with live Rust allocations at stable boundaries.
 //! Free pool chunks are not charged (the limit sets a share aside for them),
-//! so they are added to the charge. Workspace remains a conservative bound; native Zstd mallocs, reader buffers
-//! and directory pages are outside the measured/charged intersection. Large
+//! so they are added to the charge. Workspace is a conservative estimate.
+//! The allocator misses native Zstd allocations, and the ledger excludes
+//! active reader buffers and unused tree map capacity. Large
 //! values and a single builder keep these differences within [0.90, 1.15].
 
 use std::alloc::{GlobalAlloc, Layout, System};

@@ -7,7 +7,7 @@ impl Pool {
     }
 
     pub(in crate::engine) fn quiet_now(&self) {
-        self.lock().quiet(None, None);
+        self.lock().quiet(None, false);
         self.work.notify_one();
     }
 
@@ -421,6 +421,139 @@ fn shutdown_joins_a_claimed_piece_and_wakes_writers_before_it_finishes() {
 }
 
 #[test]
+fn a_writer_waiting_on_a_gather_resumes_on_progress_drop_failure_or_close() {
+    use crate::test_support::{Scratch, wait_until};
+    use std::sync::mpsc;
+
+    #[derive(Clone, Copy)]
+    enum Event {
+        Progress,
+        Drop,
+        Failure,
+        Close,
+    }
+    for event in [Event::Progress, Event::Drop, Event::Failure, Event::Close] {
+        let dir = Scratch::new("waiting-gather");
+        let options = Options {
+            memtable_size: 8192,
+            background_threads: 1,
+            compression: Compression::Uncompressed,
+            ..Options::default()
+        };
+        let e = Engine::open(&dir.0, options).unwrap();
+        let ks = e.keyspace("rows").unwrap();
+        let pool = e.core.waves.as_ref();
+        pool.freeze_time();
+        let mut map = Map::new();
+        // Hold the first wave until waiting files reach the ceiling.
+        ks.put(b"z", b"high").unwrap();
+        map.insert(b"z".to_vec(), b"high".to_vec());
+        e.flush().unwrap();
+        pool.lock().planner.set_hold_gather(ks.id(), true);
+        let (entered, here) = mpsc::channel();
+        let (resume, go) = mpsc::channel();
+        let go = Mutex::new(go);
+        pool.hooks.before.set(move |piece| {
+            if piece.kind == Kind::Gather {
+                entered.send(piece).unwrap();
+                if go.lock().unwrap().recv().unwrap() {
+                    return Err(CompactionError::Stale);
+                }
+            }
+            Ok(())
+        });
+        for &key in b"cba" {
+            ks.put(&[key], &[key; 6000]).unwrap();
+            map.insert(vec![key], vec![key; 6000]);
+            e.flush().unwrap();
+        }
+        let first = here.recv().unwrap();
+        assert_eq!(first.of, 2);
+        for &key in b"de" {
+            ks.put(&[key], &[key]).unwrap();
+            map.insert(vec![key], vec![key]);
+            assert_eq!(e.core.freeze_if(|_| true), Some(true));
+        }
+        assert_eq!(pool.pacing.load(Ordering::Acquire), first.job);
+        // One request larger than the initial share gets through.
+        ks.put(b"f", &[1; 3000]).unwrap();
+        map.insert(b"f".to_vec(), vec![1; 3000]);
+        let seq = e.core.current_seq();
+        let issued = pool.lock().issued;
+        let writer = ks.clone();
+        let task = std::thread::spawn(move || writer.put(b"c", b"new"));
+        wait_until(|| pool.lock().issued > issued);
+        assert_eq!(e.core.current_seq(), seq);
+        match event {
+            Event::Progress => {
+                // Fill the remaining grants with contenders. The first
+                // waiter keeps its place even if others wake first.
+                let mut others = Vec::new();
+                for key in 0..63u8 {
+                    let writer = ks.clone();
+                    let issued = pool.lock().issued;
+                    others.push(std::thread::spawn(move || writer.put(&[key], &[key])));
+                    wait_until(|| pool.lock().issued > issued);
+                    map.insert(vec![key], vec![key]);
+                }
+                resume.send(false).unwrap();
+                assert_eq!(here.recv().unwrap().index, 1);
+                task.join().unwrap().unwrap();
+                map.insert(b"c".to_vec(), b"new".to_vec());
+                pool.hooks.before.clear();
+                resume.send(false).unwrap();
+                for writer in others {
+                    writer.join().unwrap().unwrap();
+                }
+            }
+            Event::Drop => {
+                // The claimed piece cannot finish until the writer returns.
+                assert!(e.drop_keyspace("rows").unwrap());
+                assert_eq!(pool.pacing.load(Ordering::Acquire), 0);
+                assert_eq!(
+                    task.join().unwrap().unwrap_err().kind(),
+                    ErrorKind::KeyspaceDropped
+                );
+                assert_eq!(e.core.current_seq(), seq);
+                map.clear();
+                pool.hooks.before.clear();
+                resume.send(false).unwrap();
+            }
+            Event::Failure => {
+                pool.hooks.before.clear();
+                resume.send(true).unwrap();
+                assert_eq!(
+                    task.join().unwrap().unwrap_err().kind(),
+                    ErrorKind::Background
+                );
+            }
+            Event::Close => {
+                e.checkpoint().unwrap();
+                let close = e.clone();
+                let shutdown = std::thread::spawn(move || close.close());
+                assert_eq!(task.join().unwrap().unwrap_err().kind(), ErrorKind::Stopped);
+                pool.hooks.before.clear();
+                resume.send(false).unwrap();
+                shutdown.join().unwrap().unwrap();
+            }
+        }
+        if !matches!(event, Event::Close) {
+            e.flush().unwrap();
+            e.checkpoint().unwrap();
+        }
+        drop(ks);
+        e.close().unwrap();
+        let opened = Engine::open(&dir.0, options).unwrap();
+        check(
+            &mut opened.reader(),
+            &opened.keyspace("rows").unwrap(),
+            &map,
+        );
+        opened.close().unwrap();
+    }
+}
+
+#[test]
 fn deleted_high_keys_prevent_an_ordered_extension() {
     let e = engine(2);
     let ks = e.keyspace("above").unwrap();
@@ -479,7 +612,7 @@ fn reads_take_neither_the_scheduler_lock_nor_the_state_lock() {
         if table {
             ks.put(b"table", b"2").unwrap();
         }
-        let partitions = e.core.write_all_partitions();
+        let writers = e.core.lock_writers();
         let shared = e.core.write_shared();
         let scheduler = e.core.waves.as_ref().state.lock().unwrap();
         let (done, read) = std::sync::mpsc::channel();
@@ -503,7 +636,7 @@ fn reads_take_neither_the_scheduler_lock_nor_the_state_lock() {
             let seen = read.recv_timeout(crate::test_support::HANG_GUARD);
             drop(scheduler);
             drop(shared);
-            drop(partitions);
+            drop(writers);
             assert_eq!(seen, Ok((true, 1 + usize::from(table))));
         });
     }
@@ -637,9 +770,14 @@ fn diagnostics_unchanged_tail_scans_reuse_their_table_and_picture_pins() {
     for _ in 0..100 {
         probe();
     }
+    // The only shared writes are two borrows of the open page per scan,
+    // one to seek and one to copy the row. Re-pinning would add global work.
     assert_eq!(
         shared_writes::this_thread() - before,
-        shared_writes::SharedWrites::default()
+        shared_writes::SharedWrites {
+            global: 0,
+            striped: 2 * 100
+        }
     );
 }
 
@@ -798,7 +936,7 @@ fn packed_block_dictionary_trains_on_keys_and_refreshes_ordered_stripe() {
         .expect("key-heavy records should adopt a packed-block dictionary");
     let pic = pool.picture(ks.id()).unwrap();
     assert!(
-        pic.stale_dict_stripes(Some(active.id))
+        pic.stale_dict_stripes(&crate::run::Dictionaries::single(Some(active.clone())))
             .iter()
             .all(|&(_, stale)| stale == 0),
         "files written before adoption should be refreshed with the new dictionary"
@@ -833,11 +971,11 @@ fn packed_block_dictionary_trains_on_keys_and_refreshes_ordered_stripe() {
     let context = e.core.read_shared().keyspaces[&ks.id()]
         .dictionaries
         .clone();
-    let id = active.id;
+    let expected = crate::run::Dictionaries::single(Some(active.clone()));
     e.core.hooks.after_build.once(move |piece| {
         assert_eq!(piece.kind, Kind::Fold);
         assert!(piece.of > 1);
-        context.state.lock().unwrap().active = Some(active);
+        context.install_for_test(active);
     });
     for value in [1, 2] {
         let mut batch = WriteBatch::new();
@@ -848,7 +986,7 @@ fn packed_block_dictionary_trains_on_keys_and_refreshes_ordered_stripe() {
     }
     e.core.waves.tidy(&e.core);
     let picture = e.core.waves.picture(ks.id()).unwrap();
-    let stripes = picture.stale_dict_stripes(Some(id));
+    let stripes = picture.stale_dict_stripes(&expected);
     assert!(matches!(stripes.as_slice(), [(_, 0)]), "{stripes:?}");
 }
 
@@ -942,9 +1080,9 @@ fn check_quiet_fold(memory_limit: Option<usize>) {
     {
         let mut state = pool.state.lock().unwrap();
         assert_eq!(state.tidies.len(), 1);
-        state.quiet(Some(at - Duration::from_nanos(1)), None);
+        state.quiet(Some(at - Duration::from_nanos(1)), false);
         assert!(state.planner.idle());
-        state.quiet(Some(at), None);
+        state.quiet(Some(at), false);
         assert!(!state.planner.idle());
         assert!(state.tidies.is_empty());
     }
@@ -962,18 +1100,18 @@ fn check_quiet_fold(memory_limit: Option<usize>) {
         let shared = e.core.read_shared();
         let mut state = pool.state.lock().unwrap();
         let start = Instant::now();
-        let seq = e.core.current_seq();
         let live = &shared.keyspaces[&id];
         state.writing(&e.core, id, live, start, Writers::Light);
-        state.quiet(Some(start + SILENCE), Some(seq + 1));
-        assert_eq!(state.earliest_deadline(), Some(start + 2 * SILENCE));
-        state.quiet(Some(start + 2 * SILENCE), Some(seq + 1));
+        state.quiet(Some(start + SILENCE), true);
+        let deadline = start + 2 * SILENCE + TAIL_PERIOD;
+        assert_eq!(state.earliest_deadline(), Some(deadline));
+        state.quiet(Some(deadline), true);
         assert!(state.deadlines.is_empty());
         state.writing(&e.core, id, live, start, Writers::Light);
-        state.quiet(Some(start + TAIL_PERIOD), Some(seq + 2));
+        state.quiet(Some(start + SILENCE), false);
         assert!(state.deadlines.is_empty());
         state.writing(&e.core, id, live, start, Writers::Light);
-        state.quiet(None, None);
+        state.quiet(None, false);
         assert!(state.deadlines.is_empty());
     }
     e.close().unwrap();
@@ -981,24 +1119,17 @@ fn check_quiet_fold(memory_limit: Option<usize>) {
 
 #[test]
 fn quiet_active_tail_flushes_and_settles_after_silence() {
-    for partitions in [None, Some(8)] {
+    {
         let options = Options {
             memtable_size: 32 << 10,
             background_threads: 2,
-            partition_key: if partitions.is_some() {
-                PartitionKey::WholeKey
-            } else {
-                PartitionKey::Prefix(0)
-            },
-            partitions,
             ..Options::default()
         };
         let mut core = Core::new(&options);
         core.waves.as_mut().tail_period = Duration::from_millis(25);
         let e = Engine::start(core, &options, None, None).unwrap();
         let ks = e.keyspace("quiet").unwrap();
-        // Cross 1/8 of the 32 KiB budget with single-key puts across all
-        // partitions without filling the table.
+        // Cross 1/8 of the 32 KiB budget with single-key puts without filling the table.
         for i in 0..80u32 {
             ks.put(&i.to_be_bytes(), &[b'q'; 100]).unwrap();
         }
@@ -1241,6 +1372,188 @@ fn a_sleeping_worker_keeps_the_time_for_a_busy_one() {
 }
 
 #[test]
+fn quiet_keyspaces_retry_short_trials_once_after_other_writers_pause() {
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(64 << 20),
+        background_threads: 1,
+        ..Options::default()
+    })
+    .unwrap();
+    let core = &engine.core;
+    let pool = &core.waves;
+    pool.freeze_time();
+    let spaces = [engine.ks(), engine.keyspace("second").unwrap()];
+    let mut rows = WriteBatch::new();
+    let mut rng = crate::test_support::Rng(77);
+    for space in &spaces {
+        for i in 0..2048u32 {
+            let bytes: Vec<_> = (0..1024).map(|_| rng.next() as u8).collect();
+            rows.put(space, &i.to_be_bytes(), &bytes);
+        }
+    }
+    engine.ingest_sorted(&rows).unwrap();
+    pool.tidy(core);
+
+    // While another keyspace is writing, leave room for blocks alone.
+    let writer = engine.keyspace("writing").unwrap();
+    let ledger = core.chunks.ledger();
+    let budget = pool.budget.unwrap();
+    let count = || core.resources.dictionary_trainings.load(Ordering::Relaxed);
+    let before = count();
+    let pin = {
+        let shared = core.read_shared();
+        let mut s = pool.lock();
+        let id = writer.id();
+        s.writing(
+            core,
+            id,
+            &shared.keyspaces[&id],
+            Instant::now(),
+            Writers::Light,
+        );
+        for space in &spaces {
+            let id = space.id();
+            s.spaces[&id].context.state.lock().unwrap().trained = None;
+            s.train_check.insert(id);
+        }
+        let room = budget.training_reserve + dictionaries::FIRST_ROOM - (512 << 10);
+        ledger.charge(Account::Retained, budget.usable - ledger.used() - room)
+    };
+    pool.work.notify_one();
+    crate::test_support::wait_until(|| pool.lock().is_idle());
+    assert_eq!(count(), before + 2);
+    assert_eq!(pool.lock().deferred.len(), 2);
+    drop(pin);
+    pool.tidy(core);
+    assert_eq!(count(), before + 4);
+    assert!(pool.lock().deferred.is_empty());
+    pool.tidy(core);
+    assert_eq!(count(), before + 4);
+}
+
+#[test]
+fn dictionary_training_waits_for_writer_room_beside_a_flush() {
+    for (limit, writers) in [(64 << 20, 8 << 20), (1 << 30, 64 << 20)] {
+        let core = Core::new(&Options {
+            memory_limit: Some(limit),
+            ..Options::default()
+        });
+        let pool = &core.waves;
+        let budget = pool.budget.unwrap();
+        let mut state = pool.lock();
+        state.train_check.insert(1);
+        state.reserved = budget.slot;
+        let needed = state.reserved + dictionaries::FIRST_ROOM + budget.slot + writers;
+        let ledger = core.chunks.ledger();
+        let _pin = ledger.charge(Account::Retained, budget.usable - ledger.used() - needed);
+        let last_byte = ledger.charge(Account::Retained, 1);
+        let mut scratch = catalog::Scratch::default();
+        assert!(pool.choose(&core, &mut state, &mut scratch).is_none());
+        drop(last_byte);
+        assert!(matches!(
+            pool.choose(&core, &mut state, &mut scratch),
+            Some(Task::Train(1))
+        ));
+    }
+}
+
+#[test]
+fn dictionary_training_leaves_room_for_claimed_flush_slices() {
+    use crate::test_support::{HANG_GUARD, wait_until};
+    use std::sync::mpsc;
+
+    let limit = 64 << 20;
+    let engine = Engine::in_memory(Options {
+        memory_limit: Some(limit),
+        memtable_size: 1 << 20,
+        background_threads: 4,
+        ..Options::default()
+    })
+    .unwrap();
+    let core = &engine.core;
+    let pool = &core.waves;
+    pool.freeze_time();
+    let budget = pool.budget.unwrap();
+    let ledger = core.chunks.ledger();
+    let data = engine.ks();
+    let mut batch = WriteBatch::new();
+    let mut rng = crate::test_support::Rng(77);
+    for i in 0..2048u32 {
+        let bytes: Vec<_> = (0..1024).map(|_| rng.next() as u8).collect();
+        batch.put(&data, &i.to_be_bytes(), &bytes);
+    }
+    engine.ingest_sorted(&batch).unwrap();
+    pool.settle(core).unwrap();
+    let context = pool.lock().spaces[&data.id()].context.clone();
+    assert!(context.state.lock().unwrap().trained.is_some());
+
+    // Let slice zero install the cuts. Three siblings have reserved their
+    // slots but have yet to charge any output or workspace.
+    let (entered, here) = mpsc::channel();
+    let (resume, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    pool.hooks.before.set(move |piece| {
+        if piece.kind == Kind::Flush && piece.index != 0 {
+            entered.send(()).unwrap();
+            let _ = wait.lock().unwrap().recv();
+        }
+        Ok(())
+    });
+    let other = engine.keyspace("other").unwrap();
+    other.put(b"k", &vec![0; 224 << 10]).unwrap();
+    assert_eq!(core.freeze_if(|_| true), Some(true));
+    for _ in 0..3 {
+        here.recv_timeout(HANG_GUARD).unwrap();
+    }
+    wait_until(|| pool.lock().reserved == 3 * budget.slot);
+    // Leave room for the trainer and writers once the siblings finish.
+    let left = dictionaries::FIRST_ROOM + budget.training_reserve + crate::chunk::CHUNK_BYTES;
+    assert!(left >= 4 * budget.slot);
+    assert!(left - 3 * budget.slot < dictionaries::FIRST_ROOM);
+    let _pin = ledger.charge(Account::Retained, budget.usable - ledger.used() - left);
+    let (waiting, observed) = mpsc::channel();
+    pool.hooks
+        .on_training_wait
+        .once(move |()| waiting.send(()).unwrap());
+    let trainer = core.hooks.before_dictionary.stop();
+    context.state.lock().unwrap().trained = None;
+    pool.lock().train_check.insert(data.id());
+    pool.work.notify_one();
+    observed.recv_timeout(HANG_GUARD).unwrap();
+    assert!(context.state.lock().unwrap().trained.is_none());
+    drop(resume);
+    trainer.reached();
+    assert_eq!(pool.lock().reserved, budget.slot);
+
+    // Only one slot now fits. Writers must be able to flush repeatedly
+    // while the trainer still holds that slot.
+    pool.hooks.before.clear();
+    let target = budget.usable - 2 * budget.slot + crate::chunk::CHUNK_BYTES;
+    let _pressure = ledger.charge(Account::Retained, target - ledger.used());
+    let free = budget.usable - ledger.used();
+    assert!((budget.slot..2 * budget.slot).contains(&free));
+    let before = engine.engine_stats().flushes;
+    std::thread::scope(|scope| {
+        let (done, flushed) = mpsc::channel();
+        let (other, engine) = (&other, &engine);
+        scope.spawn(move || {
+            for i in 0..4 {
+                other.put(&[i], b"next").unwrap();
+                engine.flush().unwrap();
+            }
+            done.send(()).unwrap();
+        });
+        flushed.recv_timeout(HANG_GUARD).unwrap();
+        assert_eq!(engine.engine_stats().flushes, before + 4);
+        assert!(pool.lock().training);
+        trainer.release();
+    });
+    pool.settle(core).unwrap();
+    assert!(context.state.lock().unwrap().trained.is_some());
+    assert!(context.active().is_none());
+}
+
+#[test]
 fn parked_workers_still_keep_the_time() {
     use crate::test_support::wait_until;
     let e = limited_engine(32 << 20);
@@ -1268,7 +1581,6 @@ fn limited_engine(limit: usize) -> Engine {
     let options = Options {
         memory_limit: Some(limit),
         compression: Compression::Uncompressed,
-        partitions: Some(2),
         background_threads: 2,
         ..Options::default()
     };
@@ -1711,4 +2023,82 @@ fn a_broken_pool_refuses_ingest_before_numbering_or_publication() {
     assert_eq!(e.ingest_sorted(&batch), Err(UpdateError::Worker));
     assert_eq!(e.core.current_seq(), 0);
     assert_eq!(ks.get(b"k").unwrap(), None);
+}
+
+/// Fill the writer ceiling with interleaved, uncompressed stripes and a
+/// fixed charge standing in for the rest of the live data. Keep writers
+/// active so the only reason to fold these stripes is memory pressure.
+fn full_stripes(distinct: u8) -> (Engine, crate::ledger::Charge) {
+    let e = limited_engine(32 << 20);
+    let ks = e.ks();
+    let pool = &e.core.waves;
+    pool.freeze_time();
+    for wave in 0..8u8 {
+        for key in (0..128u8).rev() {
+            ks.put(&[key, wave % distinct], &[wave; 8192]).unwrap();
+        }
+        e.flush().unwrap();
+        pool.lock().planner.seal_wave();
+        pool.work.notify_one();
+        crate::test_support::wait_until(|| pool.lock().is_idle());
+    }
+    assert_eq!(e.engine_stats().max_stripes, 8);
+    let ledger = e.core.chunks.ledger();
+    let (ceiling, _) = ledger.writer_limits();
+    let live = ledger.charge(Account::Runs, ceiling - ledger.used());
+    (e, live)
+}
+
+#[test]
+fn a_rewrite_at_the_ceiling_waits_for_hidden_versions_to_leave() {
+    let (e, _live) = full_stripes(6);
+    let ks = e.ks();
+    let value = vec![9; 256 << 10];
+    ks.put(&[0, 0], &value).unwrap();
+    assert_eq!(ks.get(&[0, 0]).unwrap(), Some(value));
+    assert_eq!(ks.get(&[127, 1]).unwrap(), Some(vec![7; 8192]));
+}
+
+#[test]
+fn a_full_store_of_live_stripes_refuses_a_put_but_accepts_a_delete() {
+    let (e, _live) = full_stripes(8);
+    let ks = e.ks();
+    let err = ks.put(b"more", &vec![9; 256 << 10]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::MemoryLimit);
+    assert_eq!(ks.get(b"more").unwrap(), None);
+    ks.delete(&[0, 0]).unwrap();
+    assert_eq!(ks.get(&[0, 0]).unwrap(), None);
+}
+
+#[test]
+fn pressure_seals_waiting_rows_before_a_running_flush_can_join_them() {
+    let e = limited_engine(32 << 20);
+    let ks = e.ks();
+    let core = &e.core;
+    let pool = &core.waves;
+    pool.freeze_time();
+    ks.put(b"z", b"first").unwrap();
+    ks.put(b"a", b"second").unwrap();
+    e.flush().unwrap();
+    assert_eq!(pool.lock().planner.wave_progress().0, 1);
+
+    let flush = pool.hooks.before_flush_publish.stop();
+    ks.put(b"b", b"third").unwrap();
+    assert_eq!(core.freeze_if(|_| true), Some(true));
+    flush.reached();
+    let (waiting, observed) = std::sync::mpsc::channel();
+    pool.hooks
+        .on_memory_wait
+        .once(move |()| waiting.send(()).unwrap());
+    std::thread::scope(move |scope| {
+        // A ceiling below the live data forces the writer to wait.
+        let writer = scope.spawn(|| pool.relieve(core, 1, false));
+        observed
+            .recv_timeout(crate::test_support::HANG_GUARD)
+            .unwrap();
+        let tables = pool.lock().planner.wave_progress().0;
+        flush.release();
+        assert_eq!(tables, 0);
+        assert!(writer.join().unwrap().unwrap().is_some());
+    });
 }

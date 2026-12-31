@@ -10,7 +10,7 @@
 use super::*;
 use crate::PrefixFilter;
 use crate::block::MAX_KEY_LEN;
-use crate::engine::{KeyPrefix, PartitionKey, multi};
+use crate::engine::{KeyPrefix, multi};
 use crate::ledger::Ledger;
 use crate::run::{
     BlockCache, CorruptRun, Encoding, MAX_BLOCK_SIZE, SharedDictionary, raw_block_cap,
@@ -281,9 +281,13 @@ impl Case<'_> {
         let work = self.catalog.take(piece).unwrap();
         let bottom = work.is_bottom();
         let output = work
-            .build_with(self.pool, &mut buffers.work, self.policy.prefix, || {
-                self.policy.builder(self.pool, bottom)
-            })
+            .build_with(
+                self.pool,
+                &mut buffers.work,
+                self.policy.prefix,
+                &Default::default(),
+                |_| self.policy.builder(self.pool, bottom),
+            )
             .unwrap();
         if self.rng.below(8) == 0 {
             return;
@@ -397,8 +401,8 @@ impl Case<'_> {
                 at => &probes[at - keys.len()],
             })
             .collect();
-        multi.prepare(&batch, PartitionKey::default(), 1);
-        match multi.cut(&batch, KeyPrefix::new(1), |_| &[], Some(&picture), None) {
+        multi.prepare(&batch);
+        match multi.cut(&batch, KeyPrefix::new(1), &[], Some(&picture), None) {
             Ok(()) => {
                 for (key, found) in batch.iter().zip(multi.found()) {
                     let want = map.get(*key).and_then(Option::as_deref);

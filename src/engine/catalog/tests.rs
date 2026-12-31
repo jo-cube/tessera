@@ -76,13 +76,19 @@ impl Catalog {
 impl Work {
     pub(in crate::engine) fn build(self, pool: &ChunkPool) -> Result<Output, waiting::Error> {
         let mut scratch = Scratch::default();
-        self.build_with(pool, &mut scratch, crate::PrefixFilter::None, || {
-            RunBuilder::in_pool(
-                crate::run::Codec::Zstd,
-                crate::run::TARGET_BLOCK_COMPRESSED,
-                pool,
-            )
-        })
+        self.build_with(
+            pool,
+            &mut scratch,
+            crate::PrefixFilter::None,
+            &Default::default(),
+            |_| {
+                RunBuilder::in_pool(
+                    crate::run::Codec::Zstd,
+                    crate::run::TARGET_BLOCK_COMPRESSED,
+                    pool,
+                )
+            },
+        )
     }
 }
 
@@ -281,6 +287,7 @@ impl Model {
             space: self.space,
             size,
             waiting_cost: size / 16,
+            saving: 0,
             records: 1,
             above: table.ordered,
         };

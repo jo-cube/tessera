@@ -72,15 +72,28 @@ impl<'a, B: Fn() -> RunBuilder<'a>> FoldOutput<'a, B> {
         self.bytes += weight;
     }
 
-    fn add(&mut self, r: crate::block::Record<'_>) -> Result<(), waiting::Error> {
-        let weight = input_len(r.key, r.value);
+    fn add(&mut self, cursor: &mut MergeCursor<'_>) -> Result<(), waiting::Error> {
+        let (r, copy) = cursor.for_fold(&mut self.out)?;
+        let weight = match r.value {
+            Value::Bytes(v) if copy => {
+                r.key.len() + crate::run::words::original(v) + crate::run::RECORD_INPUT_OVERHEAD
+            }
+            _ => input_len(r.key, r.value),
+        };
+        let append = |b: &mut RunBuilder<'_>| {
+            if copy {
+                b.add_encoded(r.key, r.value)
+            } else {
+                b.add(r.key, r.value)
+            }
+        };
         if weight > self.room() {
             self.seal();
         }
-        match self.out.add(r.key, r.value) {
+        match append(&mut self.out) {
             Err(crate::block::BuildError::RunFull) if self.bytes != 0 => {
                 self.seal();
-                self.out.add(r.key, r.value)?;
+                append(&mut self.out)?;
             }
             result => result?,
         }
@@ -131,9 +144,55 @@ impl Work {
         pool: &ChunkPool,
         scratch: &mut Scratch,
         prefix: crate::PrefixFilter,
-        builder: impl Fn() -> RunBuilder<'a>,
+        active: &'a crate::run::Dictionaries,
+        builder: impl Fn(Option<&'a Arc<crate::run::SharedDictionary>>) -> RunBuilder<'a>,
     ) -> Result<Output, waiting::Error> {
         let span = self.job.span(self.index);
+        // Split only the build. The worker still publishes the original interval
+        // and accounts for its two outer edges exactly once. A merge moves keys
+        // without re-encoding any values.
+        let mut lo = span.lo;
+        let mut files = Vec::new();
+        let mut size = 0;
+        let mut replaced = 0u64;
+        loop {
+            let (dict, end) = active.at(lo);
+            let cut = end
+                .filter(|&k| self.job.plan.kind != Kind::Merge && span.hi.is_none_or(|hi| k < hi));
+            let part = Span {
+                lo,
+                hi: cut.or(span.hi),
+            };
+            let (data, bytes, dead) =
+                self.build_range(pool, scratch, prefix, part, || builder(dict))?;
+            files.extend(data.into_iter().map(|data| File::new(pool.ledger(), data)));
+            size += bytes;
+            replaced = replaced.saturating_add(dead);
+            let Some(next) = cut else { break };
+            lo = next;
+        }
+        let edges = self
+            .inputs
+            .iter()
+            .map(|row| edges(row, span, &mut scratch.edges));
+        Ok(Output {
+            edges: edges.collect::<Result<_, _>>()?,
+            job: self.job,
+            index: self.index,
+            files,
+            size,
+            replaced,
+        })
+    }
+
+    fn build_range<'a>(
+        &self,
+        pool: &ChunkPool,
+        scratch: &mut Scratch,
+        prefix: crate::PrefixFilter,
+        span: Span<'_>,
+        builder: impl Fn() -> RunBuilder<'a>,
+    ) -> Result<(Vec<Data>, u64, u64), waiting::Error> {
         let mut replaced = 0u64;
         let (data, size) = if self.job.plan.kind == Kind::Fold {
             scratch.release_gather();
@@ -207,21 +266,7 @@ impl Work {
                 .sum();
             (data, size)
         };
-        let edges = self
-            .inputs
-            .iter()
-            .map(|row| edges(row, span, &mut scratch.edges));
-        Ok(Output {
-            edges: edges.collect::<Result<_, _>>()?,
-            job: self.job,
-            index: self.index,
-            files: data
-                .into_iter()
-                .map(|data| File::new(pool.ledger(), data))
-                .collect(),
-            size,
-            replaced,
-        })
+        Ok((data, size, replaced))
     }
 
     /// A filter can rule out a key but cannot establish its presence.
@@ -300,7 +345,7 @@ impl Work {
                 output.count(weight);
                 continue;
             }
-            output.add(cursor.current()?.unwrap())?;
+            output.add(&mut cursor)?;
         }
         Ok(output.finish())
     }
@@ -341,7 +386,7 @@ impl Work {
             while cursor.advance()? {
                 let (_, delete) = cursor.current_key().unwrap();
                 if !delete {
-                    output.add(cursor.current()?.unwrap())?;
+                    output.add(&mut cursor)?;
                 }
             }
         }

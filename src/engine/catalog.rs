@@ -206,6 +206,7 @@ impl Batch {
                 size,
                 above,
                 waiting_cost,
+                saving: 0,
                 records,
             },
             report,
@@ -455,12 +456,10 @@ impl Picture {
         let mut bytes = 0;
         let mut count = |d: &Arc<crate::run::SharedDictionary>| {
             if seen.insert(d.id) {
-                bytes += d.bytes.len();
+                bytes += d.stored_len();
             }
         };
-        if let Some(active) = space.dictionaries.active() {
-            count(&active);
-        }
+        space.dictionaries.current().iter().for_each(&mut count);
         for (_, file) in self.files() {
             match &file.data {
                 Data::Waiting(keys) => keys.dictionaries().for_each(&mut count),

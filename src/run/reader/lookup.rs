@@ -24,6 +24,7 @@ pub(super) const ABSENT_STREAK: u8 = 3;
 pub(crate) struct LookupWorkspace {
     buffers: [DecodeSlot; 2],
     gathered: [ValueBuffer; 2],
+    expanded: [Vec<u8>; 2],
     /// The common point get loads one block; the second buffer preserves a
     /// block while checking another run. Neither entry owns its source.
     memo: [Option<Memo>; 2],
@@ -111,6 +112,7 @@ enum Located<'a> {
     Decoded(usize, usize),
     /// Assembled in the slot's value buffer.
     Gathered(u16),
+    Expanded,
 }
 
 impl LookupWorkspace {
@@ -120,7 +122,8 @@ impl LookupWorkspace {
 
     /// Returns owned decoding capacity; shared block bytes are excluded.
     pub(crate) fn capacity(&self) -> usize {
-        self.buffers.iter().map(DecodeSlot::capacity).sum::<usize>()
+        self.expanded.iter().map(Vec::capacity).sum::<usize>()
+            + self.buffers.iter().map(DecodeSlot::capacity).sum::<usize>()
             + self
                 .gathered
                 .iter()
@@ -183,6 +186,7 @@ impl LookupWorkspace {
     /// must not have been decoded into since.
     pub(crate) fn value<'s, 'a: 's>(&'s self, found: Found<'a>) -> Value<'s> {
         match found.value {
+            Located::Expanded => Value::Bytes(&self.expanded[found.buffer]),
             Located::Tombstone => Value::Tombstone,
             Located::Stored(value) => Value::Bytes(value),
             Located::Decoded(start, end) => {
@@ -196,6 +200,11 @@ impl LookupWorkspace {
 
     /// Releases evicted shared blocks and owned scratch larger than `bytes`.
     pub(crate) fn trim(&mut self, bytes: usize) {
+        for buf in &mut self.expanded {
+            if buf.capacity() > bytes {
+                *buf = Vec::new();
+            }
+        }
         for (buffer, memo) in self.buffers.iter_mut().zip(&mut self.memo) {
             if buffer.trim(bytes) {
                 *memo = None;
@@ -223,6 +232,7 @@ impl<'a> RunView<'a> {
         mut found: impl FnMut(usize, Option<Value<'_>>),
     ) -> Result<(), CorruptRun> {
         let mut gathered = std::mem::take(&mut workspace.gathered);
+        let mut expanded = std::mem::take(&mut workspace.expanded);
         let mut next = 0;
         while next < indices.len() {
             let key = keys[indices[next]].as_ref();
@@ -253,6 +263,7 @@ impl<'a> RunView<'a> {
                 && !self.filtered
                 && frame.layout.is_split();
             let mut view = workspace.open(&frame, keys_only || raw_values.is_some())?;
+            gathered.new_block();
             let mut absent = true;
             for &index in &indices[start..next] {
                 let key = keys[index].as_ref();
@@ -273,8 +284,17 @@ impl<'a> RunView<'a> {
                     view = layout.view(loaded_bytes(&workspace.scratch, &frame));
                     keys_only = false;
                 }
-                let value = view.value(location, &mut gathered);
-                found(index, Some(value));
+                let value = view
+                    .value(location, key, &mut gathered)
+                    .map_err(|error| frame.block_error(error))?;
+                if let Value::Bytes(v) = value
+                    && let Some(words) = self.dictionary.and_then(|d| d.words.as_deref())
+                {
+                    words.unpack(key, v, &mut expanded);
+                    found(index, Some(Value::Bytes(&expanded)));
+                } else {
+                    found(index, Some(value));
+                }
             }
             if !self.filtered {
                 if absent {
@@ -285,6 +305,7 @@ impl<'a> RunView<'a> {
             }
         }
         workspace.gathered = gathered;
+        workspace.expanded = expanded;
         Ok(())
     }
 
@@ -337,6 +358,7 @@ impl<'a> RunView<'a> {
         });
         let mut admit = None;
         if held.is_none() {
+            gathered.new_block();
             // A failed decode must never leave an identity for overwritten bytes.
             *memo = None;
             match cache.map(|cache| (cache, cache.get(self.cache_id, block))) {
@@ -409,6 +431,15 @@ impl<'a> RunView<'a> {
         } else {
             view
         };
+        if let Some(words) = self.dictionary.and_then(|d| d.words.as_deref()) {
+            let value = view
+                .value(value, target, gathered)
+                .map_err(|error| frame.block_error(error))?;
+            if let Value::Bytes(v) = value {
+                words.unpack(target, v, &mut workspace.expanded[buffer]);
+                return Ok(Some(Located::Expanded));
+            }
+        }
         let located = match value {
             LocatedValue::Tombstone => Located::Tombstone,
             LocatedValue::Bytes(start, end) => {
@@ -421,9 +452,10 @@ impl<'a> RunView<'a> {
                     Located::Decoded(offset + start, offset + end)
                 }
             }
-            LocatedValue::Gather(index) => {
-                Located::Gathered(view.gather_value(index, gathered) as u16)
-            }
+            LocatedValue::Gather(index) => Located::Gathered(
+                view.gather_value(index, target, gathered)
+                    .map_err(|error| frame.block_error(error))? as u16,
+            ),
         };
         Ok(Some(located))
     }

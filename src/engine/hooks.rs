@@ -7,6 +7,20 @@ use crate::test_support::HANG_GUARD;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, mpsc};
 
+impl crate::run::DictionaryContext {
+    /// Tests of a particular encoding install the dictionary and its
+    /// training together, so the next flush cannot replace it.
+    pub(super) fn install_for_test(&self, dictionary: Arc<crate::run::SharedDictionary>) {
+        let mut state = self.state.lock().unwrap();
+        state.current = crate::run::Dictionaries::single(Some(dictionary));
+        state.trained = Some(crate::run::Trained {
+            held: 1 << 30,
+            due: 1 << 30,
+            settled: true,
+        });
+    }
+}
+
 enum Set<A, R> {
     Each(Arc<dyn Fn(A) -> R + Send + Sync>),
     Once(Box<dyn FnOnce(A) -> R + Send>),
@@ -96,23 +110,11 @@ impl<A: 'static> Hook<A> {
     }
 }
 
-/// The steps of a wide batch.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Event {
-    Between,
-    Leading,
-    Queued,
-    Published,
-    Claimed,
-    Inserted,
-    Grouped,
-    Applied,
-}
-
 /// The points in reads, writes and what they share with the pool.
 #[derive(Default)]
 pub(super) struct Hooks {
     pub(super) before_dictionary: Hook,
+    pub(super) before_ordinary_training: Hook,
     /// Between building the output of a compaction and publishing it.
     pub(super) after_build: Hook<Piece>,
     /// Before a get records what it read in the record cache.
@@ -126,18 +128,9 @@ pub(super) struct Hooks {
     pub(super) after_ingest_build: Hook,
     /// After each wait of an ingest's drain, with no lock held.
     pub(super) after_ingest_drain: Hook,
-    pub(super) before_queue_drain: Hook,
-    pub(super) before_queue_apply: Hook,
-    /// Before each request of a write queue is written, under the lock of
-    /// its partition.
-    pub(super) before_queue_write: Hook,
-    pub(super) after_queue_enqueue: Hook,
-    pub(super) before_queue_handoff: Hook,
+    pub(super) before_admit: Hook,
     /// When a writer over its ceiling has sampled usage.
     pub(super) after_admit_sample: Hook,
-    pub(super) after_multi_batch_partition: Hook,
-    /// At each step of a wide batch.
-    pub(super) wide: Hook<Event>,
     /// Writers that have waited at an ingest's gate.
     pub(super) ingest_gate_waits: AtomicUsize,
 }
@@ -155,6 +148,8 @@ pub(super) struct PoolHooks {
     pub(super) after_fold_publish: Hook,
     /// As a writer begins to wait for memory.
     pub(super) on_memory_wait: Hook,
+    /// A due trainer is waiting for the remaining worker reservations.
+    pub(super) on_training_wait: Hook,
     paused: Mutex<bool>,
     resumed: Condvar,
 }
@@ -166,19 +161,6 @@ impl PoolHooks {
     pub(super) fn pause_flushes(&self) -> FlushPause<'_> {
         *self.paused.lock().unwrap() = true;
         FlushPause(self)
-    }
-
-    /// Stops the pool before its next job, which fails once released. A pool
-    /// that has come to this point needs no lock of a writer to fail.
-    pub(super) fn fail_next(&self) -> Stop {
-        let (come, came) = mpsc::channel();
-        let (go, wait) = mpsc::channel::<()>();
-        self.before.once(move |_| {
-            let _ = come.send(());
-            let _ = wait.recv_timeout(HANG_GUARD);
-            Err(CompactionError::Stale)
-        });
-        Stop { came, _go: go }
     }
 
     /// Called by the pool before it takes a slice of a table to flush.

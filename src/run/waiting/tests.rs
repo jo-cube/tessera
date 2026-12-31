@@ -443,13 +443,20 @@ fn waiting_pages_fill_by_bytes_or_slots_and_preserve_boundary_values() {
     assert_ne!(page(values::SLOTS), page(values::SLOTS + 8));
     assert_eq!(page(3 * values::SLOTS - 16), page(3 * values::SLOTS - 1));
     let stream = flush.file(&pool, rows(|i| 256 - i % 2));
-    assert_eq!(
-        Position::seek(&stream, &keys[0]).unwrap().unwrap().page(),
-        Position::seek(&stream, &keys[values::SLOTS - 1])
-            .unwrap()
-            .unwrap()
-            .page()
-    );
+    let page = |i: usize| Position::seek(&stream, &keys[i]).unwrap().unwrap().page();
+    let fit = (values::TARGET - 2) / 258;
+    // The first window gets all its slots. Once that window fails to
+    // shrink, the next one ends at the short byte target.
+    let next = values::SLOTS;
+    assert_eq!(page(0), page(next - 1));
+    assert_ne!(page(0), page(next));
+    assert_eq!(page(next), page(next + fit - 1));
+    assert_ne!(page(next), page(next + fit));
+    let dict = crate::run::tests::dictionary::trained(8, pool.ledger().clone());
+    let trained = Flush::new(Codec::Zstd, Some(&dict)).file(&pool, rows(|i| 256 - i % 2));
+    let page = |i: usize| Position::seek(&trained, &keys[i]).unwrap().unwrap().page();
+    assert_eq!(page(0), page(fit - 1));
+    assert_ne!(page(0), page(fit));
     let stream = flush.file(&pool, rows(|_| 24));
     assert_eq!(stream.sources[0].page_index().1, 3);
     for codec in [Codec::None, Codec::Zstd] {
@@ -499,7 +506,7 @@ fn a_flush_keeps_both_files_when_it_runs_out_of_source_addresses() {
     let pool = ChunkPool::new(0);
     let last = u32::from(u16::MAX) + 1;
     let keys: Vec<_> = (0..=last).map(u32::to_be_bytes).collect();
-    let value = vec![42; values::TARGET + 1];
+    let value = vec![42; values::MAX_PAGE + 1];
     let (end, large) = keys.split_last().unwrap();
     let rows = large
         .iter()
@@ -689,4 +696,65 @@ fn a_flush_refuses_repeated_keys_even_with_distinct_sequences() {
         Err(Error::Build(BuildError::DuplicateKey))
     ));
     assert!(files.is_empty());
+}
+
+#[test]
+fn word_pages_keep_input_lengths_and_gather_under_other_words() {
+    let pool = ChunkPool::new(0);
+    let rows: Vec<_> = (0..192u32)
+        .map(|i| {
+            let value = match i {
+                0 => None,
+                1 => Some(vec![]),
+                2 => Some(vec![5; 4]),
+                3 => Some(vec![0; 8]),
+                4 => Some(vec![0; values::MAX_PAGE - 4]),
+                5 => Some(vec![0xff; values::MAX_PAGE + 1]),
+                6 => Some(b"day=2000-01-01,count=12;".repeat(3000)),
+                _ => Some(format!("id={i},count=123;").repeat(5).into_bytes()),
+            };
+            (i.to_be_bytes(), value)
+        })
+        .collect();
+    let dict = |seed| {
+        let samples = rows
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_slice(), v.as_deref()?)));
+        crate::run::tests::dictionary::trained(seed, pool.ledger().clone())
+            .with_words(crate::run::words::Words::learn(samples).unwrap())
+    };
+    let first = dict(3);
+    let second = dict(5);
+    let extra = std::iter::repeat_n((&b""[..], &b"other=12"[..]), 4);
+    let longer = crate::run::tests::dictionary::trained(6, pool.ledger().clone())
+        .with_words(crate::run::words::Words::grow(first.words.as_deref(), extra.clone()).unwrap());
+    let different = crate::run::tests::dictionary::trained(7, pool.ledger().clone())
+        .with_words(crate::run::words::Words::learn(extra).unwrap());
+    let files = [Flush::new(Codec::Zstd, Some(&first)).file(
+        &pool,
+        rows.iter().map(|(key, v)| (key.as_slice(), update(v))),
+    )];
+    let mut pages = Values::scan();
+    let mut total = 0;
+    for (k, v) in &rows {
+        assert_eq!(get(&files, k, &mut pages), Some(update(v)));
+        total += crate::run::input_len(k, update(v));
+    }
+    assert_eq!(files[0].weight, total as u64);
+    for to in [
+        Some(&first),
+        Some(&second),
+        Some(&longer),
+        Some(&different),
+        None,
+    ] {
+        let run = gather(&pool, &files, to).unwrap().0;
+        let recovered = Run::recover_with(run.as_bytes(), &[], &pool, to.cloned()).unwrap();
+        assert_eq!(recovered.logical_len(), total);
+        assert_eq!(run.logical_len(), total);
+        let mut lookup = LookupWorkspace::default();
+        for (k, v) in &rows {
+            assert_eq!(recovered.get(k, &mut lookup).unwrap(), Some(update(v)));
+        }
+    }
 }

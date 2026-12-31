@@ -20,24 +20,14 @@
 use super::*;
 use std::sync::Condvar;
 
-/// One frozen cohort of memtables across all partitions, shared without
-/// cloning the inner `Arc<FrozenMemtable>`s.
+/// One frozen table awaiting publication.
 pub(super) struct Cohort {
     pub(super) epoch: u64,
     /// Names the cohort's tables from their start as the active tables, in
     /// the run-ID space, so a checkpoint can tell them from any other's.
     pub(super) id: u128,
-    tables: Box<[Option<Arc<FrozenMemtable>>]>,
+    pub(super) table: FrozenMemtable,
     pub(super) accepted: BTreeMap<u32, usize>,
-}
-
-impl Cohort {
-    pub(super) fn table(&self, p: usize) -> Option<&Arc<FrozenMemtable>> {
-        self.tables[p].as_ref()
-    }
-    pub(super) fn tables(&self) -> impl Iterator<Item = &Arc<FrozenMemtable>> {
-        self.tables.iter().flatten()
-    }
 }
 
 #[derive(Default)]
@@ -130,14 +120,14 @@ impl CohortQueue {
         &self,
         s: &mut QueueState,
         id: u128,
-        tables: Box<[Option<Arc<FrozenMemtable>>]>,
+        table: FrozenMemtable,
         accepted: BTreeMap<u32, usize>,
     ) {
         s.frozen_epoch += 1;
         let cohort = Arc::new(Cohort {
             epoch: s.frozen_epoch,
             id,
-            tables,
+            table,
             accepted,
         });
         let older = s.visible.iter().cloned();
@@ -175,7 +165,7 @@ impl CohortQueue {
         self.lock().frozen_epoch
     }
     /// The ID of the active tables' cohort-to-be; stable while the caller
-    /// holds every partition lock, since freezing needs them all.
+    /// holds every writer stripe, since freezing needs them all.
     pub(super) fn active_id(&self) -> u128 {
         self.lock().active_id
     }
@@ -196,7 +186,7 @@ impl CohortQueue {
     /// their successors a new one.
     pub(super) fn freeze(
         &self,
-        tables: Box<[Option<Arc<FrozenMemtable>>]>,
+        table: FrozenMemtable,
         accepted: BTreeMap<u32, usize>,
         timing: bool,
     ) -> u64 {
@@ -205,7 +195,7 @@ impl CohortQueue {
             s.timing_rotations += u64::from(timing);
         }
         let id = std::mem::replace(&mut s.active_id, super::checkpoint::new_run_id());
-        self.push(&mut s, id, tables, accepted);
+        self.push(&mut s, id, table, accepted);
         let epoch = s.frozen_epoch;
         drop(s);
         self.room_cv.notify_all();
@@ -214,13 +204,8 @@ impl CohortQueue {
 
     /// Queues a recovered cohort as `Frozen` under the ID its tables had,
     /// before any writer starts; the active tables keep their ID.
-    pub(super) fn restore(
-        &self,
-        id: u128,
-        tables: Box<[Option<Arc<FrozenMemtable>>]>,
-        accepted: BTreeMap<u32, usize>,
-    ) {
-        self.push(&mut self.lock(), id, tables, accepted);
+    pub(super) fn restore(&self, id: u128, table: FrozenMemtable, accepted: BTreeMap<u32, usize>) {
+        self.push(&mut self.lock(), id, table, accepted);
     }
 
     /// Takes the oldest cohort off the queue under `shared.write()`, after
@@ -300,7 +285,7 @@ mod tests {
     use std::sync::mpsc;
 
     fn empty_cohort(q: &CohortQueue) -> u64 {
-        q.freeze(Box::new([]), BTreeMap::new(), false)
+        q.freeze(Memtable::new(128, None).freeze(), BTreeMap::new(), false)
     }
 
     fn publish(q: &CohortQueue) -> ReleaseGuard<'_> {

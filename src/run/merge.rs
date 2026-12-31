@@ -62,7 +62,7 @@ impl MergeWorkspace {
         self.runs.iter().map(ReadWorkspace::decoded_bytes).sum()
     }
 
-    /// Bytes verified by CRC-32 across compressed blocks loaded through this workspace.
+    /// Bytes verified by CRC-32 across blocks loaded through this workspace.
     #[cfg(feature = "diagnostics")]
     pub fn crc_bytes(&self) -> u64 {
         self.runs.iter().map(ReadWorkspace::crc_bytes).sum()
@@ -112,9 +112,9 @@ impl Groups {
 /// This is a lending cursor like [`RunCursor`](super::reader::RunCursor).
 /// Each input holds its head, the next record it would yield, decoded in its
 /// own workspace, and the merge compares heads in place. Its state is one
-/// cursor and at most one decoded block per input, and values are never
-/// copied. Records need no allocation; creating a cursor makes one, unless it
-/// reuses the last one's, and a seek makes none on a warm workspace.
+/// cursor and at most one decoded block per input. A winning value is
+/// borrowed from its block or assembled in reusable cursor scratch.
+/// A seek makes no allocations on a warm workspace.
 #[derive(Debug)]
 pub struct MergeCursor<'a> {
     cursors: Vec<GroupCursor<'a>>,
@@ -273,6 +273,16 @@ impl<'a> MergeCursor<'a> {
         };
         self.load_value(input)?;
         Ok(self.cursors[input].head_record())
+    }
+
+    /// A matching output dictionary can copy a winner without rendering it.
+    pub(crate) fn for_fold(
+        &mut self,
+        target: &mut super::RunBuilder<'_>,
+    ) -> Result<(Record<'_>, bool), CorruptRun> {
+        let cursor = &mut self.cursors[self.heap[0]];
+        let copy = cursor.load_for(target)?;
+        Ok((cursor.head_record().expect("positioned winner"), copy))
     }
 
     /// The key of that record and whether it is a

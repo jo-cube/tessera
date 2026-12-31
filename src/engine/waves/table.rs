@@ -54,7 +54,7 @@ impl Pool {
         }
         let slices: Vec<_> = slices.values().cloned().collect();
         drop(s);
-        let (held, batches) = flush::assemble(&core.chunks, &slices);
+        let (held, batches) = plan.assemble(core, &slices, piece.job);
         #[cfg(feature = "diagnostics")]
         diagnostics::observe_flush(core);
         #[cfg(test)]
@@ -129,8 +129,8 @@ impl Pool {
             plan.publish_bounds(&mut s);
             let mut report = FlushReport::default();
             if crate::COUNT_WORK {
-                report.tables = table.cohort.tables().count();
-                report.records = table.cohort.tables().map(|t| t.len()).sum();
+                report.tables = 1;
+                report.records = table.cohort.table.len();
             }
             for (id, size, part, batch) in batches {
                 let Some(space) = s.spaces.get_mut(&id) else {
@@ -178,10 +178,8 @@ impl Pool {
             core.gates.dir_version.fetch_add(1, Ordering::Release);
             let release = core.cohorts.publish(&table.cohort);
             self.published.store(table.through, Ordering::Release);
-            for t in table.cohort.tables() {
-                t.retire();
-                shared.retire(t.retained_credit());
-            }
+            table.cohort.table.retire();
+            shared.retire(table.cohort.table.retained_credit());
             replaced.tables.push((table.cohort, release));
         }
         for id in hold {

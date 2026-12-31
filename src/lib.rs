@@ -124,12 +124,11 @@ mod ledger;
 mod memtable;
 mod persist;
 mod run;
-mod seqlock;
 
 pub use engine::{
     Compression, Engine, Error, ErrorKind, KeyRange, Keyspace, KeyspaceOptions, KeyspaceStats,
     MAX_KEY_LEN, MAX_KEYSPACE_NAME_LEN, MAX_METADATA_LEN, MAX_VALUE_LEN, MultiGet, Options,
-    PartitionKey, PrefixFilter, Reader, Result, Scan, Snapshot, Stats, WriteBatch,
+    PrefixFilter, Reader, Result, Scan, Snapshot, Stats, WriteBatch,
 };
 
 #[cfg(feature = "diagnostics")]

@@ -8,8 +8,6 @@
 pub(crate) enum Scope {
     /// An engine-wide atomic, lock word or reference count.
     Global,
-    /// One partition's lock, gate, write queue or charge mirror.
-    Partition,
     /// One of several stripes or shards, chosen by thread or key.
     Striped,
 }
@@ -22,7 +20,6 @@ pub(crate) fn note(scope: Scope, count: u64) {
         let mut sum = writes.get();
         match scope {
             Scope::Global => sum.global += count,
-            Scope::Partition => sum.partition += count,
             Scope::Striped => sum.striped += count,
         }
         writes.set(sum);
@@ -39,8 +36,6 @@ pub(crate) fn note(scope: Scope, count: u64) {
 pub struct SharedWrites {
     /// To engine-wide atomics, lock words and reference counts.
     pub global: u64,
-    /// To one partition's lock, gate, write queue or charge mirror.
-    pub partition: u64,
     /// To one of several stripes or shards.
     pub striped: u64,
 }
@@ -51,7 +46,6 @@ impl std::ops::Sub for SharedWrites {
     fn sub(self, earlier: Self) -> Self {
         Self {
             global: self.global - earlier.global,
-            partition: self.partition - earlier.partition,
             striped: self.striped - earlier.striped,
         }
     }
@@ -60,7 +54,7 @@ impl std::ops::Sub for SharedWrites {
 #[cfg(feature = "diagnostics")]
 thread_local! {
     static WRITES: std::cell::Cell<SharedWrites> = const {
-        std::cell::Cell::new(SharedWrites { global: 0, partition: 0, striped: 0 })
+        std::cell::Cell::new(SharedWrites { global: 0, striped: 0 })
     };
 }
 

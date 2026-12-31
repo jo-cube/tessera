@@ -1,4 +1,4 @@
-use super::super::tests::{committed, refused};
+use super::super::tests::{committed, refused, select};
 use super::*;
 use crate::engine::Engine;
 use crate::test_support::Scratch;
@@ -32,13 +32,13 @@ fn recovery_reads_files_in_parallel_and_reports_them_in_order() {
             13 | 29 => Err(corrupt(path, Damage::ORDER)),
             _ => Ok(at * 2),
         };
-        let results: Vec<_> = read_in_order(&items, threads, read).collect();
+        let results: Vec<_> = files_in_order(&items, threads, read).collect();
         assert_eq!(results.len(), 14, "threads={threads}");
         for (at, result) in results.iter().enumerate().take(13) {
             assert_eq!(result.as_ref().unwrap(), &(at * 2));
         }
         assert!(results[13].is_err(), "threads={threads}");
-        let all: Vec<_> = read_in_order(&items[..13], threads, read).collect();
+        let all: Vec<_> = files_in_order(&items[..13], threads, read).collect();
         assert_eq!(all.len(), 13);
     }
 }
@@ -46,10 +46,7 @@ fn recovery_reads_files_in_parallel_and_reports_them_in_order() {
 #[test]
 fn a_complete_stripe_cannot_hide_the_beginning_of_its_file() {
     let dir = Scratch::new("missing-stripe-key");
-    let options = Options {
-        partitions: Some(1),
-        ..Options::default()
-    };
+    let options = Options::default();
     let e = Engine::in_memory(options).unwrap();
     for key in [b"a", b"b", b"c"] {
         e.ks().put(key, b"value").unwrap();
@@ -57,9 +54,9 @@ fn a_complete_stripe_cannot_hide_the_beginning_of_its_file() {
     e.flush().unwrap();
     e.wait_for_compaction().unwrap();
     e.checkpoint_to(&dir.0).unwrap();
-    let (path, mut image) = committed(&dir.0);
+    let (_, mut image) = committed(&dir.0);
     assert_eq!(image.runs.len(), 1);
     image.views[0].bounds = Some((b"b".to_vec(), b"c".to_vec()));
-    fs::write(&path, image.encode().unwrap()).unwrap();
+    select(&dir.0, &image);
     assert_eq!(refused(&dir.0, &options).kind(), ErrorKind::Corruption);
 }

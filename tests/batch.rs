@@ -1,5 +1,5 @@
 use crate::engine::{
-    Engine, ErrorKind, Keyspace, Options, Reader, Snapshot, UpdateError, WriteBatch,
+    Clock, Engine, ErrorKind, Keyspace, Options, Reader, Snapshot, UpdateError, WriteBatch,
 };
 
 /// `keys` through one multi-get, as owned values.
@@ -48,7 +48,7 @@ fn batches_are_ordered_atomic_and_reusable() {
 #[should_panic(expected = "sequence numbers are exhausted")]
 fn a_batch_after_the_last_sequence_number_panics() {
     let engine = Engine::in_memory(Options {
-        last_seq: u64::MAX - 1,
+        last_seq: Clock::MAX - 1,
         ..Options::default()
     })
     .unwrap();
@@ -225,34 +225,16 @@ fn rejected_batches_and_memory_limited_ingestion_leave_no_partial_data_or_sequen
 mod write_each {
     use super::*;
     use crate::engine::MAX_KEY_LEN;
-    use crate::engine::each::INLINE_OPS;
-    use crate::test_support::HANG_GUARD;
+    const OPS: usize = 256;
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
 
-    /// Four partitions let a batch span several write queues.
     fn engine() -> Engine {
-        Engine::in_memory(Options {
-            partitions: Some(4),
-            ..Options::default()
-        })
-        .unwrap()
+        Engine::in_memory(Options::default()).unwrap()
     }
 
     fn key(i: usize) -> [u8; 4] {
         (i as u32).to_be_bytes()
-    }
-
-    /// Counts write-queue applications.
-    fn count_applies(engine: &Engine) -> Arc<AtomicUsize> {
-        let count = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&count);
-        engine.core.hooks.before_queue_apply.set(move |()| {
-            counted.fetch_add(1, Ordering::SeqCst);
-        });
-        count
     }
 
     #[test]
@@ -263,7 +245,6 @@ mod write_each {
         // last operation on it of one writer's last batch.
         const KEYS: usize = 12;
         const ROUNDS: usize = 40;
-        const OPS: usize = INLINE_OPS;
         let position = |w: usize, i: usize| (i * 7 + w) % KEYS;
         thread::scope(|scope| {
             for w in 0..4 {
@@ -295,8 +276,15 @@ mod write_each {
 
     #[test]
     fn a_keyspace_dropped_mid_call_stops_it_with_the_exact_unapplied_positions() {
-        drop_mid_call(engine(), INLINE_OPS);
-        drop_mid_call(engine(), 1_000);
+        drop_mid_call(engine(), OPS);
+        drop_mid_call(
+            Engine::in_memory(Options {
+                memtable_size: 8192,
+                ..Options::default()
+            })
+            .unwrap(),
+            1_000,
+        );
     }
 
     fn drop_mid_call(engine: Engine, operations: usize) {
@@ -307,19 +295,37 @@ mod write_each {
             let ks = if i % 2 == 0 { &kept } else { &doomed };
             batch.put(ks, &key(i), b"value");
         }
-        let stop = engine.core.hooks.before_queue_apply.stop_at(2);
+        let partial = operations > OPS;
+        let stop = engine
+            .core
+            .hooks
+            .before_admit
+            .stop_at(if partial { 2 } else { 1 });
         let error = thread::scope(|scope| {
             let writer = scope.spawn(|| engine.write_each(&batch));
             stop.reached();
             assert!(engine.drop_keyspace("doomed").unwrap());
+            let replacement = engine.keyspace("doomed").unwrap();
             stop.release();
-            writer.join().unwrap().unwrap_err()
+            let error = writer.join().unwrap().unwrap_err();
+            assert!(
+                engine
+                    .reader()
+                    .range(&replacement, ..)
+                    .next()
+                    .unwrap()
+                    .is_none()
+            );
+            error
         });
         assert_eq!(error.kind(), ErrorKind::KeyspaceDropped);
         let unapplied = error.unapplied_indices();
+        assert_eq!(unapplied.len() < operations, partial);
         assert!(
-            !unapplied.is_empty() && unapplied.len() < operations,
-            "{unapplied:?}"
+            unapplied
+                .iter()
+                .copied()
+                .eq((operations - unapplied.len())..operations)
         );
         assert!(unapplied.is_sorted());
         for i in (0..operations).step_by(2) {
@@ -328,133 +334,35 @@ mod write_each {
         }
     }
 
-    /// A slice that queues behind another writer of its partition applies its
-    /// puts and deletes to each of its keyspaces in input order, or, if one
-    /// of them is dropped while it waits, not at all.
-    #[test]
-    fn a_queued_slice_of_mixed_operations_applies_whole_or_is_reported_unapplied() {
-        const KEYS: usize = INLINE_OPS.div_ceil(4);
-        for drop_one in [false, true] {
-            let engine = engine();
-            let kept = engine.keyspace("kept").unwrap();
-            let other = engine.keyspace("other").unwrap();
-            let spaces = [&kept, &other];
-            let mut model = BTreeMap::new();
-            for i in 0..KEYS {
-                for (s, ks) in spaces.iter().enumerate() {
-                    ks.put(&key(i), b"old").unwrap();
-                    model.insert((s, key(i)), b"old".to_vec());
-                }
-            }
-            // Each key is changed twice in both keyspaces.
-            let ops: Vec<_> = (0..INLINE_OPS)
-                .map(|i| {
-                    let value = (i % 3 != 2).then(|| format!("new/{i}").into_bytes());
-                    (i % 2, key(i / 4), value)
-                })
-                .collect();
-            let mut batch = WriteBatch::new();
-            for (s, key, value) in &ops {
-                match value {
-                    Some(value) => batch.put(spaces[*s], key, value),
-                    None => batch.delete(spaces[*s], key),
-                }
-            }
-
-            // Another writer holds the partition of the first key.
-            let held = engine.core.partition_of(&key(0));
-            let blocker = (KEYS..)
-                .map(key)
-                .find(|key| engine.core.partition_of(key) == held)
-                .unwrap();
-            let stop = engine.core.hooks.before_queue_apply.stop_at(1);
-            let (queued_tx, queued) = mpsc::channel();
-            engine.core.hooks.after_queue_enqueue.set(move |()| {
-                queued_tx.send(()).unwrap();
-            });
-            let result = thread::scope(|scope| {
-                let holder = scope.spawn(|| kept.put(&blocker, b"blocker"));
-                stop.reached();
-                let writer = scope.spawn(|| engine.write_each(&batch));
-                queued.recv_timeout(HANG_GUARD).unwrap();
-                if drop_one {
-                    assert!(engine.drop_keyspace("other").unwrap());
-                }
-                stop.release();
-                holder.join().unwrap().unwrap();
-                writer.join().unwrap()
-            });
-            let grouped = engine.core.resources.grouped_writes.load(Ordering::SeqCst);
-            assert_eq!(grouped, 2, "the holder applied the queued slice");
-
-            let unapplied = match &result {
-                Ok(()) => Vec::new(),
-                Err(error) => {
-                    assert_eq!(error.kind(), ErrorKind::KeyspaceDropped);
-                    error.unapplied_indices().to_vec()
-                }
-            };
-            assert_eq!(result.is_err(), drop_one);
-            for (i, (s, key, value)) in ops.iter().enumerate() {
-                if engine.core.partition_of(key) == held {
-                    assert_eq!(unapplied.contains(&i), drop_one, "position {i}");
-                }
-                if !unapplied.contains(&i) {
-                    match value {
-                        Some(value) => model.insert((*s, *key), value.clone()),
-                        None => model.remove(&(*s, *key)),
-                    };
-                }
-            }
-            // Positions of the dropped keyspace cannot be read back, but
-            // they share their slice's fate with the kept keyspace's.
-            for i in (0..INLINE_OPS - 1).step_by(2) {
-                assert_eq!(unapplied.contains(&i), unapplied.contains(&(i + 1)), "{i}");
-            }
-            assert_eq!(kept.get(&blocker).unwrap().unwrap(), b"blocker");
-            for (s, ks) in spaces.iter().enumerate().take(if drop_one { 1 } else { 2 }) {
-                for i in 0..KEYS {
-                    let expected = model.get(&(s, key(i))).cloned();
-                    assert_eq!(ks.get(&key(i)).unwrap(), expected, "keyspace {s}, key {i}");
-                }
-            }
-        }
-    }
-
     #[test]
     fn a_memory_refusal_mid_call_stops_it_with_the_exact_unapplied_positions() {
         let engine = Engine::in_memory(Options {
-            partitions: Some(4),
+            memtable_size: 8 << 10,
             memory_limit: Some(64 << 20),
             ..Options::default()
         })
         .unwrap();
         let ks = engine.ks();
         let mut batch = WriteBatch::new();
-        for i in 0..INLINE_OPS {
+        for i in 0..OPS {
             batch.put(&ks, &key(i), b"value");
         }
-        // From the second slice on, usage sits above every writer limit.
-        let ledger = Arc::clone(engine.core.chunks.ledger());
-        let pin = Arc::new(Mutex::new(None));
-        let pinned = Arc::clone(&pin);
-        let seen = AtomicUsize::new(0);
-        engine.core.hooks.before_queue_apply.set(move |()| {
-            if seen.fetch_add(1, Ordering::SeqCst) == 1 {
-                let (ceiling, reserve) = ledger.writer_limits();
-                let over = (ceiling + reserve).saturating_sub(ledger.used()) + 1;
-                *pinned.lock().unwrap() = Some(ledger.charge(crate::ledger::Account::Runs, over));
-            }
+        let ledger = engine.core.chunks.ledger();
+        let (ceiling, reserve) = ledger.writer_limits();
+        let stop = engine.core.hooks.before_admit.stop_at(2);
+        let error = thread::scope(|scope| {
+            let writer = scope.spawn(|| engine.write_each(&batch));
+            stop.reached();
+            let _pin = ledger.charge(crate::ledger::Account::Runs, ceiling + reserve);
+            stop.release();
+            writer.join().unwrap().unwrap_err()
         });
-        let error = engine.write_each(&batch).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::MemoryLimit);
-        drop(pin.lock().unwrap().take());
+
         let unapplied = error.unapplied_indices();
-        assert!(
-            !unapplied.is_empty() && unapplied.len() < INLINE_OPS,
-            "{unapplied:?}"
-        );
-        for i in 0..INLINE_OPS {
+        assert!(!unapplied.is_empty() && unapplied.len() < OPS);
+        assert!(unapplied.iter().copied().eq((OPS - unapplied.len())..OPS));
+        for i in 0..OPS {
             let applied = ks.get(&key(i)).unwrap().is_some();
             assert_eq!(applied, !unapplied.contains(&i), "position {i}");
         }
@@ -470,7 +378,7 @@ mod write_each {
         let before = engine.engine_stats().last_seq;
         let with_last = |last: &dyn Fn(&mut WriteBatch)| {
             let mut batch = WriteBatch::new();
-            for i in 0..INLINE_OPS - 1 {
+            for i in 0..OPS - 1 {
                 batch.put(&ks, &key(i), b"value");
             }
             last(&mut batch);
@@ -487,10 +395,10 @@ mod write_each {
         ] {
             let error = engine.write_each(batch).unwrap_err();
             assert_eq!(error.kind(), kind);
-            assert!(error.unapplied_indices().iter().copied().eq(0..INLINE_OPS));
+            assert!(error.unapplied_indices().iter().copied().eq(0..OPS));
         }
         assert_eq!(engine.engine_stats().last_seq, before);
-        for i in 0..INLINE_OPS - 1 {
+        for i in 0..OPS - 1 {
             assert!(ks.get(&key(i)).unwrap().is_none());
         }
         // Errors of other calls name no positions.
@@ -499,58 +407,13 @@ mod write_each {
     }
 
     #[test]
-    fn a_snapshot_taken_mid_call_holds_whole_slices() {
+    fn a_batch_of_any_size_is_applied_once_in_input_order() {
         let engine = engine();
         let ks = engine.ks();
-        let mut batch = WriteBatch::new();
-        for i in 0..INLINE_OPS {
-            batch.put(&ks, &key(i), b"old");
-        }
-        engine.write(&batch).unwrap();
-        batch.clear();
-        for i in 0..INLINE_OPS {
-            batch.put(&ks, &key(i), b"new");
-        }
-        let stop = engine.core.hooks.before_queue_apply.stop_at(3);
-        let snapshot = thread::scope(|scope| {
-            let writer = scope.spawn(|| engine.write_each(&batch));
-            stop.reached();
-            let snapshot = engine.snapshot();
-            stop.release();
-            writer.join().unwrap().unwrap();
-            snapshot
-        });
-        let mut by_partition = BTreeMap::<usize, Vec<bool>>::new();
-        for i in 0..INLINE_OPS {
-            let new = value(&snapshot, &ks, &key(i)).unwrap() == b"new";
-            by_partition
-                .entry(engine.core.partition_of(&key(i)))
-                .or_default()
-                .push(new);
-        }
-        assert_eq!(by_partition.len(), 4);
-        let whole: Vec<bool> = by_partition
-            .values()
-            .map(|seen| {
-                assert!(seen.iter().all(|&new| new == seen[0]), "a torn slice");
-                seen[0]
-            })
-            .collect();
-        assert_eq!(whole.iter().filter(|&&new| new).count(), 2, "{whole:?}");
-        for i in 0..INLINE_OPS {
-            assert_eq!(ks.get(&key(i)).unwrap().as_deref(), Some(&b"new"[..]));
-        }
-    }
-
-    #[test]
-    fn a_batch_of_any_size_is_applied_once_per_partition_in_input_order() {
-        let engine = engine();
-        let ks = engine.ks();
-        let applies = count_applies(&engine);
         engine.write_each(&WriteBatch::new()).unwrap();
         assert_eq!(engine.engine_stats().last_seq, 0);
         let mut model = BTreeMap::new();
-        for operations in [INLINE_OPS, INLINE_OPS + 1, 5_000] {
+        for operations in [OPS, OPS + 1, 5_000] {
             let mut batch = WriteBatch::new();
             for i in 0..operations {
                 let k = key(i * 7 % 900);
@@ -563,9 +426,7 @@ mod write_each {
                     model.insert(k, value);
                 }
             }
-            applies.store(0, Ordering::SeqCst);
             engine.write_each(&batch).unwrap();
-            assert_eq!(applies.load(Ordering::SeqCst), 4, "{operations}");
             for i in 0..900 {
                 assert_eq!(ks.get(&key(i)).unwrap(), model.get(&key(i)).cloned(), "{i}");
             }
