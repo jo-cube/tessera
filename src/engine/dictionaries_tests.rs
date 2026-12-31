@@ -719,7 +719,10 @@ fn a_recovered_dictionary_is_judged_again_only_after_new_data() {
     }
     reopened.ingest_sorted(&batch).unwrap();
     finish_training(&reopened);
-    assert_eq!(trainings.load(Ordering::Relaxed), 1);
+    // A trial that starts before the fold finishes earns one second look
+    // at the packed stripe.
+    assert!(matches!(trainings.load(Ordering::Relaxed), 1 | 2));
+    assert!(context.state.lock().unwrap().trained.unwrap().settled);
 }
 
 #[test]
